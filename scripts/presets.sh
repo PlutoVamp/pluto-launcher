@@ -141,7 +141,7 @@ pluto_apply_presets() {
 # card applies no tier, so those launches stay exactly as before. PLUTO_QUALITY=off
 # also leaves a launch as before. "high" is the 12 GB tuning every measured run
 # used and adds nothing on top of it; the other tiers are starting points that
-# have never been run (GOALS.md Track G; I-0039 measures "minimum"). Each value
+# have never been run (the gate record Track G; I-0039 measures "minimum"). Each value
 # is a default, so an explicit PLUTO_* still wins.
 # The "needs" column is the code threshold; GUI labels may round it.
 #   tier     needs    scene        upscaler          card budget  room for targets

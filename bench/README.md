@@ -243,7 +243,7 @@ ignoring a round's warm-up arm, and prints ONE verdict with reasons plus a
 drafted `scripts/board.py add-fact` line (never run). VOID when any run is not a
 valid world arm, a scene-motion tail is static, or a fault line is in the round's
 kernel excerpt; PASS only when the treatment's median frame time improves by
-more than the ~9 ms instrument floor (GOALS.md; STATUS.md: 8.8–9.8 ms), the
+more than the ~9 ms instrument floor (the gate record; the gate record: 8.8–9.8 ms), the
 bootstrap 95 % CI excludes zero, and p95 does not get worse; DROP otherwise.
 `cpu_work_ms` and hitches print as context (G2 asks for those too). Exit code
 0/1/2 = PASS/DROP/VOID; `--json` emits schema `pluto.round_check/1`, `--floor-ms`

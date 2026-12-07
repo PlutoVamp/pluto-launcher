@@ -66,7 +66,7 @@ fi
 
 # An NVIDIA card among the kernel's (beside an integrated GPU, say). An AMD
 # card (2 GB or more, so not a Ryzen's integrated GPU) runs only when asked:
-# PLUTO_EXPERIMENTAL_AMD=1 (Track E in GOALS.md; not measured, not tuned).
+# PLUTO_EXPERIMENTAL_AMD=1 (Track E in the gate record; not measured, not tuned).
 gpu=$(gpu_vendor)
 case "$gpu" in
     nvidia) ;;

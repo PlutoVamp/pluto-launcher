@@ -62,7 +62,7 @@ boot_launch_index_bump() {
 # A faulted boot is not measurable: an Xid, NV_ERR, device-removed,
 # ctxBufPoolReserve, GspRmAlloc or NVKMS sysmem line (the runners' full class
 # set; a standalone memory-only line counts too) poisons the driver for the
-# rest of the boot (AGENTS.md), so a launch here produces an arm that has to
+# rest of the boot (the project rules), so a launch here produces an arm that has to
 # be thrown away and, worse, invites the next arm. The one exception is the
 # owner's recorded clearance: when bench/FAULTS-CLEARED names this boot, only
 # the journal after its cutoff is read (kernel_journal_for_preflight, the

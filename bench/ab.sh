@@ -513,7 +513,7 @@ declare -A runs=(
     # Pre-45/46/48 defaults (keeps WATER_TILES=0 for night safety, turns off
     # RT_SKIN=0, CARD_CPU_HEAP=1, and VRAM reserve bounds for clean A/B).
     [pre45]="PLUTO_RT_SKIN=1 PLUTO_CARD_CPU_HEAP=0 PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB= PLUTO_CARD_ROOM_FOR_BUFFERS_SETTLE_MS=0"
-    # Step 1 A/B matrix (Agent A handoff, STATUS.md). All toggles are live in
+    # Step 1 A/B matrix (a handoff, the gate record). All toggles are live in
     # the reconciled b90bb90 build; these presets only set environment.
     # Agent A wrote "VRAM_BUDGET_MB"; the real switch is PLUTO_VRAM_BUDGET_MB.
     [g1a0]="PLUTO_WINDOWS_BAR_MB=512 PLUTO_VRAM_BUDGET_MB=7500 PLUTO_TEXTURE_MAX=0"

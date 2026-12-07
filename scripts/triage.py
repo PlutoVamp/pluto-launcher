@@ -6,7 +6,7 @@ Reads a game log, a `./play.sh --report` file and/or a kernel journal excerpt
 named finding with a cause in plain words, the matched evidence line, a fix
 and a link to docs/troubleshooting.md.
 
-The signature table is built from this repo's evidence (GOALS.md gates G0 and
+The signature table is built from this repo's evidence (the gate record gates G0 and
 M0, board/facts, team/lessons.md, scripts/faults.py and the launcher's own
 refusal messages). Kernel/driver lines are classified by importing
 scripts/faults.py, so the two tools cannot drift into different taxonomies.
@@ -101,7 +101,7 @@ SIGNATURES: list[Signature] = [
         "Card memory ran full (NV_ERR_NO_MEMORY, ctxBufPoolReserve, NVKMS sysmem fallback or GspRmAlloc failed)",
         "The card's memory filled. At 4K output on a 12 GB card about 4 GB outside our own accounting grows until the card is full (F-0111); the driver then refuses allocations and the game stalls.",
         "Close other GPU programs and relaunch; Avoid 4K output on a 12 GB card until 4K is hidden (F-0111). After this the driver is in a faulted state: reboot before playing again.",
-        "GOALS.md G0; board/facts/F-0111.md; team/lessons.md 2026-12-01; scripts/faults.py (nv-err, ctx-buf-pool, nvkms-sysmem)",
+        "the gate record G0; board/facts/F-0111.md; team/lessons.md 2026-12-01; scripts/faults.py (nv-err, ctx-buf-pool, nvkms-sysmem)",
         fault_classes=("nv-err", "ctx-buf-pool", "nvkms-sysmem"),
         find_in=("journal", "log", "report"),
     ),
@@ -171,9 +171,9 @@ SIGNATURES: list[Signature] = [
     Signature(
         "mangohud-overlay",
         "The MangoHud overlay was loaded",
-        "Every fault log on record loaded the MangoHud overlay and none without it did; the mechanism is unknown (GOALS.md M0), so the overlay is a suspect in startup faults, not a proven cause.",
+        "Every fault log on record loaded the MangoHud overlay and none without it did; the mechanism is unknown (the gate record M0), so the overlay is a suspect in startup faults, not a proven cause.",
         "Run without the overlay: launch without ./play.sh --hud and with PLUTO_HUD=0. Keep it out of scored and gate runs until the M0 forward check has run.",
-        "GOALS.md G0 and M0; docs/reviews/2026-12-05-m0-overlay-free-gate.md; play.sh",
+        "the gate record G0 and M0; docs/reviews/2026-12-05-m0-overlay-free-gate.md; play.sh",
         patterns=(r"(?-i:\bMANGOHUD\b)",),
         find_in=("log", "report", "journal"),
     ),

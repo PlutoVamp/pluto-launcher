@@ -3,7 +3,7 @@ r"""bench/arm_compare.py — CPU-only GPU arm analyser and A/B comparator.
 
 Parses one pluto-launcher benchmark arm into a structured JSON record (stdout;
 optional ``--jsonl`` append), or compares two arm JSON records against the
-measured frame-time noise floor (8.8-9.8 ms, STATUS.md) and per-counter deltas.
+measured frame-time noise floor (8.8-9.8 ms, the gate record) and per-counter deltas.
 Stdlib only, Python 3.10+. Does not modify bench.sh or report.py.
 
 Log-line formats parsed (cited to repo sources)
@@ -77,7 +77,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Measured frame-time instrument floor from STATUS.md ("~8.8-9.8 ms").
+# Measured frame-time instrument floor from the gate record ("~8.8-9.8 ms").
 NOISE_FLOOR_LOW_MS = 8.8
 NOISE_FLOOR_HIGH_MS = 9.8
 DRAW_MATCH_MAX_PCT = 15.0
@@ -957,7 +957,7 @@ def format_comparison(
         f"delta={fmt_delta(delta, unit)}"
     )
     lines.append(
-        f"  noise floor (STATUS.md): {NOISE_FLOOR_LOW_MS:.1f}-{NOISE_FLOOR_HIGH_MS:.1f} ms"
+        f"  noise floor (the gate record): {NOISE_FLOOR_LOW_MS:.1f}-{NOISE_FLOOR_HIGH_MS:.1f} ms"
     )
     if delta is None:
         lines.append("  floor judgement: n/a (metric missing in A or B)")
@@ -976,12 +976,12 @@ def format_comparison(
             f"{NOISE_FLOOR_LOW_MS:.1f}-{NOISE_FLOOR_HIGH_MS:.1f} ms"
         )
 
-    # Draw-count balance check (STATUS.md: <= 15%)
+    # Draw-count balance check (the gate record: <= 15%)
     da = (a.get("frames") or {}).get("draws_median")
     db = (b.get("frames") or {}).get("draws_median")
     if da and db:
         diff_pct = abs(db - da) * 100.0 / min(da, db)
-        flag = "  !! >15% draw mismatch (STATUS.md)" if diff_pct > DRAW_MATCH_MAX_PCT else ""
+        flag = "  !! >15% draw mismatch (the gate record)" if diff_pct > DRAW_MATCH_MAX_PCT else ""
         lines.append(f"  draws/frame: A={da:.0f}  B={db:.0f}  diff={diff_pct:.1f}%{flag}")
 
     # Per-counter table

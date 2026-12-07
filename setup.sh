@@ -12,7 +12,7 @@ load_config
 
 # Which card (scripts/gpu-vendor.sh, through config.sh): nvidia, amd or none.
 # An AMD card counts only from 2 GB (a Ryzen desktop's integrated GPU does
-# not); it is experimental (Track E in GOALS.md), so its steps differ below.
+# not); it is experimental (Track E in the gate record), so its steps differ below.
 vendor=none
 if declare -F gpu_vendor >/dev/null; then vendor=$(gpu_vendor); fi
 

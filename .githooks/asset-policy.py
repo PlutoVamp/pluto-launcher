@@ -30,7 +30,7 @@ EXCEPTIONS = {
     "pluto-launcher.png",
 }
 
-# AGENTS.md, the three rules that are mechanically checkable here.
+# the project rules, the three rules that are mechanically checkable here.
 CLEAN_ROOM_PREFIXES = (
     "crates/charon_rt/",
     "crates/charon_pe/",
@@ -159,7 +159,7 @@ def gate_allows(signed, target):
 
 
 def rule_violations(path, content, signed):
-    """AGENTS.md rules: clean room, shaders under the signed gate."""
+    """the project rules rules: clean room, shaders under the signed gate."""
     problems = []
     if path.endswith(".rs") and path.startswith(CLEAN_ROOM_PREFIXES):
         for pattern, what in CLEAN_ROOM_PATTERNS:

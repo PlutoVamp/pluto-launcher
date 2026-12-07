@@ -3,7 +3,7 @@
 
 Reads a kernel journal excerpt (a file, or stdin: e.g. `journalctl -k -b |
 scripts/faults.py -`) plus an optional game log (`--game-log`), classifies
-every fault line into this project's taxonomy (GOALS.md gate G0,
+every fault line into this project's taxonomy (the gate record gate G0,
 board/facts, team/lessons.md and the runners' fault regexes), prints one
 next action per fault line, a summary (counts per class, first/last
 timestamps) and a verdict — CLEAN, FAULT (a fault with no kernel driver
@@ -59,7 +59,7 @@ CLASSES: list[FaultClass] = [
     FaultClass("xid-32", _xid("32"), "F-0070..F-0078; F-0072",
                "PBENTRY: invalid pushbuffer entry (intr0 00040000); the recurring startup device removal, ~3 s after launch.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. No guard toggles: startup-safe and descriptor-heap-off are closed (F-0075, F-0077); wait for the owner's reboot.", True),
-    FaultClass("xid-69", _xid("69"), "GOALS.md G0 caveat; F-0068",
+    FaultClass("xid-69", _xid("69"), "the gate record G0 caveat; F-0068",
                "On record once, together with Xid 32, at launch index 147 on boot 51d3cbc5; no solo occurrence yet.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact with the raw line.", True),
     FaultClass("xid-109", _xid("109"), "F-0077; play.sh",
@@ -74,7 +74,7 @@ CLASSES: list[FaultClass] = [
     FaultClass("nvkms-sysmem", r"Failed to allocate NVKMS video memory", "ab.sh:875-879; test-launcher.sh:357 (no fact yet)",
                "NVKMS could not allocate video memory and fell back to system memory; five such lines came 20 min before a startup Xid 32, so the runners count it fatal.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
-    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "GOALS.md G0; team/lessons.md 2026-12-01",
+    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "the gate record G0; team/lessons.md 2026-12-01",
                "The driver's context-buffer pool reserve failed; part of every fault regex this repo uses.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
     FaultClass("device-removed", r"host GPU device removed|device removed: 0x887A0005|DXGI_ERROR_DEVICE_REMOVED|host GPU failure", "F-0075; I-0043",
@@ -90,7 +90,7 @@ VERDICT_HELP = {
     "CLEAN": "no fault line in this excerpt",
     "NO-INPUT": "the excerpt was empty: nothing was checked, this is not CLEAN",
     "FAULT": "fault, but no kernel driver fault line in this excerpt: stop per the class action",
-    "REBOOT-REQUIRED": "kernel driver fault: the boot is faulted; stop GPU work, write bench/REBOOT-REQUIRED, file the fact; never reboot proactively (GOALS.md speed rules)",
+    "REBOOT-REQUIRED": "kernel driver fault: the boot is faulted; stop GPU work, write bench/REBOOT-REQUIRED, file the fact; never reboot proactively (the gate record speed rules)",
 }
 
 # --- timestamps: journalctl -o short-iso, and the no-year syslog form ------

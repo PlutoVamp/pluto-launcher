@@ -168,7 +168,7 @@ else
     warn "nvidia-smi unavailable or returned no GPU VRAM total"
 fi
 
-# Lower-spec PCs (GOALS.md, Track G). Every number the launcher sets was
+# Lower-spec PCs (the gate record, Track G). Every number the launcher sets was
 # measured on a 12 GB card, 32 GB of RAM and an NVMe disk; these say where a
 # PC is below that and what to try first. Advice, never a failure.
 if [[ "$vram_total" =~ ^[1-9][0-9]*$ ]] && (( vram_total < 10240 )); then
