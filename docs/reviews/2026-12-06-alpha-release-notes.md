@@ -37,7 +37,7 @@ above; the clean run is. Expect occasional instability (a crash mid-run) on this
 - 32 GB of RAM; 16 GB is not viable. DDR4 is fine — it is capacity, not
   memory generation, that matters. A 12 GB card is the supported class.
 - Proton Experimental installed through Steam (that is all Steam is for).
-- Microsoft's `d3dcompiler_47.dll` from your own Windows install.
+- Microsoft's `d3dcompiler_47.dll`, version 10 or newer. Linux and Proton do not include it, but `setup.sh` finds a copy already on the PC.
 - Your own copy of the game.
 
 ## Install from the bundle

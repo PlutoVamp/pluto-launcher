@@ -63,8 +63,11 @@ Enjoy. :)
   browsers and Discord first.
 - **Proton Experimental**, installed through Steam (Library, then the Tools
   filter, then "Proton Experimental").
-- Microsoft's `d3dcompiler_47.dll` from a Windows 10 or 11 install
-  (`C:\Windows\System32`).
+- Microsoft's `d3dcompiler_47.dll`, version 10 or newer. Windows has it in
+  `C:\Windows\System32`; Linux does not. Proton ships Wine's own compiler
+  (6.3.9600), which this layer cannot use. If a Windows install, a game folder
+  or a Proton prefix on this PC already has one, `./setup.sh` finds it and
+  copies it; otherwise it asks for the path.
 - Your own copy of the game.
 
 > **Steam is only where Proton comes from.** The game is not added to Steam,
@@ -87,7 +90,7 @@ itself, and can be run again at any time (`./setup.sh --check` only reports):
 2. Proton Experimental (installed through Steam)
 3. the faster copy of Proton, with a faster Wine server (built once, 10-20 minutes)
 4. vkd3d-proton (pinned to `71cae091` with SHA-256 checks on both DLLs and the release fallback archive)
-5. `d3dcompiler_47.dll` (searches common local folders first; override search paths with `PLUTO_DLL_SEARCH_DIRS`)
+5. `d3dcompiler_47.dll` (finds a Microsoft copy in game folders, Proton prefixes and Downloads; `PLUTO_DLL_SEARCH_DIRS` overrides)
 6. where your game is
 7. building the game layer, and a **Pluto Launcher** entry in your app menu
 8. this PC's Linux side: ntsync, the memory-map limit, RAM and swap, an early

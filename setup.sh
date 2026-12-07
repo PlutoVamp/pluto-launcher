@@ -12,7 +12,7 @@ load_config
 
 # Which card (scripts/gpu-vendor.sh, through config.sh): nvidia, amd or none.
 # An AMD card counts only from 2 GB (a Ryzen desktop's integrated GPU does
-# not); it is experimental (Track E in the gate record), so its steps differ below.
+# not); it is experimental (Track E in GOALS.md), so its steps differ below.
 vendor=none
 if declare -F gpu_vendor >/dev/null; then vendor=$(gpu_vendor); fi
 
@@ -187,7 +187,8 @@ else
     [[ -f "$current" ]] && warn "$current is too old or Wine's own (version $(dll_version "$current" || echo unknown))"
     # Copies on this PC that would do: other Wine/Proton prefixes, Downloads.
     # PLUTO_DLL_SEARCH_DIRS: colon-separated folders to search instead of the default.
-    default_dll_dirs="$HOME/.wine:$HOME/Games:$HOME/Downloads:$HOME/.local/share/Steam/steamapps/compatdata"
+    default_dll_dirs="$HOME/.wine:$HOME/Games:$HOME/Downloads:$HOME/.local/share/Steam/steamapps/compatdata:$HOME/.local/share/Steam/steamapps/common:$HOME/.steam/steam/steamapps/common:$PLUTO_DATA/proton/pfx"
+    [[ -n "${GAME:-}" ]] && default_dll_dirs="$default_dll_dirs:${GAME%/*}"
     IFS=':' read -r -a dll_search_dirs <<< "${PLUTO_DLL_SEARCH_DIRS:-$default_dll_dirs}"
     search_existing=()
     for d in "${dll_search_dirs[@]}"; do
