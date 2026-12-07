@@ -4,7 +4,7 @@
 Reads a kernel journal excerpt (a file, or stdin: e.g. `journalctl -k -b |
 scripts/faults.py -`) plus an optional game log (`--game-log`), classifies
 every fault line into this project's taxonomy (the gate record gate G0,
-board/facts, team/lessons.md and the runners' fault regexes), prints one
+board/facts, the fault notes and the runners' fault regexes), prints one
 next action per fault line, a summary (counts per class, first/last
 timestamps) and a verdict — CLEAN, FAULT (a fault with no kernel driver
 line here: game-log device removal or the OOM killer) or REBOOT-REQUIRED
@@ -53,7 +53,7 @@ CLASSES: list[FaultClass] = [
     FaultClass("xid-13", _xid("13"), "F-0028, F-0029",
                "A GPU program faulted (an access out of range); on record from the launcher's unscrolled window (fixed) and with ray tracing on.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. If the pid is the game with RT on: play without RT (play.sh).", True),
-    FaultClass("xid-31", _xid("31"), "team/lessons.md 2026-12-01; play.sh",
+    FaultClass("xid-31", _xid("31"), "the fault notes; play.sh",
                "A GPU memory-page (MMU) fault; on record as intermittent startup spikes under card-memory pressure.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. Next run: close other GPU apps; PLUTO_VRAM_BUDGET_MB=7000 (play.sh).", True),
     FaultClass("xid-32", _xid("32"), "F-0070..F-0078; F-0072",
@@ -74,7 +74,7 @@ CLASSES: list[FaultClass] = [
     FaultClass("nvkms-sysmem", r"Failed to allocate NVKMS video memory", "ab.sh:875-879; test-launcher.sh:357 (no fact yet)",
                "NVKMS could not allocate video memory and fell back to system memory; five such lines came 20 min before a startup Xid 32, so the runners count it fatal.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
-    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "the gate record G0; team/lessons.md 2026-12-01",
+    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "the gate record G0; the fault notes",
                "The driver's context-buffer pool reserve failed; part of every fault regex this repo uses.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
     FaultClass("device-removed", r"host GPU device removed|device removed: 0x887A0005|DXGI_ERROR_DEVICE_REMOVED|host GPU failure", "F-0075; I-0043",
