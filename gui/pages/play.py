@@ -15,7 +15,7 @@ from typing import Callable
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from .. import config_table, discord_rpc, quality as q
+from .. import config_table, quality as q
 from ..commands import CommandRunner
 from ..first_run import parse_commits_behind, update_sentence
 from ..play_state import (
@@ -100,8 +100,6 @@ class PlayPage(Gtk.Box):
         self._needs: dict[str, int] = {}
         self._syncing = False
         self._choice_error = ""
-        self._discord_synced = False
-        self._discord_syncing = False
         # One text axis: the sentence's lead words hang in the left margin and
         # every other block starts where the chosen words start.
         self._lead = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
@@ -218,38 +216,6 @@ class PlayPage(Gtk.Box):
         self._lead.add_widget(rt_lead)
         grid.attach(rt_lead, 0, 5, 1, 1)
         grid.attach(self.rt_check, 1, 5, 1, 1)
-
-        # Discord Rich Presence is optional and off by default. The id is the
-        # Discord application's public id (not a token); the presence talks
-        # only to the local Discord client's socket, nothing over the network.
-        self.discord_check = Gtk.CheckButton(label="Show in Discord")
-        self.discord_check.set_tooltip_text(
-            "Shows 'Pluto Launcher' in your Discord profile, with 'In the "
-            "launcher' or 'Playing the game'. Off by default; needs the Discord "
-            "application ID below and the Discord app running. Nothing leaves this PC.")
-        self.discord_check.add_css_class("pluto-option-title")
-        discord_lead = Gtk.Label(label="and", xalign=1.0)
-        discord_lead.add_css_class("pluto-lead")
-        discord_lead.set_valign(Gtk.Align.BASELINE_CENTER)
-        self._lead.add_widget(discord_lead)
-        grid.attach(discord_lead, 0, 8, 1, 1)
-        grid.attach(self.discord_check, 1, 8, 1, 1)
-
-        id_lead = Gtk.Label(label="app ID", xalign=1.0)
-        id_lead.add_css_class("pluto-lead")
-        id_lead.set_valign(Gtk.Align.BASELINE_CENTER)
-        self._lead.add_widget(id_lead)
-        self.discord_id = Gtk.Entry()
-        self.discord_id.set_placeholder_text("Discord application ID")
-        self.discord_id.set_width_chars(20)
-        self.discord_note = _label("", "pluto-meta", wrap=True)
-        id_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        id_box.append(self.discord_id)
-        id_box.append(self.discord_note)
-        grid.attach(id_lead, 0, 9, 1, 1)
-        grid.attach(id_box, 1, 9, 1, 1)
-        self.discord_check.connect("toggled", self._on_discord_toggled)
-        self.discord_id.connect("activate", self._on_discord_id_activate)
 
         # The measured contract: a number only from its own run, else "not measured yet".
         self.preset_measured = _label("", "pluto-meta", wrap=True)
@@ -514,73 +480,7 @@ class PlayPage(Gtk.Box):
         if report.kind == "error":
             self.exit_title.add_css_class("is-error")
 
-    def _discord_values(self) -> tuple[bool, str]:
-        saved = config_table.read_saved(self.runner.repo)
-        env = config_table.env_overrides()
-        on = env.get("PLUTO_DISCORD_RPC", saved.get("PLUTO_DISCORD_RPC", "0")).strip() == "1"
-        client_id = env.get("PLUTO_DISCORD_CLIENT_ID", saved.get("PLUTO_DISCORD_CLIENT_ID", "")).strip()
-        return on, client_id
-
-    def _sync_discord(self) -> None:
-        """Show the saved setting once; refresh() must not fight the keyboard."""
-        on, client_id = self._discord_values()
-        env = config_table.env_overrides()
-        self._discord_syncing = True
-        self.discord_id.set_text(client_id)
-        self.discord_id.set_sensitive("PLUTO_DISCORD_CLIENT_ID" not in env)
-        self.discord_check.set_active(on)
-        self.discord_check.set_sensitive(
-            "PLUTO_DISCORD_RPC" not in env and discord_rpc.valid_client_id(client_id))
-        self._discord_syncing = False
-        if on and not discord_rpc.valid_client_id(client_id):
-            self.discord_note.set_label("Set the Discord application ID first (17-20 digits).")
-        elif on:
-            self.discord_note.set_label("Shown in Discord.")
-        else:
-            self.discord_note.set_label("")
-
-    def _on_discord_toggled(self, button: Gtk.CheckButton) -> None:
-        if self._discord_syncing:
-            return
-        on = button.get_active()
-        client_id = self.discord_id.get_text().strip()
-        if on and not discord_rpc.valid_client_id(client_id):
-            self._discord_syncing = True
-            button.set_active(False)
-            self._discord_syncing = False
-            self.discord_note.set_label("Enter the Discord application ID first (17-20 digits).")
-            return
-        self._save_discord("PLUTO_DISCORD_RPC", "1" if on else "0")
-        if client_id:
-            self._save_discord("PLUTO_DISCORD_CLIENT_ID", client_id)
-        app = self.get_root().get_application() if self.get_root() is not None else None
-        if hasattr(app, "apply_discord"):
-            app.apply_discord()
-        self.discord_note.set_label("Shown in Discord." if on else "")
-
-    def _on_discord_id_activate(self, entry: Gtk.Entry) -> None:
-        client_id = entry.get_text().strip()
-        valid = discord_rpc.valid_client_id(client_id)
-        frozen = "PLUTO_DISCORD_CLIENT_ID" in config_table.env_overrides()
-        self.discord_check.set_sensitive(valid and not frozen)
-        if valid:
-            self._save_discord("PLUTO_DISCORD_CLIENT_ID", client_id)
-            self.discord_note.set_label("Press Show in Discord to appear.")
-        else:
-            self.discord_note.set_label("A Discord application ID is 17-20 digits.")
-
-    def _save_discord(self, key: str, value: str) -> None:
-        try:
-            argv = config_table.save_argv(key, value)
-        except ValueError as exc:
-            self.discord_note.set_label(f"Not saved: {exc}")
-            return
-        subprocess.run(argv, cwd=self.runner.repo, shell=False, check=False)
-
     def refresh(self) -> None:
-        if not self._discord_synced:
-            self._discord_synced = True
-            self._sync_discord()
         gate = self.runner.refresh_gate()
         game = read_game_selection()
         play_pid = self.runner.running_pid("play")

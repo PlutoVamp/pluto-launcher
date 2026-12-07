@@ -15,27 +15,10 @@ python3 -m gui.app --play   # the window, then the game starts from it
 through the UI first, and the window comes back when the game ends. The gate is
 still checked, so in a no-GPU window it shows the reason instead of starting.
 
-Play/Warm/A-B/Build-evidence are disabled while `.agent-lock` says `NONE` or
+Play/Warm/Stop/Fullscreen are disabled while `.agent-lock` says `NONE` or
 `bench/REBOOT-REQUIRED` exists; the Doctor button stays available. Series S is
 the default profile; Series X is a per-launch `PLUTO_NVIDIA_RES=1440` override
 and is never persisted silently.
-
-## Discord Rich Presence (optional, off by default)
-
-The Play page has **Show in Discord** and an **app ID** field. Off by default.
-
-1. Create an application in the Discord Developer Portal. Rich Presence needs
-   its **application ID**; that id is public (it names the application, it is
-   not a token or a secret).
-2. Paste the ID (17–20 digits) into the field and press Enter.
-3. Tick **Show in Discord**.
-
-Discord then shows "Pluto Launcher", with "In the launcher" or "Playing the
-game". The client talks only to the local Discord client's Unix socket
-(`$XDG_RUNTIME_DIR/discord-ipc-N`, `gui/discord_rpc.py`): no network request,
-no account, no token. With Discord closed it retries quietly and shows
-nothing. The same setting without the window: `PLUTO_DISCORD_RPC=1` and
-`PLUTO_DISCORD_CLIENT_ID=<id>` in the config (`scripts/config.sh`).
 
 ## Ray tracing (experimental)
 

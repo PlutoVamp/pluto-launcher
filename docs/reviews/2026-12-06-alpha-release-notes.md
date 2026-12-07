@@ -38,14 +38,14 @@ above; the clean run is. Expect occasional instability (a crash mid-run) on this
   memory generation, that matters. A 12 GB card is the supported class.
 - Proton Experimental installed through Steam (that is all Steam is for).
 - Microsoft's `d3dcompiler_47.dll`, version 10 or newer. Linux and Proton do not include it, but `setup.sh` finds a copy already on the PC.
-- Your own copy of the game.
+- Your own copy of the title.
 
 ## Install from the bundle
 
 ```sh
 tar -xzf pluto-launcher-*.tar.gz
 cd pluto-launcher-*
-./setup.sh          # finds your game, Proton and the DLL; no Rust build needed
+./setup.sh          # finds your title, Proton and the DLL; no Rust build needed
 ./play.sh --doctor  # read-only check of what setup found
 ./setup.sh --check  # what is still missing, if anything
 ```
@@ -53,7 +53,7 @@ cd pluto-launcher-*
 On a 21:9, 16:10 or 4:3 panel, choose **borderless (keeps aspect)** in the
 launcher's Display list (or `PLUTO_DISPLAY=borderless ./play.sh`): the picture
 keeps its aspect instead of being stretched. The bundle carries the prebuilt
-runtime, so `setup.sh` skips Rust, cargo-xwin and the game-layer build. `setup.sh` offers to compile the opening shaders at
+runtime, so `setup.sh` skips Rust, cargo-xwin and the runtime-layer build. `setup.sh` offers to compile the opening shaders at
 the end (~4 minutes); otherwise the first launch does it. Later launches reuse
 them.
 
@@ -64,14 +64,14 @@ them.
   issue, not a rare edge. Keep the frame-rate counter off: every early crash in
   our logs had it on.
 - **Memory:** about 94 % of a 12 GB card and ~20 GB of system RAM in use at the
-  measured settings. Close other games and Discord.
+  measured settings. Close other GPU and RAM apps, including Discord.
 - **Upscaler modes that crash the title at load** are refused: native AA
   (DLSS or FSR) and FSR balanced / performance / ultra performance. DLSS
   quality, balanced, performance and ultra performance, and FSR quality, run.
 - **4K output does not hold on 12 GB.** It runs for seconds, then falls to
   1–3 fps once card memory is full. Not offered as a profile.
 - **HDR is not supported in this build.** The runtime never asks for an HDR
-  swap chain, so Windows HDR mode reaches the game as SDR.
+  swap chain, so Windows HDR mode reaches the title as SDR.
 - **Ray tracing is experimental and not offered.** It draws, but rays miss
   structure pages.
 - **Visual reports are unverified:** black-floor gunfight artifact, cutscene

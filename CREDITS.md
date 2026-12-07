@@ -1,13 +1,13 @@
 # Credits
 
 Pluto Launcher is other people's work with a little on top. Everything here is
-GPL-3.0-or-later, as every project it takes from. No game files,
+GPL-3.0-or-later, as every project it takes from. No original title files,
 binaries or NVIDIA/Microsoft files are in it: the builds are made from the
 pinned public commits below, with the patches in `scripts/bases/`.
 
 The runtime is GPL-3.0 open source, built by applying this repository's patches
 to the GPL-3.0 sources below, so the patched tree and every binary built from it
-are derivative works and stay GPL-3.0. What the project claims about game
+are derivative works and stay GPL-3.0. What the project claims about original title
 material, and what enforces it, is in the README and `docs/asset-policy.md`.
 
 ## The layer and the Linux port
@@ -112,7 +112,7 @@ Looked at and not taken (2026-11-27):
   emulated node test.
 - [brcly/TuxBox](https://github.com/brcly/TuxBox) and
   [RickyDivjakovski/Revenge](https://github.com/RickyDivjakovski/Revenge): by
-  their own READMEs, no retail game is playable.
+  their own READMEs, no retail title is playable.
 
 ## Tried before and since removed
 

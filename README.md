@@ -3,14 +3,14 @@
 <h1 align="center">Pluto Launcher</h1>
 
 <p align="center">
-  <b>Play an Xbox Series title you own on Linux, on an NVIDIA card.</b><br>
+  <b>A launcher that brings Xbox Series titles to Linux.</b><br>
   <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
   <a href="https://plutovamp.github.io/pluto-launcher/">Project site</a> ·
   <a href="#if-something-goes-wrong">Troubleshooting</a>
 </p>
 
-Pluto Launcher runs the game's own code on the PC's CPU, through Proton and an
+Pluto Launcher runs the title's own code on the PC's CPU, through Proton and an
 open-source compatibility layer, and tunes it for one card: an NVIDIA RTX 5070
 with 12 GB. It is an early public alpha, made by one person in their spare
 time. Every source it builds on is credited in [CREDITS.md](CREDITS.md), and
@@ -23,9 +23,9 @@ every number it publishes comes with the log it was read from.
 | Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
 | Licence | GPL-3.0 |
 
-> **No game files are in this repository**, nor any NVIDIA or Microsoft files.
-> You supply your own copy of the game and Microsoft's `d3dcompiler_47.dll`.
-> [What is claimed, and what enforces it](#clean-room-and-no-game-files)
+> **No original title files are in this repository**, nor any NVIDIA or Microsoft files.
+> You supply your own copy of the title and Microsoft's `d3dcompiler_47.dll`.
+> [What is claimed, and what enforces it](#clean-room-and-no-original-files)
 
 ## Status
 
@@ -39,7 +39,7 @@ card two ran the card out of memory. Start a session on a fresh boot, and read
 
 ## What it does
 
-- **Runs the game, not an emulation of it.** The title's x86-64 code executes
+- **Runs the title, not an emulation of it.** The title's x86-64 code executes
   directly on your CPU. The Xbox layer, the Windows boundary and the graphics
   API are translated underneath it. [What "native" means here](#what-does-native-mean-here).
 - **The console profile, tuned for one PC.** 720 render / 1080 output, Series S
@@ -50,14 +50,14 @@ card two ran the card out of memory. Start a session on a fresh boot, and read
 - **Shaders translated once and cached.** The console's precompiled shaders go
   through our translator, and every pipeline made is kept on disk. The first
   launch compiles the opening set (about four minutes); later launches reuse it
-  and the game makes only what you touch.
+  and the title makes only what you touch.
 - **One measured PC.** One card, one driver, one profile. Numbers are published
   with the run they came from, including the ones that are bad.
 
 ## What does "native" mean here?
 
 **It does not mean "no translation layer."** The console and this PC are both
-x86-64, so the game's machine code runs directly on the CPU: there is no
+x86-64, so the title's machine code runs directly on the CPU: there is no
 emulator, no virtual machine and no recompiled port. What is translated is the
 console around that code: Xbox's D3D12Xbox and OS calls are answered by the
 Pluto layer, Windows by Proton, and D3D12 plus the title's shaders by
@@ -65,7 +65,7 @@ vkd3d-proton on Vulkan.
 
 So the CPU side is native and the graphics side is translated. It is not a
 source port, and it is not a Linux binary. When this project says "native", it
-means the game's own code is running as host code, not being emulated.
+means the title's own code is running as host code, not being emulated.
 
 ## Built from the bottom up
 
@@ -93,8 +93,8 @@ that cannot hold them. This alpha is that small profile on purpose; it is a
   track: the design builds the structures on the host and emits the ray queries
   generically, rather than shipping per-scene replacement shaders. It is not
   ready and it is not part of the alpha.
-- **The clean room is real.** No game files, no shader dumps, no decompiled
-  code. The runtime is GPL-3 upstream plus our patches; the game is read from
+- **The clean room is real.** No original title files, no shader dumps, no decompiled
+  code. The runtime is GPL-3 upstream plus our patches; the title is read from
   your copy at run time.
 
 ## Story, cutscenes and stutter
@@ -111,7 +111,7 @@ one gunfight, flashing windows) are listed with their status under
 **This is** a launcher and a compatibility layer for one Xbox Series title, on
 one class of Linux PC, with its source and patches under GPL-3.0.
 
-**This is not** an emulator, a source port, a game or asset download, or a
+**This is not** an emulator, a source port, a title or asset download, or a
 finished product. It is not ready for AMD, 10 GB cards or 4K, and it does not
 promise 30 fps, working ray tracing or every visual effect the console had.
 
@@ -123,10 +123,10 @@ promise 30 fps, working ray tracing or every visual effect the console had.
 | Graphics | NVIDIA card of the 12 GB class; RTX 5070 is the reference; driver 620.85.02 exactly |
 | Memory | 32 GB of RAM; 16 GB is not viable, 24 GB is untested |
 | Proton | Proton Experimental, installed through Steam |
-| Microsoft DLL | `d3dcompiler_47.dll` version 10 or newer; often already in a game folder or Proton prefix, and `setup.sh` finds it |
-| Game | your own copy; nothing is bundled |
+| Microsoft DLL | `d3dcompiler_47.dll` version 10 or newer; often already in a install folder or Proton prefix, and `setup.sh` finds it |
+| Title | your own copy; nothing is bundled |
 
-Steam is only where Proton comes from. The game is not added to Steam, Steam
+Steam is only where Proton comes from. The title is not added to Steam, Steam
 does not need to run, and nothing signs in to it.
 
 ## Install
@@ -140,7 +140,7 @@ cd pluto-launcher-*
 ./play.sh
 ```
 
-The bundle carries the prebuilt game layer. `setup.sh` finds the game, Proton
+The bundle carries the prebuilt runtime layer. `setup.sh` finds the title, Proton
 and the Microsoft DLL, and offers to compile the opening shaders (about four
 minutes).
 
@@ -154,7 +154,7 @@ cd pluto-launcher
 
 `setup.sh` walks through eight steps and asks only what it cannot find itself:
 build tools, Proton Experimental, the faster Proton copy (10–20 minutes),
-pinned vkd3d-proton, the Microsoft DLL, the game, the game layer and the Linux
+pinned vkd3d-proton, the Microsoft DLL, the title, the runtime layer and the Linux
 side (ntsync, memory-map limit, swap, OOM handler, resizable BAR, NVIDIA
 modesetting, CPU profile). `./setup.sh --check` only reports.
 
@@ -172,6 +172,15 @@ Then start **Pluto Launcher** from the app menu, or run `./play.sh`.
 | HDR | not supported in this build |
 | Launch | start on a fresh boot; startup driver faults are the biggest open issue |
 
+## Next up
+
+- **More stability for lower cards.** The alpha targets the 12 GB class; 10 GB
+  and smaller cards still meet the memory floor.
+- **Ray tracing.** The opt-in track: host-built structures and translated ray
+  queries, not per-scene replacement shaders. Off by default until it is measured.
+- **Controller prompts and fixes.** Prompt glyphs and the remaining controller
+  edge cases.
+
 ## How it runs
 
 ```
@@ -187,7 +196,7 @@ Then start **Pluto Launcher** from the app menu, or run `./play.sh`.
 ```
 
 The runtime is GPL-3.0 open source, built from the credited upstream projects
-plus our patches; its source ships with every binary. Nothing from the game is
+plus our patches; its source ships with every binary. Nothing from the title is
 in this repository.
 
 ## Everyday use
@@ -197,21 +206,21 @@ in this repository.
 | play | **Pluto Launcher** in the app menu, or `./play.sh` |
 | play with the MangoHud overlay | `./play.sh --hud` (`PLUTO_HUD=1` always) |
 | precompile known pipelines ahead of time | `./play.sh --warm`; add `PLUTO_PRELOAD=1` to do the opening set before every Play |
-| end a game left running | `./play.sh --stop` |
+| end a session left running | `./play.sh --stop` |
 | check the runtime, caches and your hardware (read-only) | `./play.sh --doctor` |
-| add Pluto Launcher to Steam (Big Picture and Deck game mode) | `./play.sh --steam-shortcut` (`--remove` takes it out) |
+| add Pluto Launcher to Steam (Big Picture and Deck Deck mode) | `./play.sh --steam-shortcut` (`--remove` takes it out) |
 | rebuild the faster Proton after Steam updates Proton Experimental, and update this repository | `./update.sh` |
 | check that everything is still in place | `./setup.sh --check` |
 
-Closing the window or pressing Ctrl-C ends the game, and only Pluto
-Launcher's own Wine programs. A second start while the game runs is refused.
-More switches, and what `play.sh` does around the game, are under
+Closing the window or pressing Ctrl-C ends the title, and only Pluto
+Launcher's own Wine programs. A second start while the title runs is refused.
+More switches, and what `play.sh` does around the title, are under
 [For developers and testers](#for-developers-and-testers).
 
 `./play.sh --steam-shortcut` adds **Pluto Launcher** to every Steam account on
-the PC as a non-Steam game running this checkout's `play.sh` (which opens the
-launcher; Play starts the game), so it can be started from Steam, Big Picture
-and Steam Deck's game mode. Steam must be closed: the script refuses while it
+the PC as a non-Steam entry running this checkout's `play.sh` (which opens the
+launcher; Play starts the title), so it can be started from Steam, Big Picture
+and Steam Deck's mode. Steam must be closed: the script refuses while it
 is running, copies `shortcuts.vdf` to `shortcuts.vdf.pluto-bak-<time>` first,
 and replaces the file atomically. Running it again updates the same entry
 instead of adding another. It prints the shortcut's grid id, which names the
@@ -232,7 +241,7 @@ Resolution and Upscaler lists):
 | Switch | Values |
 |---|---|
 | `PLUTO_RES` | `720-1080` (default), `1080`, `1080-1440`, `1440`, `4k` |
-| `PLUTO_UPSCALER` | `title` (default, the game's own FidelityFX path), `dlss-<mode>`, `fsr-<mode>` |
+| `PLUTO_UPSCALER` | `title` (default, the title's own FidelityFX path), `dlss-<mode>`, `fsr-<mode>` |
 
 `<mode>` is one of `dlaa`, `quality`, `balanced`, `performance`,
 `ultraperformance`. For example `PLUTO_RES=4k PLUTO_UPSCALER=dlss-quality ./play.sh`.
@@ -240,8 +249,8 @@ Resolution and Upscaler lists):
 - **DLSS** is NVIDIA only. `setup.sh` fetches NVIDIA's Streamline files under
   NVIDIA's licence; none of them are in this repository. DLSS frame
   generation is `PLUTO_FRAMEGEN=1` with DLSS, and its number is "shown FPS",
-  not the game's frame time.
-- **`fsr-<mode>`** uses the game's own FidelityFX path and works on any card.
+  not the title's frame time.
+- **`fsr-<mode>`** uses the title's own FidelityFX path and works on any card.
 - **No frame rate is published for these presets yet.** They are tested
   offline (the preset checks); the first measurements are still to be
   run, and a number appears on the
@@ -273,7 +282,7 @@ That handles an AMD card's memory, its fault messages and Mesa's shader cache,
 and skips the NVIDIA-only pieces. **It has never been run on an AMD card**:
 the settings are NVIDIA's and nothing is measured. If you try it, a log from
 your run is what turns "experimental" into a claim. An AMD card under 2 GB
-(a Ryzen's integrated graphics) is never taken for the game's card.
+(a Ryzen's integrated graphics) is never taken for the title's card.
 
 ### Ray tracing
 
@@ -285,35 +294,33 @@ track (the RT track), never part of a frame-time claim.
 
 1. Run `./play.sh --doctor`. It is read-only and says what to try first,
    including on a card under 10 GB, RAM plus swap under 40 GB, or a spinning
-   disk under the game or its caches.
+   disk under the title or its caches.
 2. Read the **Logs** tab, or `play.log` under
    `${XDG_STATE_HOME:-~/.local/state}/pluto-launcher`.
 3. If the screen freezes, `play.sh` captures a stall report there and offers
-   an **End the game** button. If the card ever hangs
+   an **End the title** button. If the card ever hangs
    (`journalctl -k` shows `NVRM: Xid`), see the notes at the top of `play.sh`.
 4. Reporting a bug: include the `./play.sh --doctor` output, the run log
    (`play.raw.log` in the same folder), and the exact command you used.
 
-Known problems today, in short: black or smeared wall textures, frosted glass
-over a face in places, models and textures loading late when the card's memory
-is full, trees flashing in the biggest scenes, and slowdowns to 2-4 fps when
-RAM runs out. A free-play run also reported skin tone, green-textured arms,
+Known problems today, in short: black or smeared wall textures, models and textures loading late when the
+card's memory is full, and slowdowns to 2-4 fps when RAM runs out. A free-play run also reported skin tone, green-textured arms,
 glasses flashing and bright windows; those reports are not yet triaged. The
 list with causes and numbers is under
 [For developers and testers](#for-developers-and-testers).
 
-## Clean room and no game files
+## Clean room and no original files
 
-**What this covers:** how the project handles the game, and the code we write
+**What this covers:** how the project handles the title, and the code we write
 to change its behaviour. The runtime is GPL-3.0 open source, built from credited
 upstream code plus our patches (see [CREDITS.md](CREDITS.md)). Each claim says
 what enforces it.
 
-**1. Original game material is never stored in this repository.** The asset
-policy ([docs/asset-policy.md](docs/asset-policy.md)) bars the game's files and
+**1. Original title material is never stored in this repository.** The asset
+policy ([docs/asset-policy.md](docs/asset-policy.md)) bars the title's files and
 assets (models, textures, shaders, audio, video, archives), its executable or
 any part of it, and dumps or verbatim copies: converted assets, shader dumps,
-extracted tables, screenshots, pasted SDK text. The game is read from the folder
+extracted tables, screenshots, pasted SDK text. The title is read from the folder
 you point `setup.sh` at, and you must own it; generated lifts, caches and saves
 stay on your machine and are never shared.
 
@@ -323,10 +330,10 @@ stay on your machine and are never shared.
   long hex or base64 runs. It is switched on in the maintainer's checkout
   through `core.hooksPath`; a fresh clone does not turn it on by itself.
 - **Kept by policy and review, not by a tool:** the hook only reads staged
-  files, so the ban on original game material in commit messages, logs,
+  files, so the ban on original title material in commit messages, logs,
   prompts and reports rests on the written policy.
 - **What the policy does allow**, so that the claim is no larger than the
-  truth: our own code written from observed behaviour (never the game's
+  truth: our own code written from observed behaviour (never the title's
   decompiled code, which stays on your machine), plus build identity hashes, short
   byte-pattern signatures that locate a function, per-build offsets of functions
   a patch hooks (under names we chose), and small interoperability constants.
@@ -348,8 +355,8 @@ Those projects are credited in [CREDITS.md](CREDITS.md).
 
 ## How this is made
 
-This is a solo project made by a fan. It is not affiliated with any game
-publisher, or with NVIDIA or Microsoft, and every copy of the game is the
+This is a solo project made by a fan. It is not affiliated with any title
+publisher, or with NVIDIA or Microsoft, and every copy of the title is the
 player's own.
 
 A lot of the work here is done with AI agents: Claude, OpenCode and NVIDIA's
@@ -360,7 +367,7 @@ test them on this one PC. What I do not do is hand an agent "make no mistakes"
 and ship whatever comes back. Every change is measured here, and the record of what passed and what did not
 stays in the development tree.
 
-It has made me a lot more interested in game development and in actually
+It has made me a lot more interested in title development and in actually
 reading and learning how this layer works. Fixes are coming. This stays a solo
 project on purpose. One person's quality bar, one tone, no meme names, and none
 of the drama that projects leaning heavily on AI attract. It is my side hobby
@@ -374,7 +381,7 @@ Pluto Launcher is built from other people's work. The main sources:
 
 - [Marvisak/VIctory](https://github.com/Marvisak/VIctory): the original open-source project; our first tests ran on it, and the runtime lineage we build on (through foxhound) starts there.
 - [BrayanOfficiel/VIctory-linux](https://github.com/BrayanOfficiel/VIctory-linux): where this repository started (its first Proton scripts and the faster Wine server).
-- [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound): the build the game runs on.
+- [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound): the build the title runs on.
 - [ValveSoftware/Proton](https://github.com/ValveSoftware/Proton) and [wine](https://github.com/ValveSoftware/wine), [HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and [doitsujin/dxvk](https://github.com/doitsujin/dxvk).
 
 [CREDITS.md](CREDITS.md) lists every project, which patch came from where,
@@ -394,9 +401,9 @@ clean-room project with no GPL code or patches, not a relabel of this one.
 
 ## Support the project
 
-Pluto Launcher is free and stays GPL-3.0. If it gets you into the game, the tip
-jar is on the [project site](https://plutovamp.github.io/pluto-launcher/) — one
-link, no account needed. Nothing in the launcher is gated behind it.
+Pluto Launcher is free and stays GPL-3.0. If it gets you into the title, the tip
+jar is at [ko-fi.com/plutovamp](https://ko-fi.com/plutovamp) — one link, no
+account needed. Nothing in the launcher is gated behind it.
 
 ## For developers and testers
 
@@ -412,7 +419,7 @@ Everything below is detail. It is kept here, not deleted, so nothing is lost.
 | **Speed** | ~24–27 fps on the 300 s run with `PLUTO_TEXTURE_MAX=1024`, 12 GB RTX 5070 (2026-12-01 A/B control arms, `v082old`: 24.6–26.8 fps median, p10 21–23); older porch bench 18–20 fps |
 | **Picture** | heat-haze/in-scattering pass on (`731a39171b568298`), tuned light stand-ins (`AMBIENT=0.8`, `AMBIENT_SPECULAR=0.25`, `AMBIENT_SPECULAR_ALPHA=0`, `AMBIENT_SHADE=1.3,1.0`, `AMBIENT_AIR=1.5`) |
 | **Tested on** | CachyOS (kernel 7.3), Ryzen 7 9800X3D, 32 GB RAM (31.1 GB reported), RTX 5070 12 GB (driver 620.85.02, open module, resizable BAR on; the earliest rows in the notes are 620.70.06) |
-| **Stack** | Proton Experimental 11 with the view-tree Wine server, pinned vkd3d-proton `71cae091` (SHA-256 checked), ntsync, isolated per-game NVIDIA shader cache |
+| **Stack** | Proton Experimental 11 with the view-tree Wine server, pinned vkd3d-proton `71cae091` (SHA-256 checked), ntsync, isolated per-title NVIDIA shader cache |
 | **Limit now** | **CPU-bound**: `preparing` 23.3 ms and `copy-back` 10.6 ms against 2.3 ms on the GPU (fresh 1800 s soak, [alpha package](docs/reviews/2026-12-04-alpha-package.md)); whole-card VRAM peaks at 94 %. 20–25 fps, not 30 |
 
 </details>
@@ -440,53 +447,53 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
 </details>
 
 <details>
-<summary><b>What <code>play.sh</code> does around the game</b></summary>
+<summary><b>What <code>play.sh</code> does around the title</b></summary>
 
-- **One game at a time.** A second start while the game runs (or while a
-  game left behind is still running) is refused, so RAM isn't needed twice.
+- **One title at a time.** A second start while the title runs (or while a
+  title left behind is still running) is refused, so RAM isn't needed twice.
 - **Isolated NVIDIA shader cache, warm canary, and an optional warm.** `run.sh`
-  points the driver at a dedicated per-game cache folder
+  points the driver at a dedicated per-title cache folder
   (`${XDG_CACHE_HOME:-~/.cache}/pluto-launcher/nvidia`, override with
   `PLUTO_NV_CACHE` or `__GL_SHADER_DISK_CACHE_PATH`), capped at 10 GB with
-  cleanup skipped so desktop apps and other games do not evict compiled
+  cleanup skipped so desktop apps and other titles do not evict compiled
   pipelines. `proton-run.sh` exports the active Proton and vkd3d-proton
   versions into the warm fingerprint (`40-warm-canary-fingerprint.patch`), and
   each warm probes up to 20 "done" pipelines (`PLUTO_WARM_CANARY`) to detect
   driver cache wipes directly.
-- **Play starts the game; preparing shaders is a choice.** A normal Play does
-  not block on shader preparation: the game compiles a pipeline the first time
+- **Play starts the title; preparing shaders is a choice.** A normal Play does
+  not block on shader preparation: the title compiles a pipeline the first time
   it needs it, which can hitch. `./play.sh --warm` prepares pipelines ahead of
   time and keeps what was built for next time (`warm.log` under
   `${XDG_STATE_HOME:-~/.local/state}/pluto-launcher`). `--warm` makes the
-  **opening set** the game starts with (about 5,400 pipelines, ~4 minutes on a
+  **opening set** the title starts with (about 5,400 pipelines, ~4 minutes on a
   cold cache, seconds once cached); `--warm all` makes the whole catalogue
   (about 92,000, ~30 minutes) and is rarely needed. `PLUTO_PRELOAD=1` does the
   opening set before Play, and `PLUTO_PRELOAD_SPLIT=1` adds the rest after the
-  game exits; both are opt-in because a cold cache can hold Play for minutes.
+  title exits; both are opt-in because a cold cache can hold Play for minutes.
   Nothing is ever made twice: a finished set is reused on every later launch. A new, wiped, or upgraded cache is said so, not hidden behind a
   longer progress bar.
-- **Closing its window or pressing Ctrl-C ends the game**, and only Pluto
-  Launcher's own Wine programs: Steam games such as Deadlock run apart.
+- **Closing its window or pressing Ctrl-C ends the title**, and only Pluto
+  Launcher's own Wine programs: Steam titles such as Deadlock run apart.
 - **Relative RAM and VRAM warnings.** Warns when free RAM is below 5/8 of
   total RAM (clamped to 4–20 GB, override with `PLUTO_MIN_FREE_GB`), or when
   card memory already in use exceeds 20 % of total VRAM (floor 1536 MB,
   override with `PLUTO_MAX_CARD_USED_MB`), listing graphics and compute
   programs holding over 150 MB of VRAM. If memory does run out, the kernel
-  ends the game first instead of your desktop (`PLUTO_OOM_SCORE=0` turns that
+  ends the title first instead of your desktop (`PLUTO_OOM_SCORE=0` turns that
   off).
 - **The CPU's performance profile while playing** (CachyOS's
-  `game-performance`), and the screen kept awake; back to normal afterwards.
+  `title-performance`), and the screen kept awake; back to normal afterwards.
 - **Out-of-process stall watcher.** Once in the world, if no frame report
   arrives for `PLUTO_STALL_S` seconds (default `60`, `0` off), `play.sh`
   captures GPU utilization, per-thread CPU/state/wchan, Linux stacks
   (`eu-stack`/`gdb`, when `kernel.yama.ptrace_scope` allows), and a Windows
   minidump (`winedbg --minidump`) into
   `${XDG_STATE_HOME:-~/.local/state}/pluto-launcher/stalls/stall-<timestamp>.{txt,dmp}`,
-  and notifies the desktop with an **End the game** button without killing it
+  and notifies the desktop with an **End the title** button without killing it
   unasked.
-- **Game-scoped NVIDIA driver error reporting.** Only `NVRM: Xid` entries
-  belonging to the game's PID tree (or card-wide faults) alert and end a hung
-  game after 20 s; another game's Xid is ignored. `NV_ERR_NO_MEMORY` is also
+- **Title-scoped NVIDIA driver error reporting.** Only `NVRM: Xid` entries
+  belonging to the title's PID tree (or card-wide faults) alert and end a hung
+  title after 20 s; another title's Xid is ignored. `NV_ERR_NO_MEMORY` is also
   reported during and after a session.
 
 </details>
@@ -498,18 +505,13 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
 
 - **A black wall photo and black smears on walls**: textures whose sharp
   levels never arrive. Not fixed yet.
-- **Frosted glass drawn over a face** in places.
 - **Models and textures loading late**, flying most: the card's memory runs
-  full (12 GB card: the driver gives the game a budget of about 9.9 GB,
+  full (12 GB card: the driver gives the title a budget of about 9.9 GB,
   textures up to that less 768 MB), and new textures wait. Smaller memory
   windows on the card (`PLUTO_WINDOWS_BAR_MB=768`, default 1,528) took
   the peak from 95-96 % to 93 % at the same frame rate but left 1 GB less
   RAM free; a smaller texture share (`PLUTO_TEXTURE_ROOM_PERCENT=85`)
   changed nothing (2026-11-27).
-- **Trees flashing** where the scene is biggest: NVIDIA caps the texture-slot
-  heap at 1,000,000 of the 1,245,184 the game asks for, and when the spare
-  slots run out a draw is left out. No fix yet (a heap rebalance measured in
-  the NVIDIA line pull request 19 is not public).
 - **Purple trees and walls** from the light stand-in reading leftover memory
   as light: fixed upstream in the NVIDIA line `826ba15` (our former patch 15
   was dropped). A slight rainbow still shows sometimes on the glass door; the
@@ -518,13 +520,13 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
   frame rate falls to ~2.6 fps (377 ms) once the 7,500 MB texture budget fills
   (F-0090); at a 16 GiB RAM cap both control runs crashed at 59 s. Close other
   programs; a long run shows whether memory was the cause.
-- **The title's own watchdog** ended the game about 30 s after loading the
+- **The title's own watchdog** ended the title about 30 s after loading the
   porch save in about half the runs (a write to address 0 after a thread
   stalled for ~30 s). `PLUTO_NO_WATCHDOG=1` did nothing in this build until
   patch 17 (2026-11-27); with it, 22.1 fps and no crash in the benchmark.
-- **The card's memory is full**: the game takes it up to the budget the
+- **The card's memory is full**: the title takes it up to the budget the
   driver gives it (peak 95-96 %, 11.7 of 12.2 GB). Another program growing
-  after the game starts can push it over; `play.sh` lists programs holding
+  after the title starts can push it over; `play.sh` lists programs holding
   over 150 MB of the card before it starts.
 - **No ray tracing** in the default build: a stand-in estimates indirect
   light. Its own ray tracing (`PLUTO_BVH_BUILDER=1`) is still broken on this
@@ -572,7 +574,7 @@ under the state directory), and the exact command you used.
 
 ```
 setup.sh                    first-time setup, step by step (start here)
-play.sh                     starts the game: preload warm, stall/Xid watcher, tested settings
+play.sh                     starts the title: preload warm, stall/Xid watcher, tested settings
 update.sh                   updates Proton, pinned vkd3d-proton and this repository
 run.sh                      picks and sets up a build with VRAM-scaled defaults
 pluto-launcher.png          the logo, also the app's icon
@@ -581,11 +583,11 @@ scripts/
   config.sh                 shared config (~/.config/pluto-launcher/config), cache, watcher helpers
   pluto-gui.sh              what the app-menu entries run
   presets.sh                PLUTO_RES and PLUTO_UPSCALER presets
-  gpu-vendor.sh             which card the game would use; the experimental AMD side
+  gpu-vendor.sh             which card the title would use; the experimental AMD side
   base.sh                   fetches a pinned build, patches it, builds it
   bases/pluto-nvidia/       the current patches in b90/ for the default build (README inside)
   bases/protonida/          Protonida's patch (scripted keys for the benchmarks)
-  fullscreen.sh             full-screens the game window for benchmarks
+  fullscreen.sh             full-screens the title window for benchmarks
   proton-run.sh             runs a build under Proton
   streamline.sh             fetches optional NVIDIA Streamline DLSS files
   vkd3d-proton-master.sh    fetches pinned vkd3d-proton 71cae091 with SHA-256 verification
@@ -618,7 +620,7 @@ are fetched by `scripts/base.sh` into `~/.cache/pluto/bases/`.
 |---|---|
 | [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | the original project, where our first tests ran and the runtime lineage starts; patch 16 (phone calls, TVs and radios) from its pull request 3332 |
 | [BrayanOfficiel/VIctory-linux](https://github.com/BrayanOfficiel/VIctory-linux) | where this repository started: its first Proton scripts, the faster Wine server, the Proton patches |
-| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | the build the game runs on (the default NVIDIA build) |
+| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | the build the title runs on (the default NVIDIA build) |
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | the base before (no longer built) and its NVIDIA settings |
 | [FiveNine/victory-proton](https://github.com/FiveNine/victory-proton) | patch 13: memory reservations Wine can't report; the ray-tracing walk limit (`opt-in/18`, not applied) |
 | [kroeeee-eeee/VIctory-Linux-Proton-Wine-7900XT-XTX](https://github.com/kroeeee-eeee/VIctory-Linux-Proton-Wine-7900XT-XTX) | patch 14: uncommitted memory remembered (through FiveNine's) |

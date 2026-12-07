@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gio, Gtk  # noqa: E402
 
-from . import branding, config_table, discord_rpc  # noqa: E402
+from . import branding  # noqa: E402
 from .commands import CommandRunner  # noqa: E402
 from .pages.logs import LogsPage  # noqa: E402
 from .pages.play import PlayPage  # noqa: E402
@@ -51,7 +51,6 @@ class PlutoApp(Adw.Application):
         self.runner = CommandRunner()
         self.start_on_open = False
         self._was_playing = False
-        self.discord: discord_rpc.Presence | None = None
         self._sync_source_id: int | None = None
         # No copy configured yet: the window opens on the first-run page.
         self._first_run = read_game_selection().source == "unset"
@@ -85,9 +84,6 @@ class PlutoApp(Adw.Application):
             # The game ended: come back to the window instead of staying behind.
             win.present()
         self._was_playing = running
-        if self.discord is not None:
-            self.discord.set_state(
-                discord_rpc.STATE_PLAYING if running else discord_rpc.STATE_LAUNCHER)
 
         shader = ShaderLoadStatus()
         if self.play is not None:
@@ -112,27 +108,6 @@ class PlutoApp(Adw.Application):
             self.header.set_state("idle")
 
         self._schedule_sync(win, SHADER_TICK_SECONDS if shader.active else STATE_SECONDS)
-
-    def apply_discord(self) -> None:
-        """Start, update or stop Rich Presence from the saved/env setting."""
-        saved = config_table.read_saved(self.runner.repo)
-        env = config_table.env_overrides()
-        enabled = env.get("PLUTO_DISCORD_RPC", saved.get("PLUTO_DISCORD_RPC", "0")).strip() == "1"
-        client_id = env.get("PLUTO_DISCORD_CLIENT_ID", saved.get("PLUTO_DISCORD_CLIENT_ID", "")).strip()
-        if enabled and discord_rpc.valid_client_id(client_id):
-            if self.discord is None:
-                self.discord = discord_rpc.Presence(client_id)
-                self.discord.start()
-            self.discord.set_state(
-                discord_rpc.STATE_PLAYING if self._was_playing else discord_rpc.STATE_LAUNCHER)
-        elif self.discord is not None:
-            self.discord.stop()
-            self.discord = None
-
-    def do_shutdown(self) -> None:
-        if self.discord is not None:
-            self.discord.stop()
-            self.discord = None
 
     def do_activate(self) -> None:
         if self.get_active_window():
@@ -201,7 +176,6 @@ class PlutoApp(Adw.Application):
         win.set_content(toolbar)
         self._sync_state(win)
         win.present()
-        self.apply_discord()
         if self.start_on_open:
             # Shown first, started second: a launch always goes through the UI.
             GLib.timeout_add(500, self._start_game)
