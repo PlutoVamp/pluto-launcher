@@ -186,8 +186,9 @@ Then start **Pluto Launcher** from the app menu, or run `./play.sh`.
   NVIDIA driver and GPU                        ← translated graphics
 ```
 
-The runtime is not clean-room: it is GPL-3.0 upstream code plus our patches,
-shipped as source with the binary. Nothing from the game is in this repository.
+The runtime is GPL-3.0 open source, built from the credited upstream projects
+plus our patches; its source ships with every binary. Nothing from the game is
+in this repository.
 
 ## Everyday use
 
@@ -303,10 +304,10 @@ list with causes and numbers is under
 
 ## Clean room and no game files
 
-**What is clean-room here:** how the project handles the game, and the code
-we write to change its behaviour. **What is not:** the runtime, which is
-derived from GPL-3.0 upstream (last paragraph below). Each claim says what
-enforces it.
+**What this covers:** how the project handles the game, and the code we write
+to change its behaviour. The runtime is GPL-3.0 open source, built from credited
+upstream code plus our patches (see [CREDITS.md](CREDITS.md)). Each claim says
+what enforces it.
 
 **1. Original game material is never stored in this repository.** The asset
 policy ([docs/asset-policy.md](docs/asset-policy.md)) bars the game's files and
@@ -340,10 +341,10 @@ addresses, bytes and call graphs out, and
 passes: a name we chose, a test that can fail, nothing copied from a
 binary-annotation project. **Kept by review**, not by a tool.
 
-**3. What this does not claim.** The runtime is not clean-room. It is built by
-applying this repository's patches to GPL-3.0 sources (foxhound, upstream), so
-the patched tree and every binary built from it are derivative works and stay
-GPL-3.0. Those projects are credited in [CREDITS.md](CREDITS.md).
+**3. GPL-3.0, and what that means.** The runtime is built by applying this
+repository's patches to GPL-3.0 sources (foxhound, upstream), so the patched
+tree and every binary built from it are derivative works and stay GPL-3.0.
+Those projects are credited in [CREDITS.md](CREDITS.md).
 
 ## How this is made
 

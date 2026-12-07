@@ -5,11 +5,10 @@ GPL-3.0-or-later, as every project it takes from. No game files,
 binaries or NVIDIA/Microsoft files are in it: the builds are made from the
 pinned public commits below, with the patches in `scripts/bases/`.
 
-Being credited here is not a claim of clean-room. The runtime is built by
-applying this repository's patches to GPL-3.0 sources, so the patched tree and
-every binary built from it are derivative works and stay GPL-3.0. What is
-clean-room, and what enforces it, is in the README (Clean room and no game
-files) and `docs/asset-policy.md`.
+The runtime is GPL-3.0 open source, built by applying this repository's patches
+to the GPL-3.0 sources below, so the patched tree and every binary built from it
+are derivative works and stay GPL-3.0. What the project claims about game
+material, and what enforces it, is in the README and `docs/asset-policy.md`.
 
 ## The layer and the Linux port
 
