@@ -52,7 +52,7 @@ class FaultClass:
 CLASSES: list[FaultClass] = [
     FaultClass("xid-13", _xid("13"), "F-0028, F-0029",
                "A GPU program faulted (an access out of range); on record from the launcher's unscrolled window (fixed) and with ray tracing on.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. If the pid is the game with RT on: play without RT (play.sh).", True),
+               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. If the pid is the title with RT on: play without RT (play.sh).", True),
     FaultClass("xid-31", _xid("31"), "the fault notes; play.sh",
                "A GPU memory-page (MMU) fault; on record as intermittent startup spikes under card-memory pressure.",
                "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. Next run: close other GPU apps; PLUTO_VRAM_BUDGET_MB=7000 (play.sh).", True),
