@@ -7,7 +7,7 @@ named finding with a cause in plain words, the matched evidence line, a fix
 and a link to docs/troubleshooting.md.
 
 The signature table is built from this repo's evidence (the gate record gates G0 and
-M0, board/facts, the fault notes, scripts/faults.py and the launcher's own
+M0, the fault notes, scripts/faults.py and the launcher's own
 refusal messages). Kernel/driver lines are classified by importing
 scripts/faults.py, so the two tools cannot drift into different taxonomies.
 

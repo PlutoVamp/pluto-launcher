@@ -4,7 +4,7 @@
 Reads a kernel journal excerpt (a file, or stdin: e.g. `journalctl -k -b |
 scripts/faults.py -`) plus an optional game log (`--game-log`), classifies
 every fault line into this project's taxonomy (the gate record gate G0,
-board/facts, the fault notes and the runners' fault regexes), prints one
+the fault notes and the runners' fault regexes), prints one
 next action per fault line, a summary (counts per class, first/last
 timestamps) and a verdict — CLEAN, FAULT (a fault with no kernel driver
 line here: game-log device removal or the OOM killer) or REBOOT-REQUIRED
