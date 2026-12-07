@@ -60,14 +60,14 @@ can run here** and not a patch we can apply:
 
 - The branch's own README says it does not run on NVIDIA or Intel cards: its
   gains come from a patched Mesa/RADV driver plus a rewritten unified-memory
-  page mover, built and used only for that game.
+  page mover, built and used only for that title.
 - Their memory model (a page the card reads gets a card copy and keeps its RAM
   place; batched moves; copies removed without copying back) replaces the
   RADV kernel path. There is no NVIDIA equivalent in that tree.
 - Our `pluto-nvidia` stack already carries the vendor-independent startup
   work that branch records: worker count is two thirds of the logical
   processors, and a prepared pipeline is not fsynced one file at a time.
-- What is worth reading for behaviour only: their bounded, resumable pre-game
+- What is worth reading for behaviour only: their bounded, resumable pre-title
   warm (prepare the opening set, continue where it stopped, skip once warm),
   pinning the driver's pipeline-cache key across rebuilds, and moving the
   texture pass onto its own thread.

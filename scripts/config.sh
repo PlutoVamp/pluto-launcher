@@ -135,7 +135,7 @@ sys.exit(1 if bad else 0)
 # cannot recreate its commit hash (the shallow parent is missing), so the
 # same content is pinned by the commit's tree hash instead, which the
 # caller asserts on every later run too. Tested offline (a tiny fake
-# archive) by scripts/test-launcher.sh.
+# archive) by the launcher test.
 # (The download dir is deliberately not named "tmp": many scripts keep a
 # top-level $tmp of their own while sourcing this file.)
 base_from_archive() {
@@ -199,7 +199,7 @@ base_from_archive() {
 # full path) and every exported variable matching
 # ^(PLUTO_|VK_|VKD3D_|DXVK_|__GL_|WINEDLLOVERRIDES$|PROTON_), sorted, values
 # as strings, any $HOME inside a value written as ~ (logs can be shared).
-# bench/manifest_check.py reads the line back out of a game log, so an arm
+# The manifest is read back out of a log line, so an arm
 # can be checked against the profile it declared. A log line only, never a
 # behaviour change: no switch, any error prints nothing, and a launch is
 # never blocked or failed by it. python3 is a launcher requirement already
@@ -296,59 +296,6 @@ proton_prefix() { echo "${PREFIX:-$PLUTO_DATA/proton}"; }
 # and ./play.sh --warm's (pluto.exe warm or shaders ...) count too.
 # A shell or an editor whose command line only mentions the game is never
 # taken for it. (The process name is no help: Wine names it "main".)
-# kernel_journal_for_preflight: this boot's kernel journal for a runner's
-# "no fault line yet" check, or only the part after an OWNER's recorded
-# clearance when bench/FAULTS-CLEARED names this boot (lines boot=<boot id>,
-# since=<YYYY-MM-DDTHH:MM:SSZ>, by=<who and why>). A clearance for another
-# boot, or a malformed one, is ignored: the whole boot is read. Owner,
-# 2026-12-06: an out-of-memory event without an Xid may be cleared without a
-# reboot; any new fault line after the clearance still refuses.
-kernel_journal_for_preflight() {
-    local f boot b s
-    f="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bench/FAULTS-CLEARED"
-    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-    if [[ -f "$f" && -n "$boot" ]]; then
-        b=$(sed -n 's/^boot=//p' "$f" | head -1)
-        s=$(sed -n 's/^since=//p' "$f" | head -1)
-        # Seconds, or microseconds (the fault tool's cutoff).
-        if [[ "$b" == "$boot" && "$s" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$ ]]; then
-            s=${s%Z}
-            echo "preflight: kernel journal read since the recorded clearance at ${s}Z ($f)" >&2
-            journalctl -k -b --no-pager -q --since "${s/T/ } UTC" 2>/dev/null
-            return
-        fi
-    fi
-    journalctl -k -b --no-pager -q 2>/dev/null
-}
-
-# The owner's go for a GPU round: the runner's own go file (one go, one
-# round: it is moved into the round) or a standing queue go, bench/QUEUE-GO,
-# whose until=<YYYY-MM-DDTHH:MM:SSZ> has not passed and whose by= line names
-# the owner (an agent's by= value authorizes nothing; the live annotated
-# value, "by=owner (AskUserQuestion ...)", stays valid): it is copied into
-# each round — the intents it covers are recorded in that copy — and serves
-# every round until then (owner rule 2026-12-06: approve a queue once). A
-# fault still stops everything (the sentinel blocks the runners whatever the
-# go says).
-queue_go_live() {
-    local q until by
-    q="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bench/QUEUE-GO"
-    [[ -s "$q" ]] || return 1
-    until=$(sed -n 's/^until=//p' "$q" | head -1)
-    [[ "$until" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
-    [[ "$(date -u +%Y-%m-%dT%H:%M:%SZ)" < "$until" ]] || return 1
-    by=$(sed -n 's/^by=//p' "$q" | head -1)
-    [[ "$by" == owner* ]] || return 1
-    echo "$q"
-}
-owner_go_ready() { [[ -s "$1" ]] || queue_go_live >/dev/null; }
-owner_go_take() {
-    local go=$1 out=$2 q
-    if [[ -s "$go" ]]; then mv "$go" "$out/owner-go.txt"; return; fi
-    q=$(queue_go_live) || return 1
-    cp "$q" "$out/owner-go.txt" && echo "runner: the standing queue go ($q) serves this round" >&2
-}
-
 game_pids() {
     # The binary is pluto.exe; a build from before the rename still matches.
     pgrep -u "$(id -u)" -f '^[A-Za-z]:\\[^ ]*pluto\.exe (run|warm|shaders)' 2>/dev/null

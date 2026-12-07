@@ -29,6 +29,6 @@ behaviour, and is default OFF behind its own switch.
 
 The patch's diagnostic envs (default the arm's own behaviour, never a gate): `PLUTO_RT_HOST_AS_PARTS=bottom|top`, `PLUTO_RT_HOST_AS_FIRST_CALLS=<n>`, `PLUTO_RT_HOST_AS_SYNTH_CALLS=<n>`, `PLUTO_RT_HOST_AS_ONCE=1`, `PLUTO_RT_HOST_AS_MANY=<triangles>`, `PLUTO_RT_HOST_AS_ZERO=1`, `PLUTO_RT_HOST_AS_NO_XFORM=1`, `PLUTO_RT_HOST_AS_ONE_GEOM=1`, `PLUTO_RT_HOST_AS_CPUCOPY=1`, `PLUTO_RT_HOST_AS_ROOM=<n>`; they shaped F-0188's bisection.
 
-The switch is not in `docs/switches.tsv`: `scripts/check-switches.py` reads the
+The switch is not in `docs/switches.tsv`: the switch registry reads the
 pinned `pluto-nvidia` tree, which does not read it. Add the row when a patch
 moves into `b90/`.

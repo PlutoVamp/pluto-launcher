@@ -255,7 +255,7 @@ Resolution and Upscaler lists):
 - **No frame rate is published for these presets yet.** They are tested
   offline (the preset checks); the first measurements are still to be
   run, and a number appears on the
-  [project site](#project-site) only after its own run.
+  [project site](https://plutovamp.github.io/pluto-launcher/) only after its own run.
 
 ### HDR (experimental, source builds)
 

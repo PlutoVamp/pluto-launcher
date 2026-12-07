@@ -1,9 +1,8 @@
-"""Allowlisted command table for the GUI prototype (no shell, no game by default).
+"""Allowlisted command table for the GUI (no shell, no launch by default).
 
 Every action maps to an existing script with a fixed argv.  The GUI cannot
-invent a command: unknown keys are rejected.  A lock/sentinel gate disables
-Play, Warm, A/B and Build-evidence while `.agent-lock` says NONE or
-`bench/REBOOT-REQUIRED` exists.
+invent a command: unknown keys are rejected.  A lock/sentinel gate disables Play, Warm, Stop and Fullscreen while the
+maintainer GPU lock or a reboot sentinel is set.
 """
 from __future__ import annotations
 

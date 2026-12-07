@@ -1,6 +1,6 @@
 # Behaviour map (clean room)
 
-A shared map of **what each subsystem does**, not a map of the game binary.
+A shared map of **what each subsystem does**, not a map of the title binary.
 No function names, addresses, offsets, call graphs, bytes or extracted tables
 from the title appear here. Labels are ours. Evidence is a test or a counter.
 
@@ -36,7 +36,7 @@ Evidence tags follow `docs/asset-policy.md` / the board: `PROBED`, `LOG`,
 
 - per-build offsets, byte patterns, function addresses, decompiled code;
 - names taken from a public annotation repository;
-- game files, saves, shaders, textures, strings or screenshots;
+- original title files, saves, shaders, textures, strings or screenshots;
 - a call graph or “this function calls that function” derived from the binary.
 
 Those belong in private code or not at all.

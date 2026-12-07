@@ -1,22 +1,21 @@
 # Pluto Launcher GUI prototype
 
-GTK4 via PyGObject (4.24 confirmed here; PySide6 is not installed). **Prototype
-only** — a front end over scripts that already exist. It never reimplements
-launching, warming, benchmarking, or evidence collection.
+GTK4 via PyGObject. A small front end over the scripts: it never reimplements
+launching or warming.
 
 ## Run (only when the GPU window is lifted and you choose to)
 
 ```sh
 python3 -m gui.app          # the window
-python3 -m gui.app --play   # the window, then the game starts from it
+python3 -m gui.app --play   # the window, then the title starts from it
 ```
 
 `--play` is what the "Pluto Launcher — Play" menu entry runs: a launch passes
-through the UI first, and the window comes back when the game ends. The gate is
+through the UI first, and the window comes back when the title ends. The gate is
 still checked, so in a no-GPU window it shows the reason instead of starting.
 
-Play/Warm/Stop/Fullscreen are disabled while `.agent-lock` says `NONE` or
-`bench/REBOOT-REQUIRED` exists; the Doctor button stays available. Series S is
+Play/Warm/Stop/Fullscreen are disabled while the maintainer's GPU lock is
+held; the Doctor button stays available. Series S is
 the default profile; Series X is a per-launch `PLUTO_NVIDIA_RES=1440` override
 and is never persisted silently.
 
@@ -30,7 +29,7 @@ default stays off.
 
 ## First run
 
-The window opens on the first-run page while no game copy is configured: it
+The window opens on the first-run page while no title copy is configured: it
 finds copies in Downloads/Desktop/Documents, then the check splits the
 doctor's own lines into three steps (your copy, Proton/vkd3d/DLL, this PC)
 and shows the `./setup.sh` command when the runtime stack is missing. The
@@ -45,7 +44,7 @@ python3 -m unittest discover -s gui/tests -v
 ```
 
 The tests import only pure-Python modules (`commands`, `warm_parser`,
-`evidence_reader`, `config_table`); they never import GTK, start a game, call
+`config_table`); they never import GTK, start a title, call
 `nvidia-smi`, or write outside a temporary directory.
 
 ## Branding (`gui/branding.py`)
@@ -56,8 +55,7 @@ the choices (picture, upscaler, window), then one action slot: Play, or a Stop
 button that names what it stops. Neon pink marks Play and the active tab;
 cyan marks focus and links; signal red marks errors. The header says a state word only while playing or when a restart is
 needed. A launch that ends with an error is reported on the page with the
-launcher's last message. Layout and reasons:
-`docs/reviews/2026-12-05-gui-redesign.md`. State is re-read every five seconds,
+launcher's last message. State is re-read every five seconds,
 only while the window is visible, so the launcher never costs CPU beside a
 scored run. Display-only: no launch, no build, no measurement.
 
@@ -71,7 +69,7 @@ in the shared config, so a saved tier never reaches a bench arm
 
 ## First run, saves, updates and builds
 
-- **First run** (`gui/pages/welcome.py`) is shown while no game copy is
+- **First run** (`gui/pages/welcome.py`) is shown while no title copy is
   configured. It looks for the title's `.exe` in the player's Downloads, Desktop
   and Documents (plus a folder they pick), lists what it finds, and runs the
   same check as `./play.sh --doctor` on request (the doctor's own OK/WARN/FAIL
@@ -81,7 +79,7 @@ in the shared config, so a saved tier never reaches a bench arm
 - **Saves**: before each GUI launch `scripts/saves.sh backup` copies the title's
   save folder into `$PLUTO_STATE_DIR/saves/<UTC stamp>/`, keeping the last
   `PLUTO_SAVES_KEEP` (default 5). `scripts/saves.sh list|restore` lists and puts
-  one back; both refuse while the game runs (`game_pids`). The Play page's
+  one back; both refuse while the title runs (`title_pids`). The Play page's
   *More options* shows when the last copy was made.
 - **Updates**: the *Check for updates* button runs `git fetch` on this copy's
   default remote and `git rev-list --count HEAD..@{upstream}`, then says how
@@ -97,12 +95,8 @@ in the shared config, so a saved tier never reaches a bench arm
 - Allowlisted commands only, `shell=False`, `cwd = repo root` (`gui/commands.py`).
 - `Play now` sends SIGINT to the GUI's own `./play.sh` child only; `play.sh`'s
   `stop_warm` handles SIGTERM/wineserver. Never `SIGKILL` a warm. The button
-  says what it stops: *Stop game*, *Stop making shaders*, or *Skip shaders and
+  says what it stops: *Stop title*, *Stop making shaders*, or *Skip shaders and
   play* during the opt-in preload (G-K item 2).
 - Switches: static allowlist, `^[A-Z_][A-Z0-9_]*$`, reject CR/LF and
   secret-like keys before calling `scripts/config.sh::save_config` (G-K item 1).
-- Evidence: read-only; checks `bench/` and the run dir recorded in
-  `result-*.json` for `vram-pmon.csv`, else shows `not recorded` (G-K item 3).
-- No network, no credentials, no game-folder writes, no Whiplash binaries run.
-- Design + review: `docs/reviews/2026-11-30-launcher-gui-design.md` and
-  `docs/reviews/2026-11-30-g-k-gui-design-review.md`.
+- No network, no credentials, no title-folder writes, no Whiplash binaries run.

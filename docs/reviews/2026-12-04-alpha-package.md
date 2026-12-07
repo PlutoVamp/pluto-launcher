@@ -16,27 +16,27 @@
 
 Pluto Launcher is an experimental Linux launcher for running an owned Xbox Series title on NVIDIA hardware through upstream and Proton. This public alpha is a **20–25 fps preview** at **720p (Series S profile)** with **ray tracing off, DLSS off, and frame generation off**.
 
-> **No game files, proprietary assets, or Microsoft/NVIDIA binaries are distributed in this repository.** You supply your own copy of the game and your own `d3dcompiler_47.dll` from a Windows 10 or 11 installation.
+> **No original title files, proprietary assets, or Microsoft/NVIDIA binaries are distributed in this repository.** You supply your own copy of the title and your own `d3dcompiler_47.dll` from a Windows 10 or 11 installation.
 
 #### What it is
 
 - A **GTK4 / Libadwaita desktop launcher** (`scripts/pluto-gui.sh`, `gui/app.py`) over the repo's shell scripts, providing:
-  - a game executable picker;
+  - a title executable picker;
   - a **Series S / Series X** profile selector (Series S 720p is the default; Series X is opt-in and **not measured** on the current alpha soak);
   - a **windowed / fullscreen** toggle;
   - a read-only **benchmark readout** (from the result files when present);
   - an **in-app shader loader** on the **Play** view and a **Logs** view.
-- **Immediate Play by default:** `PLUTO_PRELOAD=0` is the default, so clicking **Play** (or running `./play.sh`) starts the game immediately and compiles pipelines on demand.
+- **Immediate Play by default:** `PLUTO_PRELOAD=0` is the default, so clicking **Play** (or running `./play.sh`) starts the title immediately and compiles pipelines on demand.
 - **Opt-in, cancellable shader warming:** You can precompile known pipelines via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while a warm runs. A full warm covers roughly **86,000 pipelines** and takes **~30 minutes** the first time and can be stopped at any time. A stopped warm now registers its shard (validated in an unscored test), but **whether the next warm reuses it is not measured**, and a stop may lose the last batch the driver had not flushed.
 - **Honest measurement:** A fresh 1800 s soak on reference hardware measured **24.3 fps median** (**41.1 ms** median frame time, **35.0 ms** last-third median, **15.8 fps** p10).
 
 #### What it is not
 
 - **Not a 30 fps build.** The 33.3 ms frame-time target is not met; the layer is CPU-bound (`preparing` 23.3 ms, `copy-back` 10.6 ms, GPU 2.3 ms in the 1800 s soak).
-- **Not an RT, DLSS, or frame-generation release.** Ray tracing is off. DLSS (`PLUTO_DLSS` via `scripts/streamline.sh`) is wired as an opt-in switch but has **never been scored** (`not measured`). Frame generation is **not in the alpha**; if enabled in future work it would raise **shown FPS only**, not the game's own frame time.
+- **Not an RT, DLSS, or frame-generation release.** Ray tracing is off. DLSS (`PLUTO_DLSS` via `scripts/streamline.sh`) is wired as an opt-in switch but has **never been scored** (`not measured`). Frame generation is **not in the alpha**; if enabled in future work it would raise **shown FPS only**, not the title's own frame time.
 - **Not for AMD GPUs.** AMD is **UNSUPPORTED** (no AMD backend, patch stack, or test hardware exists in this repo; see `docs/gpu-profiles.md`).
 - **Not verified on 10 GB VRAM cards.** 10 GB footprint tests were run only on 12 GB hardware; real 10 GB card behaviour is **not measured**.
-- **Not tested on 16 GB RAM.** The soak host's sampler read **20.4 GB** game RSS plus **4–5 GB** swap on a 32 GB machine (sampler CSV, not committed); the measured footprint already exceeds 16 GB, so 16 GB is not viable today but was not run as an arm.
+- **Not tested on 16 GB RAM.** The soak host's sampler read **20.4 GB** title RSS plus **4–5 GB** swap on a 32 GB machine (sampler CSV, not committed); the measured footprint already exceeds 16 GB, so 16 GB is not viable today but was not run as an arm.
 - **Not fault-free across long boot histories.** G0 passed 8/8 on a fresh boot under the amended method, but a single boot taken to launch index 147 took **Xid 32 / Xid 69**. Start a play session on a **fresh boot**.
 
 #### Requirements
@@ -45,9 +45,9 @@ Pluto Launcher is an experimental Linux launcher for running an owned Xbox Serie
 |---|---|---|
 | **GPU** | NVIDIA 12 GB VRAM class | RTX 5070 (12,227 MB VRAM); other NVIDIA GPUs: **not measured**; 10 GB cards: **not measured** on real hardware; AMD: **UNSUPPORTED** |
 | **NVIDIA driver** | `620.70.06` (open kernel module) | Reference driver; other driver versions: **not measured** |
-| **System RAM** | **32 GB** (plus swap; `./setup.sh` warns under 16 GB swap) | Sampler on the 32 GB soak host: **20.4 GB** game RSS + **4–5 GB** swap (CSV not committed); **16 GB not tested**, footprint exceeds it |
+| **System RAM** | **32 GB** (plus swap; `./setup.sh` warns under 16 GB swap) | Sampler on the 32 GB soak host: **20.4 GB** title RSS + **4–5 GB** swap (CSV not committed); **16 GB not tested**, footprint exceeds it |
 | **OS & runtime** | Linux desktop session + Steam **Proton Experimental** + pinned **vkd3d-proton `71cae091`** | `./setup.sh` builds the view-tree Proton copy (`scripts/proton-viewtree.sh`) and fetches SHA-256-verified `vkd3d-proton` `71cae091` (`scripts/vkd3d-proton-master.sh`); non-reference distros: **not measured** |
-| **Disk / shader cache** | **~8 GB** free for the prepared-shader cache (plus build/Proton cache space) | Isolated per-game NVIDIA cache managed by `run.sh` and `scripts/config.sh` |
+| **Disk / shader cache** | **~8 GB** free for the prepared-shader cache (plus build/Proton cache space) | Isolated per-title NVIDIA cache managed by `run.sh` and `scripts/config.sh` |
 | **User-supplied files** | Your owned Xbox Series title + Microsoft `d3dcompiler_47.dll` (v10.0+ from Windows 10/11) | Checked by `./setup.sh` and `./play.sh --doctor`; never stored in this repo |
 | **Linux host settings** | `ntsync`, `vm.max_map_count >= 1048576`, resizable BAR, `nvidia-drm.modeset=1`, Vulkan loader + NVIDIA ICD, readable kernel journal, a graphical session | `./setup.sh` step 8 checks the kernel/host items and only **warns** on RAM/swap; `./play.sh --doctor` is the read-only check; the display variables themselves are not checked by either |
 
@@ -64,11 +64,11 @@ cd pluto-launcher
 `./setup.sh` checks and sets up eight steps without overwriting steps already complete:
 
 1. Build tools (`git`, `curl`, `python3`, `cargo`, `rustup`, `cargo-xwin`, C toolchain).
-2. Steam **Proton Experimental** (Steam is used only as the Proton source; the game is not added to Steam).
+2. Steam **Proton Experimental** (Steam is used only as the Proton source; the title is not added to Steam).
 3. The view-tree Proton build (`scripts/proton-viewtree.sh`, ~10–20 minutes once per Proton update).
 4. Pinned `vkd3d-proton` `71cae091` (`scripts/vkd3d-proton-master.sh`, SHA-256 verified).
 5. Your Windows 10/11 `d3dcompiler_47.dll`.
-6. The path to your owned game executable.
+6. The path to your owned title executable.
 7. Building the `pluto-nvidia` runtime (`scripts/base.sh`) and installing desktop menu entries (`scripts/install-shortcut.sh`).
 8. Linux host checks (`ntsync`, `vm.max_map_count`, RAM/swap, `earlyoom` vs `systemd-oomd`, resizable BAR, `nvidia-drm.modeset`, Vulkan ICD, kernel journal access).
 
@@ -89,13 +89,13 @@ To update the repository and rebuild the view-tree Proton after a Steam Proton E
 #### First run
 
 1. **Start from a fresh boot.** High per-boot launch counts have triggered NVIDIA Xid 32 / Xid 69 on this driver line; reboot before your first session and reboot again if any Xid occurs.
-2. **Close other GPU- and RAM-heavy apps** (browsers with video, other games, Discord). The **whole card** peaked at 94% under `nvidia-smi dmon`, including desktop processes, and the game process read 20.4 GB RSS + 4–5 GB swap on the 32 GB soak host.
+2. **Close other GPU- and RAM-heavy apps** (browsers with video, other titles, Discord). The **whole card** peaked at 94% under `nvidia-smi dmon`, including desktop processes, and the title process read 20.4 GB RSS + 4–5 GB swap on the 32 GB soak host.
 3. **Launch Pluto Launcher** from your app menu (**Pluto Launcher**) or from the repository root:
    ```sh
    ./play.sh
    ```
    Running `./play.sh` with no flags inside a desktop session opens the GTK4/Adw window (`scripts/pluto-gui.sh --play`).
-4. **Confirm your game path and profile** on the **Play** page (default: **Series S, 720p, RT off, DLSS off, FG off**).
+4. **Confirm your title path and profile** on the **Play** page (default: **Series S, 720p, RT off, DLSS off, FG off**).
 5. **Choose immediate play or opt-in shader warming:**
    - **Default (`PLUTO_PRELOAD=0`):** Play launches immediately and compiles shaders as encountered (expect compile hitches in new areas).
    - **Opt-in warm:** set `PLUTO_PRELOAD=1` or run `./play.sh --warm`. A full warm processes about **86,000 pipelines** (~30 minutes on the first pass) and can be stopped at any time (preserving completed shards on stop is wired in `run.sh`; post-reboot validation is **not measured**).
@@ -107,7 +107,7 @@ All repository artifacts stay inside repo-relative folders; user runtime data st
 
 | Data | Location | Notes |
 |---|---|---|
-| **Live game saves (outside repo)** | `$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/` | Default `$XDG_DATA_HOME` is `~/.local/share`; override prefix with `PREFIX` |
+| **Live title saves (outside repo)** | `$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/` | Default `$XDG_DATA_HOME` is `~/.local/share`; override prefix with `PREFIX` |
 | **Launcher config (outside repo)** | `$XDG_CONFIG_HOME/pluto-launcher/config` | Default `~/.config/pluto-launcher/config`; override with `PLUTO_CONFIG` |
 | **Runtime session & warm logs (outside repo)** | `$XDG_STATE_HOME/pluto-launcher/` (`play.log`, `play.raw.log`, `play.prev.log`, `play.prev.raw.log`, `warm.log`, `gui.log`) | Default `~/.local/state/pluto-launcher/`; override with `PLUTO_STATE_DIR` |
 | **Stall captures (outside repo)** | `$XDG_STATE_HOME/pluto-launcher/stalls/stall-<timestamp>.{txt,dmp}` | Written by `play.sh`'s out-of-process stall watcher if frames stop for 60 s |
@@ -116,7 +116,7 @@ All repository artifacts stay inside repo-relative folders; user runtime data st
 
 #### Reporting a problem
 
-Do not send vague FPS estimates or upload game files. Include:
+Do not send vague FPS estimates or upload original title files. Include:
 
 1. Output of `./play.sh --doctor` and `python3 scripts/gpu-profile.py` (GPU model, driver version, kernel, Proton version, `vkd3d-proton` commit).
 2. Relevant frame lines from `$XDG_STATE_HOME/pluto-launcher/play.raw.log` (or the benchmark log).
@@ -132,7 +132,7 @@ Do not send vague FPS estimates or upload game files. Include:
 - **Reference system:** Linux (CachyOS), NVIDIA RTX 5070 (`12,227 MB` VRAM), driver `620.70.06` (open module), `32 GB` RAM, Steam Proton Experimental (`proton-viewtree`), pinned `vkd3d-proton` `71cae091`
 - **Gate status at 2026-12-04:**
   - **G1a (1800 s hands-off soak): completed** — `rc 0`, `1800 s`, `0` driver faults on boot `51d3cbc5`; the same boot later faulted (Xid 69+32), so it is reported as crash-free evidence, not as a G1a pass.
-  - **G0 (multi-launch fault & startup gate): PASSED 2026-12-05 under the amended method, boot `105a6716`** — 8/8 `bench.sh` cycles (`BENCH_SECS=120`, `WALK=0`, `FRAMETIMES=0`, 20 s cooldown), `boot_launch_index` 11–18 consecutive, 30–33 frame reports each, kernel cursor delta **0**, save restored. A separate unscored `play.sh` run reached the world at 50 s. The earlier boot `51d3cbc5` hit Xid 69 + Xid 32 at launch index 147; fresh boot advised.
+  - **G0 (multi-launch fault & startup gate): PASSED 2026-12-05 under the amended method, boot `105a6716`** — 8/8 120 s cycles (`BENCH_SECS=120`, `WALK=0`, `FRAMETIMES=0`, 20 s cooldown), `boot_launch_index` 11–18 consecutive, 30–33 frame reports each, kernel cursor delta **0**, save restored. A separate unscored `play.sh` run reached the world at 50 s. The earlier boot `51d3cbc5` hit Xid 69 + Xid 32 at launch index 147; fresh boot advised.
 
 ### Measured performance (1800 s soak, reference 12 GB NVIDIA PC)
 
@@ -153,16 +153,16 @@ Do not send vague FPS estimates or upload game files. Include:
 | Resource | Measured figure | Requirement / implication |
 |---|---|---|
 | **VRAM peak** | `11,534 / 12,227 MB` (`94%`) | Whole-card dmon peak, including desktop processes; 12 GB class required; close other GPU apps before launch |
-| **Host RAM (game RSS)** | `20.4 GB`; system swap peak **22,002 MB** | **32 GB RAM required** on the measured footprint; 16 GB was not tested |
+| **Host RAM (title RSS)** | `20.4 GB`; system swap peak **22,002 MB** | **32 GB RAM required** on the measured footprint; 16 GB was not tested |
 | **Host swap** | `4–5 GB` on a 32 GB host | Active swap is required even on 32 GB systems |
 | **Prepared shader cache** | `~8 GB` | Keep >= 8 GB free in `$XDG_CACHE_HOME/pluto-launcher/nvidia/` for a full warm (`~86,000` pipelines, `~30 min` first time) |
 
 ### What changed
 
-- **GTK4 / Libadwaita launcher UI (`scripts/pluto-gui.sh`, `gui/app.py`):** Ships with the game picker, Series S/X profile switch, windowed/fullscreen toggle, read-only benchmark readout and an in-app shader loader on **Play**, plus a **Logs** view; the other page modules exist but are not mounted in the current 2-tab window. Software rendering (`GSK_RENDERER=cairo`, `LIBGL_ALWAYS_SOFTWARE=1`) is on by default for the launcher window so the UI does not provoke driver faults.
-- **Non-blocking Play startup (`play.sh`):** Default `PLUTO_PRELOAD=0` launches the game immediately instead of blocking Play on cold shader compilation. Precompilation remains opt-in and cancellable via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while it runs.
+- **GTK4 / Libadwaita launcher UI (`scripts/pluto-gui.sh`, `gui/app.py`):** Ships with the title picker, Series S/X profile switch, windowed/fullscreen toggle, read-only run readout and an in-app shader loader on **Play**, plus a **Logs** view; the other page modules exist but are not mounted in the current 2-tab window. Software rendering (`GSK_RENDERER=cairo`, `LIBGL_ALWAYS_SOFTWARE=1`) is on by default for the launcher window so the UI does not provoke driver faults.
+- **Non-blocking Play startup (`play.sh`):** Default `PLUTO_PRELOAD=0` launches the title immediately instead of blocking Play on cold shader compilation. Precompilation remains opt-in and cancellable via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while it runs.
 - **Warm shard preservation (`run.sh`):** `run.sh` captures the real status of sharded warms under `set -euo pipefail` and traps `INT`/`TERM` so a stopped warm registers its shard instead of discarding it. **Registration was observed** in an unscored test (`wv1` appeared in the manifest); **reuse by the next warm is not measured** and a stop may lose the last unflushed batch.
-- **Tightened launch gate:** Launch-to-gameplay verification now requires reaching the world in **`<= 90 s`** with **`max draws >= 1500`**, rejecting title-menu stalls as passes.
+- **Tightened launch gate:** Launch-to-titleplay verification now requires reaching the world in **`<= 90 s`** with **`max draws >= 1500`**, rejecting title-menu stalls as passes.
 - **Read-only GPU profile detector (`scripts/gpu-profile.py`, `docs/gpu-profiles.md`):** Reports GPU, driver, VRAM, and conservative starting settings; explicitly marks AMD as `UNSUPPORTED`.
 
 ### Known issues (summary)
@@ -171,7 +171,7 @@ Do not send vague FPS estimates or upload game files. Include:
 - **Still unmeasured:** reuse of a stopped warm's shard (registration validated; the next warm's reuse is not).
 - **Performance / footprint:** CPU-bound at 20–25 fps (`41.1 ms` median); whole-card VRAM peak 94% (`11,534 / 12,227 MB`, dmon) and `20.4 GB` RSS + `4–5 GB` swap on the 32 GB soak host.
 - **Visual / stutter reports:** black floor artifact in the gunfight (`blocker if reproduced`), cutscene drop, green mouth pixels, floor reflections, dense-traffic drop and a ~20 fps gunfight — all `CLAIMED`, none reproduced in the controlled soak; a save at each scene is needed.
-- **Gameplay / visual reports (`CLAIMED`, not yet reproduced in controlled runs):** Stutter while shooting/firing (no event timestamps), face/body tone mismatch, green-textured arms, glasses flash, missing rain/puddle reflections at RT off, bright windows and beaker reflections, and paint-roller state persistence.
+- **Titleplay / visual reports (`CLAIMED`, not yet reproduced in controlled runs):** Stutter while shooting/firing (no event timestamps), face/body tone mismatch, green-textured arms, glasses flash, missing rain/puddle reflections at RT off, bright windows and beaker reflections, and paint-roller state persistence.
 
 See **Section 3** for full severities and reproduction status.
 
@@ -182,7 +182,7 @@ This alpha explicitly does **not** claim any of the following:
 - **No 30 fps target or guarantee:** This is a **20–25 fps preview** (`24.3 fps` median, `41.1 ms` median). Do not expect 30 fps pacing.
 - **No ray tracing (RT):** RT is off in the alpha profile. RT paths are out of scope for this release (`not measured` for alpha play).
 - **No DLSS scoring or support:** `PLUTO_DLSS` is wired in `run.sh` (`scripts/streamline.sh`) but has **never been scored** (`not measured`) and is off by default.
-- **No frame generation (FG):** Frame generation is **not in the alpha**. Even when explored later, frame generation raises **shown FPS only** and does not improve the game's underlying frame time.
+- **No frame generation (FG):** Frame generation is **not in the alpha**. Even when explored later, frame generation raises **shown FPS only** and does not improve the title's underlying frame time.
 - **No AMD GPU support:** AMD is **UNSUPPORTED** (no AMD backend, no AMD patch stack, no AMD test rig).
 - **No 10 GB VRAM card support:** 10 GB residency fits were tested only on 12 GB hardware; behaviour on an actual 10 GB card is **not measured** and is not advertised.
 - **No 16 GB RAM support:** the 32 GB soak host read `20.4 GB` RSS + `4–5 GB` swap; 16 GB was not tested and the measured footprint exceeds it.
@@ -210,7 +210,7 @@ This alpha explicitly does **not** claim any of the following:
 | **KI-11** | **Paint-roller state persists / returns unexpectedly** | `minor` | `CLAIMED, needs a save` | `CLAIMED, needs a save`. Reported during an interaction sequence; not reproduced in a controlled run. Needs a save just before the interaction. |
 | **KI-12** | **First-time full shader warm takes ~30 minutes (~86,000 pipelines)** | `minor` | Confirmed (by design, opt-in) | Repro: run `./play.sh --warm` or `PLUTO_PRELOAD=1` with an empty shader cache (`~8 GB` cache target). Cancellable; normal Play skips this by default (`PLUTO_PRELOAD=0`) and compiles on demand instead. |
 | **KI-13** | **Black floor artifact in the gunfight** | `blocker if reproduced` | `CLAIMED, needs a save` | Reported in free play; **not reproduced** in the controlled soak. This is alpha-blocking if it reproduces; the alpha ships only with it disclosed and unconfirmed. Needs a save at that fight plus timestamped frames. |
-| **KI-14** | **Cutscene-to-gameplay frame-rate drop / stutter** | `major` | `CLAIMED, needs a save` | Reported at cutscene transitions; no timestamps. Needs a save before a cutscene and frame lines across the transition. |
+| **KI-14** | **Cutscene-to-titleplay frame-rate drop / stutter** | `major` | `CLAIMED, needs a save` | Reported at cutscene transitions; no timestamps. Needs a save before a cutscene and frame lines across the transition. |
 | **KI-15** | **Green pixels near a character's mouth** | `minor` | `CLAIMED, needs a save` | Reported in one scene; not reproduced. Needs a save facing that character plus `play.raw.log`. |
 | **KI-16** | **Floor reflections glitch** | `minor` | `CLAIMED, needs a save` | Reported at RT off; expected limitation or fallback bug, unseparated. Needs a save at the reflective surface. |
 | **KI-17** | **Frame rate drops with many vehicles** | `major` | `CLAIMED, needs a save` | Reported in dense traffic; no counter evidence. Needs a save in traffic plus frame lines. |
@@ -220,7 +220,7 @@ This alpha explicitly does **not** claim any of the following:
 
 ## 4. How to Help
 
-Reports with structured logs and exact environment info help far more than subjective impressions. **Never attach or upload game files, executables, textures, shaders, or proprietary binaries.**
+Reports with structured logs and exact environment info help far more than subjective impressions. **Never attach or upload original title files, executables, textures, shaders, or proprietary binaries.**
 
 ### What evidence to send
 
@@ -233,9 +233,9 @@ Reports with structured logs and exact environment info help far more than subje
    - For stutters (especially shooting/firing), note the approximate wall-clock timestamp or seconds-into-session when the hitch happened.
 3. **Kernel / driver fault lines (`dmesg` / `journalctl`):**
    - Run `journalctl -k -b --no-pager | grep -iE 'NVRM|Xid|NV_ERR|nvidia'` (or the matching `dmesg` lines) and paste every `NVRM: Xid` or `NV_ERR` line.
-   - State whether the session started on a **fresh boot** and roughly how many game launches had occurred since boot.
+   - State whether the session started on a **fresh boot** and roughly how many title launches had occurred since boot.
    - If the stall watcher triggered, mention the file in `$XDG_STATE_HOME/pluto-launcher/stalls/`.
-4. **Save hash (fingerprint only, not game assets):**
+4. **Save hash (fingerprint only, not title assets):**
    - Compute a content hash and file count over your save folder (`$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/`) using the same sorted-content SHA-256 method the harness uses:
      ```sh
      find "<save-dir>" -type f -print0 | sort -z | xargs -0 -r cat | sha256sum | cut -c1-16
@@ -258,17 +258,17 @@ Every statement in a public alpha package that touches speed, reliability, hardw
 | 3 | "Works on NVIDIA RTX 20 series or newer." (present in older `README.md` text) | Implies 8 GB / 10 GB / older RTX cards are verified. | "NVIDIA **12 GB VRAM class** (RTX 5070 reference, driver `620.70.06`); other NVIDIA GPUs and driver versions are **not measured**; 10 GB cards were fit-tested only on 12 GB hardware and are **not measured** on real 10 GB cards." |
 | 4 | "10 GB VRAM cards fit within budget." | Advertises 10 GB cards as supported even though no 10 GB card has been tested. | "10 GB footprint tests were run only on 12 GB hardware; real 10 GB card behaviour is **not measured** and is not advertised." |
 | 5 | "Supports Series S (720p) and Series X (1440p) profiles." | Implies Series X 1440p runs at the same 20–25 fps band or was tested in this alpha soak. | "Series S 720p is the default; Series X is selectable as an opt-in override and its performance on the current alpha build is **not measured**." |
-| 6 | "Includes optional DLSS and frame generation support." | Implies DLSS is validated and frame generation is shipped and improves gameplay latency/frame time. | "DLSS (`PLUTO_DLSS` via `scripts/streamline.sh`) is wired as an opt-in switch but has **never been scored** (`not measured`) and is off by default. Frame generation is **not in the alpha**; it would raise **shown FPS only**, not the game's own frame time." |
+| 6 | "Includes optional DLSS and frame generation support." | Implies DLSS is validated and frame generation is shipped and improves titleplay latency/frame time. | "DLSS (`PLUTO_DLSS` via `scripts/streamline.sh`) is wired as an opt-in switch but has **never been scored** (`not measured`) and is off by default. Frame generation is **not in the alpha**; it would raise **shown FPS only**, not the title's own frame time." |
 | 7 | "AMD support coming later / untested on AMD." | "Untested" invites AMD users to try it and file support issues; "coming later" implies a schedule. | "AMD is **UNSUPPORTED** (no AMD backend, patch stack, or test hardware exists in this repo)." |
-| 8 | "Needs 32 GB RAM (recommended)." | "Recommended" implies 16 GB works with lower settings. | "**32 GB RAM required** (the 32 GB soak host read **20.4 GB** game RSS + **4–5 GB** swap); **16 GB was not tested** and the measured footprint exceeds it." |
+| 8 | "Needs 32 GB RAM (recommended)." | "Recommended" implies 16 GB works with lower settings. | "**32 GB RAM required** (the 32 GB soak host read **20.4 GB** title RSS + **4–5 GB** swap); **16 GB was not tested** and the measured footprint exceeds it." |
 | 9 | "Shader warming fixes stutter, and stopping a warm saves progress." | Claims stutter elimination (unmeasured for combat/firing) and claims the new shard-stop fix is already verified. | "Play starts immediately (`PLUTO_PRELOAD=0`) and compiles on demand (expect hitches in new areas). Opt-in warming (`~86,000` pipelines, `~30 min` first time) is cancellable; the `run.sh` shard-preservation fix for stopped warms is **unvalidated / not measured** post-reboot." |
-| 10 | "Known visual bugs are minor and do not affect gameplay." | Minimises unverified reports and conflates reproduced vs claimed defects. | Every reported visual/stutter item is listed individually with an explicit severity (`major` or `minor`) and labelled **`CLAIMED, needs a save`** (and shooting/firing stutter explicitly notes **no event timestamps** and **`not measured`**). |
+| 10 | "Known visual bugs are minor and do not affect titleplay." | Minimises unverified reports and conflates reproduced vs claimed defects. | Every reported visual/stutter item is listed individually with an explicit severity (`major` or `minor`) and labelled **`CLAIMED, needs a save`** (and shooting/firing stutter explicitly notes **no event timestamps** and **`not measured`**). |
 | 11 | "One-click install on Linux." | Overstates cross-distro compatibility when only CachyOS + specific host sysctls/driver are measured. | References `./setup.sh` (which checks Arch/CachyOS `pacman` or defers to the user's package manager) and explicitly marks non-reference distros, kernels, and drivers as **not measured**. |
 | 12 | "Crash-free / steady 20–25 fps" or any promise of a future fix date. | Overclaims reliability and implies a release timeline. | Avoids all steadiness/reliability superlatives, states exact soak dispersion (`15.8 fps` p10, `68.1 ms` p95), states G0's fresh-boot bound and the launch-index-147 fault, and makes **zero** date promises. |
 
 ### Constraint verification
 
-- **No game material:** Verified — zero game titles, character/location names, executable names, assets, offsets, or SDK text.
+- **No original title material:** Verified — zero title titles, character/location names, executable names, assets, offsets, or SDK text.
 - **No absolute machine paths or credentials:** Verified — only repo-relative paths (`scripts/...`, `gui/...`, `docs/...`) and XDG variable paths (`$XDG_CONFIG_HOME/...`, `$XDG_STATE_HOME/...`, `$XDG_DATA_HOME/...`, `$XDG_CACHE_HOME/...`).
 - **No invented switches or numbers:** Verified — every switch exists in `play.sh`, `run.sh`, `setup.sh`, `update.sh`, `scripts/config.sh` or the GUI; every performance and memory number matches the fixed input verbatim.
 - **No promised dates and no forbidden claims:** Verified — zero future dates, zero 30 fps claims, and every unmeasured area is explicitly marked `not measured`.

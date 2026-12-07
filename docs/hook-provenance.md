@@ -1,7 +1,7 @@
 # Hook provenance checklist
 
 Use this before adding or reviewing a hook in our layer. It keeps the hook
-private, testable and clean-room. It does not authorise publishing game-derived
+private, testable and clean-room. It does not authorise publishing title-derived
 data.
 
 ## Before the hook
@@ -15,8 +15,8 @@ data.
       annotation project.
 - [ ] The hook point is selected by behaviour/signature, not by a public
       function-name map.
-- [ ] No original game bytes, assets, dumps or SDK text enter the patch,
-      test fixture or commit message (nor decompiled game code); offsets and
+- [ ] No original title bytes, assets, dumps or SDK text enter the patch,
+      test fixture or commit message (nor decompiled title code); offsets and
       constants we author follow `docs/asset-policy.md`.
 
 ## In the code
@@ -43,7 +43,7 @@ data.
   title;
 - add a binary-annotation repository as a remote, submodule, vendor directory
   or reference;
-- send game-derived names/offsets to a model, log, issue, chat or report;
+- send title-derived names/offsets to a model, log, issue, chat or report;
 - copy third-party code or trampolines into the Xbox layer.
 
 If a task needs one of these, stop and report; do not route around the policy.
