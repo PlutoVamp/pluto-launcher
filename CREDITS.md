@@ -89,9 +89,9 @@ Settings taken from elsewhere (in `run.sh` and `play.sh`):
 - Thin LTO and `target-cpu=x86-64-v3` for the build, as
   [deynesdev/Protonida](https://github.com/deynesdev/Protonida) builds
   (upstream VIctory #3011); its guard timings as an opt-in comparison
-  (`bench/ab.sh`).
+  (`play.sh`).
 - The vkd3d-proton settings for NVIDIA's 620 driver compared in
-  `bench/ab.sh`, as [itzwayago/VIctory-Tux](https://github.com/itzwayago/VIctory-Tux) runs them.
+  `play.sh`, as [itzwayago/VIctory-Tux](https://github.com/itzwayago/VIctory-Tux) runs them.
 
 Fixes that came in with VIctory-NVIDIA `959dcaf` (2026-11-27), from its
 authors: `47747d6` (dynamic descriptor slots released only to the host heap
@@ -126,7 +126,7 @@ requests 2143, 1766 and 2031. It and the AMD builds of BrayanOfficiel's
 launcher (victory-corgi, VIctory-7900XTX, Belobug, klbf-lab, victory-fork,
 [Draesia/victory-drae](https://github.com/Draesia/victory-drae)) were removed on 2026-11-27:
 NVIDIA is the measured line (AMD is an experimental opt-in, never run on an AMD card). They are in this repository's history
-and in [docs/archive/nvidia-cachyos.md](docs/archive/nvidia-cachyos.md).
+.
 
 ## Tools
 

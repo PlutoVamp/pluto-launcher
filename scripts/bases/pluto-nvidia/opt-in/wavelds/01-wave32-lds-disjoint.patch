@@ -213,7 +213,7 @@
 +        );
 +    }
 +
-+    /// `idx = WaveActiveSum(x)`: I-0074's DROP condition.
++    /// `idx = WaveActiveSum(x)`: the DROP condition.
 +    #[test]
 +    fn a_wave_reduction_refuses() {
 +        let both = access(true, 4, HalfMask::BOTH, SymVal::CrossLanePoison);

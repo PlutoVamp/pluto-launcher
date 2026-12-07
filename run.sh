@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the title with the Pluto runtime under Proton (see docs/nvidia-cachyos.md): every
+# Runs the title with the Pluto runtime under Proton (see README.md): every
 # setting the game runs with, each with why. ./play.sh is the way to start it.
 #
 #   ./run.sh <game folder, or the title's exe> [more runtime options]
@@ -66,7 +66,7 @@ fi
 
 # An NVIDIA card among the kernel's (beside an integrated GPU, say). An AMD
 # card (2 GB or more, so not a Ryzen's integrated GPU) runs only when asked:
-# PLUTO_EXPERIMENTAL_AMD=1 (Track E in the gate record; not measured, not tuned).
+# PLUTO_EXPERIMENTAL_AMD=1 (not measured, not tuned).
 gpu=$(gpu_vendor)
 case "$gpu" in
     nvidia) ;;
@@ -232,13 +232,13 @@ if (( vram_mb >= 10240 )); then defaults PORT_CONSTANTS=1; else defaults PORT_CO
 # in places met for the first time.
 defaults PIPELINE_BOOK=1
 
-# PLUTO_RT=1 (opt-in, never run yet; docs/reviews/2026-12-05-rt-plan.md,
+# PLUTO_RT=1 (opt-in, never run yet;
 # stage C1): the title's own ray-traced light and reflections on the
 # pluto-nvidia builds. The structure builder on the card, RT skinning on,
 # the light stand-in off; no ray-traced shadows (neither console has them),
 # one SSRO sample, and DLSS performance for room. Each value is a default, so
 # an explicit PLUTO_* still wins. Refused under 10 GB (RT needs ~0.7-1.8 GB
-# more). No claim until the C1 gate passes.
+# more). No claim until a measured check passes.
 case "${PLUTO_RT:-0}" in
     0) ;;
     1)
@@ -251,7 +251,7 @@ case "${PLUTO_RT:-0}" in
             exit 2
         fi
         defaults BVH_BUILDER=1 SKIP_RT=0 RT_SKIN=1 AMBIENT=off
-        # FSR performance crashes the title at load (I-0045); DLSS performance
+        # FSR performance crashes the title at load; DLSS performance
         # gives the same scene size and runs.
         default PLUTO_UPSCALER dlss-performance
         # The title's own file is changed for a launch, never for a dump.
@@ -266,8 +266,7 @@ esac
 # release DLSS and its frame generation run from. Unset (or empty) is the
 # default pin, 2.14.16; 2.12.0 is the older one, whose DLSS-G paces on the
 # classic Reflex calls Proton's nvapi64 implements instead of the
-# Reflex-Sync push it does not (F-0117/F-0119,
-# docs/research/2026-12-06-framegen-reflex-sync-route.md, route 1). Any
+# Reflex-Sync push it does not. Any
 # other value is refused here, before anything is fetched or built; an
 # explicit PLUTO_STREAMLINE_DIR still wins over the folder it resolves to.
 sl_version="${PLUTO_STREAMLINE_VERSION:-}"
@@ -357,8 +356,7 @@ case "$build" in
         # 130-150 ms late-run stall. Paired 360 s A/B PASS (both pool arms
         # censored, both controls stalled at 3m47s/4m48s), three 1800 s soaks
         # with no onset, 0 driver faults and 0.00 % stand-ins by instrument.
-        # Gates: docs/reviews/2026-12-03-pool-result.md and
-        # docs/reviews/2026-12-04-g2-pool-gate.md. Explicit PLUTO_* still wins.
+        # Explicit PLUTO_* still wins.
         defaults INDIRECT_WINDOW=1 WC_NO_BACK=1 WC_NO_BACK_MIN_KB=1024 SOFT_VIEWS=copies \
             TEXTURE_POOL=0 RIPE_BLOCKS=0 TEXTURE_NO_WAIT=1 TEXTURE_CATCHUP=0 \
             TEXTURE_STAGE_MS=16 LEVELS_ON_DEMAND=0 PRELUDE_UPLOADS=1 \
@@ -450,7 +448,7 @@ case "$build" in
         # falls 24 -> 4-6 for good. Capped at 7500 MB: 24-25 fps all 12 min,
         # card ~7640 MB, preparing -6 ms. VRAM_BUDGET_MB=99999: driver's.
         defaults VRAM_BUDGET_MB=7500
-        # 2026-12-01 (user + Neon, after G1a PASS): cap1024 is the default for
+        # 2026-12-01 (after the long soak): cap1024 is the default for
         # normal play, the same fixed texture size cap that survived 3 x 1800 s
         # and the 47 min manual drive. Opt out with PLUTO_TEXTURE_MAX=0 (the
         # pre-Dec default: no cap). A value of 2048 or another size is still
@@ -516,7 +514,7 @@ case "$build" in
         ;;
     protonida)
         # deynesdev/Protonida: Linux and Wine first, NVIDIA cards. Its
-        # settings: those of the bench harness at 9432774 (dynamic
+        # settings: those of the test setup (dynamic
         # slots under NVIDIA's capped heap, mip levels streamed on demand).
         # Its author (RTX 4050 Laptop 6 GB, Fedora, Wine Staging): 25-29 fps
         # in Series S without ray tracing, 27 with, once its shaders are
@@ -571,7 +569,7 @@ fi
 # Diagnostic: the Vulkan allocation ledger. It counts the app's own
 # vkAllocateMemory calls per memory type, which the runtime cannot see (vkd3d
 # owns the VkDevice). The layer is C, and C is not on the asset-policy allowlist,
-# so it lives outside the repository: docs/reviews/2026-12-03-vk-ledger.md.
+# so it lives outside the repository.
 if [[ "${PLUTO_VKMEM:-0}" == 1 ]]; then
     vm_dir="${PLUTO_VKMEM_DIR:-$HOME/scratch/pluto-vkmem/build}"
     if [[ -f "$vm_dir/libpluto_vkmem.so" ]]; then
@@ -580,7 +578,7 @@ if [[ "${PLUTO_VKMEM:-0}" == 1 ]]; then
         export PLUTO_VKMEM=1
         echo "run.sh: PLUTO_VKMEM=1, the Vulkan ledger is loaded (counts, changes nothing)" >&2
     else
-        echo "run.sh: PLUTO_VKMEM=1 but $vm_dir has no libpluto_vkmem.so (see docs/reviews/2026-12-03-vk-ledger.md)" >&2
+        echo "run.sh: PLUTO_VKMEM=1 but $vm_dir has no libpluto_vkmem.so" >&2
     fi
 fi
 
@@ -626,15 +624,14 @@ export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_cha
 # capture window in front of the game). Leave it out unless it was asked for:
 # set VK_LOADER_LAYERS_DISABLE= (or your own list) to override.
 export VK_LOADER_LAYERS_DISABLE="${VK_LOADER_LAYERS_DISABLE-*renderdoc*}"
-# RTX 5070 12 GB guardrails (Neon scout, 2026-11-28; not benched yet: the
-# bench pause was on). PLUTO_GPU_GUARDS=0 leaves all three out.
+# RTX 5070 12 GB guardrails (2026-11-28; not measured yet). PLUTO_GPU_GUARDS=0 leaves all three out.
 # - DXVK's DXGI reports at most 10 GiB of card memory, ~1.5-2 GiB under the
 #   point (~96 %) where the driver starts faulting pages (Xid 31). The game's
 #   own budget (VRAM_BUDGET_MB, 7500) is lower still and is what binds.
 # - vkd3d-proton: upload heaps in RAM, not in card memory the CPU maps
 #   (no_upload_hvv: frees ~0.4-0.6 GB of card memory, costs PCIe uploads), and
 #   the game's own pipeline library cache (pipeline_library_app_cache).
-#   Added to any VKD3D_CONFIG already set (bench presets keep theirs).
+#   Added to any VKD3D_CONFIG already set (presets keep theirs).
 if [[ "${PLUTO_GPU_GUARDS:-1}" == 1 ]]; then
     export DXVK_CONFIG="${DXVK_CONFIG:+$DXVK_CONFIG;}dxgi.maxDeviceMemory=10240"
     export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_upload_hvv,pipeline_library_app_cache"
@@ -796,7 +793,7 @@ if [[ "${PLUTO_WARM:-0}" == 1 ]]; then
 fi
 # Warms above do not need a display; the title does.
 session_guard || exit 1
-# Audio (scripts/audio.sh, docs/reviews/2026-12-05-audio-plan.md), all off
+# Audio (scripts/audio.sh), all off
 # unless set: PLUTO_AUDIO_LATENCY_MSEC and PLUTO_AUDIO_SINK only export
 # variables, so the launch below stays an exec. PLUTO_AUDIO_SPATIAL=1 runs a
 # PipeWire sink of its own that must end with the game: then not exec, so
@@ -804,7 +801,7 @@ session_guard || exit 1
 audio_prepare
 # One stderr line before the hand-over (config.sh: pluto_launch_manifest):
 # what this launch resolved to, machine-readable, so an arm's log can be
-# checked against the profile it declared (bench/manifest_check.py). Both
+# checked against the profile it declared (the manifest check). Both
 # launch paths below run with it printed; a log line only.
 pluto_launch_manifest "$build" "$backend" "$exe"
 if [[ -n "${_audio_spatial_pid:-}" ]]; then

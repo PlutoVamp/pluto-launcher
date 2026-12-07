@@ -7,7 +7,7 @@
 # the same list to find one. With the views in a tree ordered by address
 # (scripts/wineserver-view-tree.patch, from an upstream issue (#340)), a
 # world frame took 556 ms instead of 2,600 to 2,960 (RX 6950 XT, Proton
-# Experimental 11.0-20261112; docs/linux-proton.md).
+# Experimental 11.0-20261112).
 #
 #   scripts/proton-viewtree.sh [output folder]
 #

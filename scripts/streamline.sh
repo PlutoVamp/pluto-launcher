@@ -14,8 +14,7 @@
 # default), exists for DLSS frame generation under Proton: Streamline's
 # Reflex-Sync push, which Proton's nvapi64 (dxvk-nvapi) does not implement,
 # first appears in v2.14.1, so 2.12.0's DLSS-G paces on the classic Reflex
-# calls dxvk-nvapi does implement (F-0117/F-0119;
-# docs/research/2026-12-06-framegen-reflex-sync-route.md, route 1). Both
+# calls dxvk-nvapi does implement. Both
 # releases carry the same eight DLLs (2.12.0 has sl.pcl.dll too), and every
 # header the runtime's ABI module reads is byte-identical between them
 # except for changes that move no byte our layer writes (checked

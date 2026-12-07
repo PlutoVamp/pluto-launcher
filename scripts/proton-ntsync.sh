@@ -10,7 +10,7 @@
 # source; a fresh build directory is used, not the view-tree build.
 #
 # The script is CPU-only but heavy (Wine build, network for the source). It is
-# NOT run during the no-GPU window by the coordinator without user approval.
+# Not run while the card is reserved without the user's approval.
 # Verify after the build (also provided as `--verify`):
 #   strings <proton>/files/bin/wineserver | grep /dev/ntsync
 #   WINEPREFIX=<scratch> strace -f -e openat <out>/files/bin/wine cmd /c ver \
@@ -60,5 +60,5 @@ echo "proton-ntsync.sh: base Proton $tag at $STOCK; output $OUT"
 echo "proton-ntsync.sh: build step intentionally not automated in this session;"
 echo "  build Wine from the pinned source with --enable-ntsync, install its ntdll.so"
 echo "  and wineserver into a hard-linked copy of $STOCK at $OUT, then run"
-echo "  '$0 --verify'. See docs/reviews/2026-11-30-ntsync-plan.md."
+echo "  '$0 --verify'. See docs/troubleshooting.md."
 exit 0

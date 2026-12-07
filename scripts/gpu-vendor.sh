@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Which graphics card the game would draw on, and the AMD side of the card
-# helpers (memory, faults). Sourced by scripts/config.sh. Track E in the gate record:
+# helpers (memory, faults). Sourced by scripts/config.sh:
 # AMD is experimental, opt-in with PLUTO_EXPERIMENTAL_AMD=1, and nothing here
 # changes what an NVIDIA PC does.
 #

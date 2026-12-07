@@ -10,8 +10,6 @@ Adapted to the fork's single RETIRED list.
 
 (pluto-linux-av 7bc9981)
 
-Co-Authored-By: Claude Opus 5.5
-Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
 ---
  crates/pluto-gpu/src/host.rs | 36 +++++++++++++++++++++++++++++++++-
  1 file changed, 35 insertions(+), 1 deletion(-)

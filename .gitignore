@@ -78,7 +78,7 @@
 Thumbs.db
 .DS_Store
 
-# Session and benchmark runtime logs/outputs (play.sh, run.sh, bench/).
+# Session runtime logs/outputs (play.sh, run.sh).
 *.log
 *.log.*
 *.out
@@ -97,7 +97,6 @@ __pycache__/
 /graft/
 
 # Archived stale review drafts (moved verbatim, never edited).
-/docs/reviews/archive-2026-11-28/
 
 # Fluxer pulls: other people's messages, local only
 docs/research/fluxer/

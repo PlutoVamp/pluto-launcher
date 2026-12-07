@@ -3,7 +3,7 @@
 Tier values and card thresholds live once, in scripts/presets.sh; this module
 asks it through bash and never keeps its own table. The player's choice is
 remembered in a GUI-only file (keys QUALITY, RES, UPSCALER): never in
-$PLUTO_CONFIG, whose keys run.sh's load_config would hand to bench arms that
+$PLUTO_CONFIG, whose keys run.sh's load_config would hand to test runs that
 unset PLUTO_QUALITY on purpose. No GTK import, so offline tests can use it.
 """
 from __future__ import annotations

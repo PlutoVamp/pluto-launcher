@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034  # preset_console, _res, _upscaler: read by run.sh and the tests
 # Resolution and upscaler presets: PLUTO_RES and PLUTO_UPSCALER, turned into
 # the runtime switches it already reads. Sourced by run.sh, not run.
-# Spec and the measurement plan: docs/reviews/2026-12-05-presets-spec.md.
+# The measurement plan is in README.md.
 #
 #   PLUTO_RES       720-1080 (default) | 1080 | 1080-1440 | 1440 | 4k
 #   PLUTO_UPSCALER  title (default: the title's own) | dlss-<mode> | fsr-<mode>
@@ -13,13 +13,13 @@
 # only fills what is not set.
 
 preset_modes="dlaa quality balanced performance ultraperformance"
-# The title crashes at load on these (I-0045, 2026-12-06): native AA through
+# The title crashes at load on these: native AA through
 # either path stops at a breakpoint, and FSR balanced, performance and ultra
-# performance divide by zero (I-0047); every other DLSS mode runs. Refused
+# performance divide by zero; every other DLSS mode runs. Refused
 # until a runtime fix lands; gui/play_state.py hides the same list.
 preset_crash_modes="dlss-dlaa fsr-dlaa fsr-balanced fsr-performance fsr-ultraperformance"
-# The title's FSR path survives only a 1280x720 scene (I-0049: predicted and
-# measured): fsr-quality at these outputs. At 1080-1440 (1706x960) and 4k
+# The title's FSR path survives only a 1280x720 scene:
+# fsr-quality at these outputs. At 1080-1440 (1706x960) and 4k
 # (2560x1440) it divides by zero at load like the modes above.
 preset_fsr_res="720-1080 1080"
 
@@ -71,14 +71,14 @@ pluto_apply_presets() {
     if [[ "$up" == title ]]; then
         case "$res" in
             1080) up=fsr-quality
-                echo "presets: PLUTO_RES=1080 draws a 1280x720 scene and the title's FidelityFX scales it (fsr-quality; its native AA crashes, I-0045)" >&2 ;;
+                echo "presets: PLUTO_RES=1080 draws a 1280x720 scene and the title's FidelityFX scales it (fsr-quality; its native AA crashes)" >&2 ;;
             4k)
                 if [[ "$vendor" != nvidia ]]; then
-                    echo "presets: PLUTO_RES=4k needs DLSS (an NVIDIA card): the title's FSR path crashes at a 2560x1440 scene (I-0049)" >&2
+                    echo "presets: PLUTO_RES=4k needs DLSS (an NVIDIA card): the title's FSR path crashes at a 2560x1440 scene " >&2
                     return 2
                 fi
                 up=dlss-quality
-                echo "presets: PLUTO_RES=4k draws a 2560x1440 scene and DLSS scales it (dlss-quality; the title's FSR path crashes there, I-0049)" >&2 ;;
+                echo "presets: PLUTO_RES=4k draws a 2560x1440 scene and DLSS scales it (dlss-quality; the title's FSR path crashes there)" >&2 ;;
         esac
     fi
     case "$up" in
@@ -90,11 +90,11 @@ pluto_apply_presets() {
         *) echo "presets: PLUTO_UPSCALER=$up is not title, dlss-<mode> or fsr-<mode>" >&2; return 2 ;;
     esac
     if [[ " $preset_crash_modes " == *" $up "* ]]; then
-        echo "presets: PLUTO_UPSCALER=$up: the title crashes at load in this mode (I-0045); use a quality mode, or dlss-balanced/dlss-performance on NVIDIA" >&2
+        echo "presets: PLUTO_UPSCALER=$up: the title crashes at load in this mode; use a quality mode, or dlss-balanced/dlss-performance on NVIDIA" >&2
         return 2
     fi
     if [[ "$kind" == fsr && " $preset_fsr_res " != *" $res "* ]]; then
-        echo "presets: PLUTO_UPSCALER=$up at PLUTO_RES=$res: the title's FSR path crashes at load at this size (I-0049); use title, or dlss-<mode> on NVIDIA" >&2
+        echo "presets: PLUTO_UPSCALER=$up at PLUTO_RES=$res: the title's FSR path crashes at load at this size ; use title, or dlss-<mode> on NVIDIA" >&2
         return 2
     fi
 
@@ -123,12 +123,12 @@ pluto_apply_presets() {
     if [[ -n "$eff" ]]; then
         if [[ "${PLUTO_DLSS:-}" == 1 && " $preset_crash_modes " == *" dlss-$eff "* ]] ||
            [[ "${PLUTO_FSR_PATH:-}" == 1 && " $preset_crash_modes " == *" fsr-$eff "* ]]; then
-            echo "presets: PLUTO_DLSS_MODE=$eff: the title crashes at load in this mode (I-0045)" >&2
+            echo "presets: PLUTO_DLSS_MODE=$eff: the title crashes at load in this mode" >&2
             return 2
         fi
     fi
     if [[ "${PLUTO_FSR_PATH:-}" == 1 && " $preset_fsr_res " != *" $res "* ]]; then
-        echo "presets: PLUTO_FSR_PATH=1 at PLUTO_RES=$res: the title's FSR path crashes at load at this size (I-0049)" >&2
+        echo "presets: PLUTO_FSR_PATH=1 at PLUTO_RES=$res: the title's FSR path crashes at load at this size " >&2
         return 2
     fi
     preset_res="$res" preset_upscaler="$up"
@@ -141,13 +141,13 @@ pluto_apply_presets() {
 # card applies no tier, so those launches stay exactly as before. PLUTO_QUALITY=off
 # also leaves a launch as before. "high" is the 12 GB tuning every measured run
 # used and adds nothing on top of it; the other tiers are starting points that
-# have never been run (the gate record Track G; I-0039 measures "minimum"). Each value
+# have never been run (lower-spec PCs; "minimum" is a floor). Each value
 # is a default, so an explicit PLUTO_* still wins.
 # The "needs" column is the code threshold; GUI labels may round it.
 #   tier     needs    scene        upscaler          card budget  room for targets
 #   minimum  4 GB     720-1080     dlss-performance  2400 MB       512 MB
 #   low      5.5 GB   720-1080     dlss-balanced     3600 MB       768 MB
-#   (off NVIDIA, minimum and low use fsr-quality: FSR's other modes crash, I-0045)
+#   (off NVIDIA, minimum and low use fsr-quality: FSR's other modes crash)
 #   medium   7.5 GB   720-1080     the title's       4900 MB      1024 MB
 #   high     11 GB    (today's values: 7500 MB, 2048 MB)
 #   ultra    15 GB+   1080-1440    dlss-quality (fsr-quality off NVIDIA)  10000 MB  2048 MB
@@ -161,7 +161,7 @@ _quality_default_res() {
 }
 
 # A tier's upscaler: $2 on NVIDIA; elsewhere fsr-quality, the one FSR mode the
-# title survives (I-0045).
+# title survives.
 _quality_default_upscaler() {
     if [[ "$1" == nvidia ]]; then _preset_default PLUTO_UPSCALER "$2"
     else _preset_default PLUTO_UPSCALER fsr-quality
@@ -242,7 +242,7 @@ pluto_apply_quality() {
             if [[ "$vendor" == nvidia ]]; then
                 _preset_default PLUTO_UPSCALER dlss-quality
             else
-                # The title's FSR path crashes at 1080-1440 (I-0049); its own
+                # The title's FSR path crashes at 1080-1440 ; its own
                 # 1080 render path runs there (53.4 ms on NVIDIA).
                 _preset_default PLUTO_UPSCALER title
             fi

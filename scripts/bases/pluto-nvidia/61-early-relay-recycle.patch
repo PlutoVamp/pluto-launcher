@@ -1,4 +1,4 @@
-# Patch 61 (2026-11-28, OpenCode): opt-in early reuse of landed relay host lists.
+# Patch 61 (2026-11-28): opt-in early reuse of landed relay host lists.
 # Source: Bebrik229's NVIDIA-Hybrid fork 371526fb43744ddd0f30d80a2868de0a17a97650
 # ("Allow early reuse of completed relay command lists (opt-in)", PR #21),
 # ported upstream from TaynanGT/Vice-Tay 0c9600fc55b8fed051b9182db3a2c800b5cd58fe

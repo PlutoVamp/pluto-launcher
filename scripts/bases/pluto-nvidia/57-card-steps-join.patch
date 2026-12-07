@@ -1,4 +1,4 @@
-# Patch 57 (2026-11-28, OpenCode): join adjacent card-step reads into one copy.
+# Patch 57 (2026-11-28): join adjacent card-step reads into one copy.
 # Source: readmet3xt-lab/foxhound 7c53527 (0.2.0-pre.5), "Card steps: adjacent
 # places read by one copy (6,300 -> 1,781 copies a frame)", commit message item
 # #8 is FAULT_UNLOCKED, which our base 9f8838b already has (see TRIAGE.md).

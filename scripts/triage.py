@@ -6,8 +6,8 @@ Reads a game log, a `./play.sh --report` file and/or a kernel journal excerpt
 named finding with a cause in plain words, the matched evidence line, a fix
 and a link to docs/troubleshooting.md.
 
-The signature table is built from this repo's evidence (the gate record gates G0 and
-M0, the fault notes, scripts/faults.py and the launcher's own
+The signature table is built from this repo's evidence (run logs,
+the fault notes, scripts/faults.py and the launcher's own
 refusal messages). Kernel/driver lines are classified by importing
 scripts/faults.py, so the two tools cannot drift into different taxonomies.
 
@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = "pluto.triage/1"
 DOC_PATH = "docs/troubleshooting.md"
 
-# The modes scripts/presets.sh refuses (F-0088): native AA through either path
+# The modes scripts/presets.sh refuses : native AA through either path
 # and FSR balanced/performance/ultra performance.
 CRASH_MODES = frozenset({
     "dlss-dlaa", "fsr-dlaa", "fsr-balanced",
@@ -99,9 +99,9 @@ SIGNATURES: list[Signature] = [
     Signature(
         "out-of-card-memory",
         "Card memory ran full (NV_ERR_NO_MEMORY, ctxBufPoolReserve, NVKMS sysmem fallback or GspRmAlloc failed)",
-        "The card's memory filled. At 4K output on a 12 GB card about 4 GB outside our own accounting grows until the card is full (F-0111); the driver then refuses allocations and the game stalls.",
-        "Close other GPU programs and relaunch; Avoid 4K output on a 12 GB card until 4K is hidden (F-0111). After this the driver is in a faulted state: reboot before playing again.",
-        "the gate record G0; the fault notesmd; the fault notes; scripts/faults.py (nv-err, ctx-buf-pool, nvkms-sysmem)",
+        "The card's memory filled. At 4K output on a 12 GB card about 4 GB outside our own accounting grows until the card is full; the driver then refuses allocations and the game stalls.",
+        "Close other GPU programs and relaunch; Avoid 4K output on a 12 GB card until 4K is hidden. After this the driver is in a faulted state: reboot before playing again.",
+        "the fault notes; scripts/faults.py (nv-err, ctx-buf-pool, nvkms-sysmem)",
         fault_classes=("nv-err", "ctx-buf-pool", "nvkms-sysmem"),
         find_in=("journal", "log", "report"),
     ),
@@ -110,7 +110,7 @@ SIGNATURES: list[Signature] = [
         "Xid 13: a GPU program faulted (access out of range)",
         "A GPU program made an access out of range. On record with ray tracing on and from the old unscrolled window (fixed).",
         "Play without ray tracing (no PLUTO_RT=1). If it repeats, reboot before playing again.",
-        "the fault notesmd, F-0029.md; scripts/faults.py (xid-13)",
+        "the fault notes; scripts/faults.py (xid-13)",
         fault_classes=("xid-13",),
         find_in=("journal", "log", "report"),
     ),
@@ -126,9 +126,9 @@ SIGNATURES: list[Signature] = [
     Signature(
         "xid-32",
         "Xid 32: invalid pushbuffer entry (startup device removal)",
-        "The recurring startup device removal about 3 s after launch; seen on several boots and drivers. No guard toggle fixed it (F-0075, F-0077).",
+        "The recurring startup device removal about 3 s after launch; seen on several boots and drivers. No guard toggle fixed it.",
         "The driver is in a faulted state: reboot before playing again; retrying on the same boot tends to fault again.",
-        "the fault notesmd..F-0078.md; F-0075.md; F-0077.md; scripts/faults.py (xid-32)",
+        "the fault notes; scripts/faults.py (xid-32)",
         fault_classes=("xid-32",),
         find_in=("journal", "log", "report"),
     ),
@@ -137,7 +137,7 @@ SIGNATURES: list[Signature] = [
         "Xid 109: GPU hang (CTX SWITCH TIMEOUT)",
         "The GPU context did not switch; on record it left the screen black.",
         "Reboot before playing again; then try PLUTO_WATER_TILES=0.",
-        "the fault notesmd; play.sh; scripts/faults.py (xid-109)",
+        "the fault notes; play.sh; scripts/faults.py (xid-109)",
         fault_classes=("xid-109",),
         find_in=("journal", "log", "report"),
     ),
@@ -155,7 +155,7 @@ SIGNATURES: list[Signature] = [
         "The game lost its D3D12 device (0x887A0005)",
         "The D3D12 device went away; fatal even when the kernel journal shows no Xid of its own.",
         "Reboot before playing again, and attach this report with the kernel journal (journalctl -k -b) to an issue.",
-        "the fault notesmd; scripts/faults.py (device-removed)",
+        "the fault notes; scripts/faults.py (device-removed)",
         fault_classes=("device-removed",),
         find_in=("log", "journal", "report"),
     ),
@@ -163,17 +163,17 @@ SIGNATURES: list[Signature] = [
         "oom-kill",
         "The kernel OOM killer ended a process",
         "Host RAM, not card memory, ran out.",
-        "Close other programs; check RAM and swap (R5, F-0069); on a small host cap RAM (I-0039).",
-        "play.sh; a long run; the fault notes (R5); scripts/faults.py (oom-kill)",
+        "Close other programs; check RAM and swap; on a small host cap RAM.",
+        "play.sh; a long run; the fault notes; scripts/faults.py (oom-kill)",
         fault_classes=("oom-kill",),
         find_in=("journal", "log", "report"),
     ),
     Signature(
         "mangohud-overlay",
         "The MangoHud overlay was loaded",
-        "Every fault log on record loaded the MangoHud overlay and none without it did; the mechanism is unknown (the gate record M0), so the overlay is a suspect in startup faults, not a proven cause.",
-        "Run without the overlay: launch without ./play.sh --hud and with PLUTO_HUD=0. Keep it out of scored and gate runs until the M0 forward check has run.",
-        "the gate record G0 and M0; docs/reviews/2026-12-05-m0-overlay-free-gate.md; play.sh",
+        "Every fault log on record loaded the MangoHud overlay and none without it did; the mechanism is unknown, so the overlay is a suspect in startup faults, not a proven cause.",
+        "Run without the overlay: launch without ./play.sh --hud and with PLUTO_HUD=0. Keep it out of scored runs until a follow-up check has run.",
+        "the fault notes; play.sh",
         patterns=(r"(?-i:\bMANGOHUD\b)",),
         find_in=("log", "report", "journal"),
     ),
@@ -215,9 +215,9 @@ SIGNATURES: list[Signature] = [
     Signature(
         "upscaler-crash-mode",
         "An upscaler mode that crashes the title at load is selected",
-        "The title crashes at load in native AA through either path (DLSS or FSR dlaa) and in FSR balanced, performance and ultra performance (F-0088).",
+        "The title crashes at load in native AA through either path (DLSS or FSR dlaa) and in FSR balanced, performance and ultra performance .",
         "Use dlss-quality, dlss-balanced or dlss-performance on NVIDIA, or title. The launcher refuses the crashing modes (scripts/presets.sh); the GUI hides them.",
-        "the fault notesmd, F-0094.md; scripts/presets.sh (preset_crash_modes); gui/play_state.py",
+        "the fault notes; scripts/presets.sh (preset_crash_modes); gui/play_state.py",
         patterns=(r"crashes at load in this mode",),
         settings_rule="upscaler-crash",
         find_in=("log", "report", "journal"),
@@ -225,18 +225,18 @@ SIGNATURES: list[Signature] = [
     Signature(
         "divide-by-zero-at-load",
         "The title stopped on an integer divide by zero (exception 0xc0000094)",
-        "On record this is the title's FSR upscaler path dividing by zero at load: FSR at a scene larger than 1280x720, or a crashing upscaler mode (F-0088, F-0097).",
+        "On record this is the title's FSR upscaler path dividing by zero at load: FSR at a scene larger than 1280x720, or a crashing upscaler mode .",
         "Pick title, dlss-quality, dlss-balanced or dlss-performance; with FSR keep the 720-1080 profile. If none of those was selected, attach this report to an issue.",
-        "the fault notesmd, F-0097.md",
+        "the fault notes",
         patterns=(r"unhandled exception 0xc0000094",),
         find_in=("log", "report"),
     ),
     Signature(
         "fsr-resolution",
         "The title's FSR path is used at an output larger than 1280x720",
-        "The FSR path survives only a 1280x720 scene; at 1080-1440 and 4k it divides by zero at load (F-0097).",
+        "The FSR path survives only a 1280x720 scene; at 1080-1440 and 4k it divides by zero at load.",
         "Use PLUTO_RES=720-1080 or 1080 with FSR quality, or switch to DLSS quality/balanced/performance on NVIDIA; 4k on NVIDIA defaults to dlss-quality.",
-        "the fault notesmd, F-0094.md; scripts/presets.sh (preset_fsr_res)",
+        "the fault notes; scripts/presets.sh (preset_fsr_res)",
         patterns=(r"FSR path crashes at load at this size",),
         settings_rule="fsr-resolution",
         find_in=("log", "report", "journal"),
@@ -300,7 +300,7 @@ SIGNATURES: list[Signature] = [
         "PLUTO_RT=1 was asked for on a card under 10 GB",
         "Ray tracing needs about 0.7-1.8 GB more card memory; the launcher refuses it under 10 GB.",
         "Play without ray tracing (PLUTO_RT=0), or use a card of 10 GB or more.",
-        "run.sh (PLUTO_RT=1 needs a card of 10 GB or more); docs/reviews/2026-12-05-rt-plan.md",
+        "run.sh (PLUTO_RT=1 needs a card of 10 GB or more); docs/gpu-profiles.md",
         patterns=(r"PLUTO_RT=1 needs a card of 10 GB or more",),
         find_in=("log", "report", "journal"),
     ),

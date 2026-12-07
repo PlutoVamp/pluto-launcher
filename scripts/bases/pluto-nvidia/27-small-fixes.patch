@@ -13,8 +13,6 @@ test needs a helper this tree lacks; the fix alone.
 
 (pluto-linux-av 4acf24a)
 
-Co-Authored-By: Claude Opus 5.5
-Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
 ---
  crates/pluto-gpu/src/shadow.rs | 4 +++-
  1 file changed, 3 insertions(+), 1 deletion(-)
@@ -47,8 +45,6 @@ Read line by line before merging.
 
 (pluto-linux-av 648f9c0)
 
-Co-Authored-By: Claude Opus 5.5
-Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
 ---
  crates/pluto-gpu/src/descriptor.rs | 5 +++++
  1 file changed, 5 insertions(+)

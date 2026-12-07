@@ -17,7 +17,7 @@ index 9c5b3e9..63e3152 100644
 +
 +/// `PLUTO_RT_HOST_AS=2`: the hook is on and the first three batched
 +/// calls are dumped, one shot, to settle the geometry description's
-+/// layout. The S1a arm (F-0118) found the fields past a geometry entry's
++/// layout. The S1a run found the fields past a geometry entry's
 +/// kind reading as something else than this module's guess: every entry
 +/// landed in the `index format` doubt, triangles and boxes read 0, and
 +/// the bytes the guess implied ran to 14-81 TB/s — a size no stride and

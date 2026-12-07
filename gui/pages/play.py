@@ -1,6 +1,6 @@
 """Play page: the launch as one sentence, then one action.
 
-Layout (docs/reviews/2026-12-05-gui-redesign.md): the game, a three-line
+Layout: the game, a three-line
 sentence whose underlined words are the choices, the Play / Stop slot with its
 status, and everything else under "More options".
 """
@@ -437,7 +437,7 @@ class PlayPage(Gtk.Box):
                    self.display_dropdown):
             dd.set_sensitive(enabled)
         self._update_quality_note()
-        results = read_preset_results(self.runner.repo / "bench" / "presets-measured.json")
+        results = read_preset_results(self.runner.repo / "presets-measured.json")
         measured = preset_measured_label(self.selected_res(), self.selected_upscaler(), results)
         self.preset_measured.set_label(f"On this PC: {measured}.")
         note = saved_profile_note(detect_profile()) if self.selected_res() == DEFAULT_RES else ""

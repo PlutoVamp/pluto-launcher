@@ -5,7 +5,7 @@
 # game and changes no setting.
 #
 # Written to $PLUTO_STATE_DIR/report-<UTC time>.txt and printed. Tracks E
-# (AMD testers) and G (lower-spec testers) in the gate record read these.
+# AMD and lower-spec testers read these.
 #
 # PLUTO_REPORT_LOG: the session log to read (default: the last play.log).
 # PLUTO_REPORT_SETTINGS: a file holding the settings dump (tests); default:

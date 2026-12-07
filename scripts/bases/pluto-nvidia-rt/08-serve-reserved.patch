@@ -320,7 +320,7 @@ diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
 +/// access turned down is lost. At most [`CARD_FRAME`] new pages a frame
 +/// and [`CARD_ALL`] in all; free pages and pages outside both windows
 +/// are turned down as today. Never a default: a C2 result feeds the C1
-+/// picture row and the owner's review.
++/// picture row and a visual review.
 +fn serve_reserved_on() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_SERVE_RESERVED").is_some_and(|v| v == "1"))

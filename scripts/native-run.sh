@@ -3,7 +3,7 @@
 #
 #   scripts/native-run.sh native-vulkan|xcl <title> [backend arguments ...]
 #
-# Contract (docs/reviews/2026-11-30-backend-interface-spec.md): the binary is
+# Contract: the binary is
 # $PLUTO_CACHE/native/<backend>-<commit:0:12>/<backend>, or PLUTO_BACKEND_DIR
 # / PLUTO_BACKEND_EXE override it. Preflight fails fast; there is NEVER a
 # Proton fallback. This launcher only sets the shared guardrail defaults and

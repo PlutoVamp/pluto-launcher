@@ -1,4 +1,4 @@
-# Patch 64 (2026-11-28, OpenCode): foxhound v0.8 FAULT_ASK, hand-ported.
+# Patch 64 (2026-11-28): foxhound v0.8 FAULT_ASK, hand-ported.
 # Source: readmet3xt-lab/foxhound 4349ab5 (release v0.8), diff 7c53527..4349ab5
 # for crates/pluto-gpu/src/watch.rs (the FAULT_ASK part only; the same
 # upstream diff also changes the ASKING hold, which is not in this patch).
@@ -10,9 +10,9 @@
 # DEFAULT: unset means EXACTLY the old behaviour (the 100 microsecond
 # VirtualQuery loop), including the old !PROTECTED fallback. Only literal "1"
 # enables the new path. This is the opposite of the first draft, which had
-# the new path active by default; Claude refused to build that one.
+# the new path active by default; it was left unbuilt.
 # The handler takes no new lock. No shader change, no re-warm. watch.rs only.
-# No compile or bench was run (Claude holds the lock).
+# No compile or benchmark was run (the card was reserved).
 --- a/crates/pluto-gpu/src/watch.rs
 +++ b/crates/pluto-gpu/src/watch.rs
 @@ -215,10 +215,12 @@

@@ -34,7 +34,7 @@ load_config
 # patches 01-41 (scripts/bases/pluto-nvidia, built by scripts/base.sh) and
 # the settings in run.sh, the Series S profile. About 18-20 fps on the
 # fullscreen porch bench here (RTX, 12 GB; earlier windowed parking-lot round
-# 25-26 fps), held back by the CPU; see bench/ and README.md for how that is
+# 25-26 fps), held back by the CPU; see README.md for how that is
 # measured. Worth knowing:
 #   PLUTO_BUILD=protonida  deynesdev/Protonida instead (./play.sh --warm
 #     with it first: its shaders are prebaked, not made while playing).
@@ -43,7 +43,7 @@ load_config
 #   PLUTO_WOKEN_WAITS=1  patch 22 on (no gain measured).
 #   PLUTO_WINDOWS_BAR_MB=0  title-memory windows in RAM, not card memory.
 #   PLUTO_TEXTURE_MAX=0  opt out of the 1024 px texture size cap on the
-#     pluto-nvidia build (the cap survived G1a and the manual drive;
+#     pluto-nvidia build (the cap held in the long soak and manual runs;
 #     2048 is another explicit size). Bench control arms set =0 explicitly.
 #   PLUTO_BASE_FEATURES=mimalloc  a build allocating with mimalloc.
 # If the card hangs (an Xid 109, which play.sh reports): PLUTO_WATER_TILES=0
@@ -620,7 +620,7 @@ if [[ -n "$game_xids" ]]; then
             echo "play.sh: Xid 109 is a GPU program that hung. Try: PLUTO_WATER_TILES=0 ./play.sh" ;;
         *"Xid (PCI:"*"): 31,"*)
             # An MMU/page-table fault; under card-memory pressure the driver
-            # can fail the game's allocations (G0 peaked at 95 % of 12 GB).
+            # can fail the game's allocations (the launch check peaked at 95 % of 12 GB).
             echo "play.sh: Xid 31 is a GPU memory-page fault. If the card is near full, try"
             echo "play.sh: PLUTO_VRAM_BUDGET_MB=7000 ./play.sh and close other GPU apps." ;;
         *"Xid (PCI:"*"): 13,"*)

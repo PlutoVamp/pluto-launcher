@@ -301,8 +301,8 @@ diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
 +/// reads all four as it reads the one today, and every page `possible`
 +/// turns down is tallied per kind that noted it — a page two kinds noted
 +/// counts once in each, the overlap printed with the shares; serving and
-+/// refusing are untouched. Logging only, and never a default: the G4
-+/// windowed arm's numbers (I-0062) say which kind's input serves the pages
++/// refusing are untouched. Logging only, and never a default on the fast profile
++/// windowed arm's numbers say which kind's input serves the pages
 +/// next.
 +fn fault_kinds_on() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

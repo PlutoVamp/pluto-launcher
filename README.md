@@ -415,11 +415,11 @@ Everything below is detail. It is kept here, not deleted, so nothing is lost.
 |---|---|
 | **Build** | default NVIDIA build: [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) `b90bb90` + the `b90` patch stack (`opt-in/` patches are separate and not applied by default), in a window (the base has no full screen; `scripts/fullscreen.sh` full-screens it in benches) |
 | **Profile** | Series S: renders 1280x720, presents **1920x1080** (the title's own FSR), 30 fps pacing; VRAM-scaled defaults (`PLUTO_PORT_CONSTANTS=1` and 2048 MB target reserve on >=10 GB VRAM, `0` and 1024 MB under 10 GB) |
-| **Speed** | ~24–27 fps on the 300 s run with `PLUTO_TEXTURE_MAX=1024`, 12 GB RTX 5070 (2026-12-01 A/B control arms, `v082old`: 24.6–26.8 fps median, p10 21–23); older porch bench 18–20 fps |
+| **Speed** | ~24–27 fps on the 300 s run with `PLUTO_TEXTURE_MAX=1024`, 12 GB RTX 5070 (2026-12-01 control runs: 24.6–26.8 fps median, p10 21–23); older porch bench 18–20 fps |
 | **Picture** | heat-haze/in-scattering pass on (`731a39171b568298`), tuned light stand-ins (`AMBIENT=0.8`, `AMBIENT_SPECULAR=0.25`, `AMBIENT_SPECULAR_ALPHA=0`, `AMBIENT_SHADE=1.3,1.0`, `AMBIENT_AIR=1.5`) |
 | **Tested on** | CachyOS (kernel 7.3), Ryzen 7 9800X3D, 32 GB RAM (31.1 GB reported), RTX 5070 12 GB (driver 620.85.02, open module, resizable BAR on; the earliest rows in the notes are 620.70.06) |
 | **Stack** | Proton Experimental 11 with the view-tree Wine server, pinned vkd3d-proton `71cae091` (SHA-256 checked), ntsync, isolated per-title NVIDIA shader cache |
-| **Limit now** | **CPU-bound**: `preparing` 23.3 ms and `copy-back` 10.6 ms against 2.3 ms on the GPU (fresh 1800 s soak, [alpha package](docs/reviews/2026-12-04-alpha-package.md)); whole-card VRAM peaks at 94 %. 20–25 fps, not 30 |
+| **Limit now** | **CPU-bound**: `preparing` 23.3 ms and `copy-back` 10.6 ms against 2.3 ms on the GPU (fresh 1800 s soak); whole-card VRAM peaks at 94 %. 20–25 fps, not 30 |
 
 </details>
 
@@ -516,8 +516,8 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
   was dropped). A slight rainbow still shows sometimes on the glass door; the
   cause is not found.
 - **Running out of memory ends the run; it does not slow it down.** At 4K the
-  frame rate falls to ~2.6 fps (377 ms) once the 7,500 MB texture budget fills
-  (F-0090); at a 16 GiB RAM cap both control runs crashed at 59 s. Close other
+  frame rate falls to ~2.6 fps (377 ms) once the 7,500 MB texture budget fills;
+  at a 16 GiB RAM cap both control runs crashed at 59 s. Close other
   programs; a long run shows whether memory was the cause.
 - **The title's own watchdog** ended the title about 30 s after loading the
   porch save in about half the runs (a write to address 0 after a thread
@@ -529,16 +529,15 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
   over 150 MB of the card before it starts.
 - **No ray tracing** in the default build: a stand-in estimates indirect
   light. Its own ray tracing (`PLUTO_BVH_BUILDER=1`) is still broken on this
-  base (its structures overwrite each other; the NVIDIA line's
-  `docs/fork-ray-tracing.md`). Protonida says its ray tracing works on NVIDIA
+  base (its structures overwrite each other). Protonida says its ray tracing works on NVIDIA
   under Linux, but on this card it ran at 2.1 fps with a black scene and four
   Xid 13 errors (2026-11-27): not usable yet. No upstream fork uses the card's
   RT cores; all emulate the console's node test in shaders.
 - **Rain, puddle and floor reflections missing**: by design while ray
   tracing is off (about 793 draws a frame in rain are configured ray-tracing
   leave-outs, the RT track).
-- **Reported, not yet triaged** (a 2026-12-04 free-play run, claimed, not a
-  gate): face and body tone, green-textured arms, glasses flashing, bright
+- **Reported, not yet triaged** (a 2026-12-04 free-play run, claimed, not
+  measured): face and body tone, green-textured arms, glasses flashing, bright
   windows. They are being triaged before any fix.
 
 If the card ever hangs (`journalctl -k` shows `NVRM: Xid`), see the notes at

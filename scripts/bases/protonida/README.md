@@ -8,7 +8,7 @@ other builds) are not applied: it handles `WSAConnectByList` itself.
 
 | Patch | What it adds | Source |
 |---|---|---|
-| `01-keys-file` | `PLUTO_KEYS_FILE`: keys read from a file as it grows, as the benchmark harness drives the menus | VIctory-NVIDIA's `gameinput.rs`, as it is at `1010e02` |
+| `01-keys-file` | `PLUTO_KEYS_FILE`: keys read from a file as it grows, as the test setup drives the menus | VIctory-NVIDIA's `gameinput.rs`, as it is at `1010e02` |
 
 Its settings are in `run.sh` (`protonida`): those of its own launcher
 (`scripts/protonida-launcher.py`), with the card sizes of its README's command

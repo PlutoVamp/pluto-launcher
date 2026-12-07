@@ -20,10 +20,10 @@ OLD_NAME = "vic" + "tory"
 
 
 class GateTests(unittest.TestCase):
-    def test_no_gpu_lock_blocks_game_and_evidence(self):
+    def test_reserved_card_blocks_game_actions(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
-            (root / ".agent-lock").write_text("NONE (no-GPU window)")
+            (root / ".pluto-session-lock").write_text("NONE (card reserved)")
             g = commands.Gate.read(root)
             self.assertTrue(g.no_gpu)
             self.assertFalse(g.allows("play"))
@@ -35,12 +35,11 @@ class GateTests(unittest.TestCase):
     def test_sentinel_blocks_even_without_lock(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
-            (root / "bench").mkdir()
-            (root / "bench" / "REBOOT-REQUIRED").write_text("REBOOT REQUIRED")
+            (root / ".pluto-restart-required").write_text("RESTART REQUIRED")
             g = commands.Gate.read(root)
             self.assertTrue(g.sentinel)
             self.assertFalse(g.allows("play"))
-            self.assertIn("REBOOT", g.reason("play"))
+            self.assertIn("Restart", g.reason("play"))
 
     def test_allowlist_rejects_unknown_command(self):
         runner = commands.CommandRunner(repo=Path("/nonexistent"),
@@ -134,7 +133,7 @@ class SetGameTests(unittest.TestCase):
     def test_set_game_allowlisted_no_shell_interpolation(self):
         runner = commands.CommandRunner(
             repo=Path("/nonexistent"),
-            gate=commands.Gate(lock="NONE (no-GPU window)", sentinel=False),
+            gate=commands.Gate(lock="NONE (card reserved)", sentinel=False),
         )
         argv = runner.argv("set-game", "/tmp/example/title.exe")
         self.assertEqual(argv[:2], ["bash", "-c"])
@@ -173,7 +172,7 @@ class SetGameTests(unittest.TestCase):
             fake_exe.write_bytes(b"")
             runner = commands.CommandRunner(
                 repo=GUI.parent,
-                gate=commands.Gate(lock="NONE (no-GPU window)", sentinel=False),
+                gate=commands.Gate(lock="NONE (card reserved)", sentinel=False),
             )
             proc = runner.set_game(fake_exe, env={"PLUTO_CONFIG": str(cfg)})
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -443,7 +442,7 @@ class PlayStateTests(unittest.TestCase):
     def test_fullscreen_action_allowlisted_and_gated(self):
         blocked = commands.CommandRunner(
             repo=Path("/nonexistent"),
-            gate=commands.Gate(lock="NONE (no-GPU window)", sentinel=False),
+            gate=commands.Gate(lock="NONE (card reserved)", sentinel=False),
         )
         self.assertFalse(blocked.gate.allows("fullscreen"))
         with self.assertRaises(PermissionError):
@@ -483,10 +482,10 @@ class PlayStateTests(unittest.TestCase):
         unset_game = play_state.GameSelection(path="", source="unset", exists=False)
 
         open_gate = commands.Gate(lock="tester", sentinel=False)
-        no_gpu_gate = commands.Gate(lock="NONE (no-GPU window)", sentinel=False)
+        no_gpu_gate = commands.Gate(lock="NONE (card reserved)", sentinel=False)
         reboot_gate = commands.Gate(lock="tester", sentinel=True)
 
-        # Blocked by no-GPU lock: gate reason must be visible, choose stays enabled.
+        # Blocked by a reserved card: the reason must be visible, choose stays enabled.
         st_held = play_state.compute_launch_state(no_gpu_gate, ready_game, series_x=False)
         self.assertEqual(st_held.state_code, "held")
         self.assertFalse(st_held.play_enabled)
@@ -498,7 +497,7 @@ class PlayStateTests(unittest.TestCase):
         self.assertEqual(st_reboot.state_code, "blocked")
         self.assertFalse(st_reboot.play_enabled)
         self.assertFalse(st_reboot.choose_enabled)
-        self.assertIn("REBOOT", st_reboot.status_detail)
+        self.assertIn("Restart", st_reboot.status_detail)
 
         # Running: PID shown, Stop enabled, Play/Choose/Options disabled.
         st_run = play_state.compute_launch_state(
@@ -546,9 +545,9 @@ class PlayStateTests(unittest.TestCase):
         # The launch sentence already shows the choices; the status does not repeat them.
         self.assertEqual(st_ready_x.status_title, "Ready")
 
-    def test_player_words_have_no_team_jargon(self):
-        """What a player reads: no gate ids, lock files, WM terms or PIDs."""
-        jargon = ("G1", "G2", "G4", ".agent-lock", "EWMH", "KWin", "obsidian", "PID",
+    def test_player_words_are_plain(self):
+        """What a player reads: no internal ids, lock files, WM terms or PIDs."""
+        jargon = ("G1", "G2", "G4", ".pluto-session-lock", "EWMH", "KWin", "obsidian", "PID",
                   "ORBIT", "no-GPU", "SCENE", "OPT-IN")
         game = play_state.GameSelection(path="/tmp/game.exe", source="config", exists=True)
         texts = [label for _rid, label, _c in play_state.RES_PRESETS]
@@ -1064,7 +1063,7 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(tv("high"), quality.TierValues("720-1080", "title"))
         self.assertEqual(tv("ultra"), quality.TierValues("1080-1440", "dlss-quality"))
         self.assertEqual(tv("ultra", "amd").upscaler, "title")
-        # Off NVIDIA only FSR quality survives (I-0045).
+        # Off NVIDIA only FSR quality survives.
         self.assertEqual(tv("minimum", "amd").upscaler, "fsr-quality")
         self.assertEqual(tv("low", "amd").upscaler, "fsr-quality")
 

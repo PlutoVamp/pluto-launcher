@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # HDR output, opt-in. Sourced by run.sh, not run; `pluto_hdr_setup` does the
-# work. Plan, sources and the gate: docs/reviews/2026-12-05-hdr-plan.md.
+# work. Sources: docs/gpu-profiles.md.
 #
 #   PLUTO_HDR unset/0   nothing: no check, no variable (today's SDR path)
 #   PLUTO_HDR=1         HDR: Wine's Wayland driver + DXVK's HDR switch, and

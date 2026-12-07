@@ -12,7 +12,7 @@ profile. `--json` is for the GUI or a future controller.
   patch stack under `scripts/bases/`, and no AMD test machine. Do not present
   it as working or enable it by default.
 
-## VRAM matrix (recommendation, not a gate)
+## VRAM matrix (recommendation, not a measurement)
 
 | VRAM class | Resolution | Texture max | VRAM budget | RT / FG | Note |
 |---|---|---:|---:|---|---|
@@ -20,7 +20,7 @@ profile. `--json` is for the GUI or a future controller.
 | 8 GB | 720p | 1024 | 6,500 MB | off / off | keep sampler under ~7.5 GB |
 | 10 GB | 720p | 1024 | 7,500 MB | off / off | the target card; level-camera SSIM still required |
 | 12 GB | 720p | 1024 | 7,500 MB | off / off | current reference card; 1440p opt-in |
-| 16 GB+ | 1440p | 2048 | 12,000 MB | experimental / off | 1440p/RT is G4; no default promotion |
+| 16 GB+ | 1440p | 2048 | 12,000 MB | experimental / off | 1440p with ray tracing is not promoted by default |
 
 The numbers are starting points. The only accepted bound is the measured
 sampler median/p95 on the user's card, not a single peak and not `no_room_pct`.

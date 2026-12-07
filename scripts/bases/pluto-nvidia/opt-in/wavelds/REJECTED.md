@@ -2,7 +2,7 @@
 
 This folder holds the static LDS-disjointness proof and its IR adapter for
 lowering `group=64` programs to two 32-lane host waves. The lever was already
-dropped by its own gate (`I-0074`, F-0137/F-0138: 0 of 7 real containers
+dropped by its own check (0 of 7 real containers
 accepted), and the independent soundness review of 2026-12-07 found it
 **unsound as a proof** — several accepted programs would let the two host
 waves race on the same LDS dword.
@@ -12,7 +12,7 @@ Verdict: **REJECT**. The `pluto-nvidia-wavelds` build was removed from
 patches stay as the record of the rejected approach.
 
 Confirmed defects to fix before any re-enable (details in
-`docs/reviews/2026-12-07-wavelds-soundness-review.md`):
+a soundness review):
 
 1. `Operand::Scalar` keys a uniform value by its physical SGPR code, not by
    the SSA value, so two different values that reuse `s0` share a base and

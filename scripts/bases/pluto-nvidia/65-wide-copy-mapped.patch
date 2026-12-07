@@ -1,9 +1,8 @@
-# Patch 65 (2026-11-28, OpenCode): wide-copy mapped reads and descriptor pages.
+# Patch 65 (2026-11-28): wide-copy mapped reads and descriptor pages.
 # Source: naixue2233's upstream commit 2892ad207c197c5d4cc586981f3f6bf7bfdcc588
 # ("processor side: the copies a submission makes, and the pages it looks at,
 # on more than one thread"), hand-adapted to our base 9f8838b + 01-51,52,53,
-# 56,57,59,61,63. Upstream's tests are not included (no compile/bench while
-# Claude holds .agent-lock).
+# 56,57,59,61,63. Upstream's tests are not included (no compile or benchmark while the card was reserved).
 # What it does: (1) host::copy_mapped cuts a copy of at least 4 MiB into
 # disjoint 2 MiB pieces read by the kept threads of shadow::wide at once;
 # a piece that fails fails the whole copy and falls through to the old slow

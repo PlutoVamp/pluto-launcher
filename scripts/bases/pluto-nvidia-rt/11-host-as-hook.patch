@@ -6,7 +6,7 @@ index 5cb8436..86876a7 100644
              println!("  missing      {}!{}", m.dll, m.symbol);
          }
      };
-+    // The builder hook (`PLUTO_RT_HOST_AS=1`, I-0057 S1a) covers every
++    // The builder hook (`PLUTO_RT_HOST_AS=1`, S1a) covers every
 +    // binding of the builder's exports: the title's DLLs here, the
 +    // executable below, and whatever the title loads itself later. With
 +    // the switch off every import binds exactly as before.
@@ -116,7 +116,7 @@ index 0000000..f0790eb
 @@ -0,0 +1,1059 @@
 +//! The title's ray-tracing structure builder, watched at its own exports
 +//! (`PLUTO_RT_HOST_AS=1`, off by default; the host-structures plan,
-+//! I-0057 stage S1a — the arm's gate: the hook fires, and most
++//! Decode check S1a — the hook fires, and most
 +//! bottom-level geometry descriptions decode with vertex and index
 +//! addresses inside the title's memory windows).
 +//!
@@ -500,7 +500,7 @@ index 0000000..f0790eb
 +
 +/// The `host structures:` line: the sums of `secs` seconds of wrapped
 +/// calls, per second, and the share the host-structures gate reads
-+/// (I-0057 S1a: of the bottom-level geometry descriptions decoded, how
++/// (S1a: of the bottom-level geometry descriptions decoded, how
 +/// many name vertex and index addresses the title's windows hold).
 +fn line(s: &Sums, secs: f64) {
 +    let per = |n: u64| n as f64 / secs;

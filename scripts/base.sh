@@ -50,49 +50,49 @@ case "$name" in
             archive="$PLUTO_CACHE/foxhound-b90bb90.tar.gz"
         fi
         patch_dir="$ROOT/scripts/bases/pluto-nvidia/b90"
-        # Human-gated G1b shader fix: same base + one signed patch, in its own
-        # source/target dir so the v082old binary and cache are untouched.
+        # Human-reviewed shader fix: same base + one signed patch, in its own
+        # source/target dir so the control binary and cache are untouched.
         if [[ "$name" == pluto-nvidia-g1b ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia/opt-in/sweep3/ct-1b0c2d15c7.patch")
         fi
         # The refresh walk, batched per buffer: one journal read and one lock a
-        # shadow per flush instead of one each a range (I-0006). Same stack,
+        # shadow per flush instead of one each a range. Same stack,
         # one patch, its own build so the control's binary stays untouched.
         if [[ "$name" == pluto-nvidia-refresh ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia-refresh/1-refresh-batch.patch")
         fi
-        # I-0014: a per-resource copy-back census, default OFF behind
+        # A per-resource copy-back census, default OFF behind
         # PLUTO_COPY_BACK_CENSUS=1. Diagnostic: it counts what the title never
         # reads, it does not change a copy.
         if [[ "$name" == pluto-nvidia-cbcensus ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia-cbcensus/1-copy-back-census.patch")
         fi
-        # HDR output (docs/reviews/2026-12-05-hdr-plan.md): same stack plus the
+        # HDR output: same stack plus the
         # opt-in patch, default OFF behind PLUTO_HDR=1. Its own source/target
         # dir so the control's binary and cache stay untouched.
         if [[ "$name" == pluto-nvidia-hdr ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia/opt-in/hdr/01-hdr-output.patch")
         fi
-        # RT C2 (docs/reviews/2026-12-05-rt-plan.md, I-0051): runtime-only RT
+        # Opt-in RT fixes: runtime-only RT
         # fixes, each default OFF behind its own switch; its own source/target
         # dir so the shipping binary stays untouched until an A/B passes.
-        # I-0067: card memory attribution beside the census, default OFF
+        # Card memory attribution beside the census, default OFF
         # behind PLUTO_MEM_ATTRIB=1; its own source/target dir.
         if [[ "$name" == pluto-nvidia-memattrib ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia/opt-in/mem-attrib/01-mem-attrib.patch")
         fi
-        # I-0069: the raw null of an unordered buffer view (a bug fix, no
+        # The raw null of an unordered buffer view (a bug fix, no
         # switch); its own build until its arm passes, then into b90/.
         if [[ "$name" == pluto-nvidia-nulluav ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia/opt-in/null-uav-raw/01-null-uav-raw.patch")
         fi
-        # I-0080: logging-only allocation tracer (PLUTO_ALLOC_TRACE_KB, default
+        # Logging-only allocation tracer (PLUTO_ALLOC_TRACE_KB, default
         # OFF), beside the plain stack; changes no allocation or budget.
         if [[ "$name" == pluto-nvidia-alloctrace ]]; then
             extra_patches=("$ROOT/scripts/bases/pluto-nvidia/opt-in/alloc-trace/01-alloc-trace.patch")
         fi
-        # I-0084: watch/guard census (PLUTO_WATCH_CENSUS=1, default OFF),
-        # counting only; docs/reviews/2026-12-08-serial-wall-attribution.md.
+        # Watch/guard census (PLUTO_WATCH_CENSUS=1, default OFF),
+        # counting only.
         if [[ "$name" == pluto-nvidia-watchcensus ]]; then
             extra_patches=(
                 "$ROOT/scripts/bases/pluto-nvidia/opt-in/watch-census/01-watch-census.patch"

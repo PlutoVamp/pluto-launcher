@@ -18,8 +18,6 @@ measured in the game).
 
 (pluto-linux-av 7372c76)
 
-Co-Authored-By: Claude Opus 5.5
-Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
 ---
  crates/pluto-gpu/src/shadow.rs       | 96 ++++++++++++++++++++------
  crates/pluto-hle/src/modules/xmem.rs | 54 ++++++++++++++-

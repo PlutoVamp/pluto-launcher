@@ -6,7 +6,7 @@
 
 Detects NVIDIA or AMD, prints the card/driver/VRAM and a conservative launch
 profile. It never launches, benches or changes a setting. The profile is a
-recommendation, not a measured gate.
+recommendation, not a measurement.
 """
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def profile(vram_mb: int) -> dict:
                 "note": "current reference card; 1440p is opt-in"}
     return {"name": "16gb+", "resolution": "2560x1440", "texture_max": 2048,
             "vram_budget_mb": 12000, "rt": "experimental", "fg": "off",
-            "note": "1440p/RT is G4; no default-on promotion"}
+            "note": "1440p with ray tracing is not promoted by default"}
 
 
 def main() -> int:

@@ -11,8 +11,8 @@ python3 -m gui.app --play   # the window, then the title starts from it
 ```
 
 `--play` is what the "Pluto Launcher — Play" menu entry runs: a launch passes
-through the UI first, and the window comes back when the title ends. The gate is
-still checked, so in a no-GPU window it shows the reason instead of starting.
+through the UI first, and the window comes back when the title ends. The session guard is
+still checked, so when the card is reserved it shows the reason instead of starting.
 
 Play/Warm/Stop/Fullscreen are disabled while the maintainer's GPU lock is
 held; the Doctor button stays available. Series S is
@@ -36,7 +36,7 @@ and shows the `./setup.sh` command when the runtime stack is missing. The
 grouping lives in `gui/first_run.py` (`setup_steps`) with the GUI tests; no
 check or threshold is repeated there.
 
-## Offline validation (safe during the no-GPU window)
+## Offline validation (no card needed)
 
 ```sh
 python3 -m compileall -q gui
@@ -64,7 +64,7 @@ card memory picks), Minimum to Ultra, or Custom. The tier's resolution and
 upscaler come from `scripts/presets.sh`, never from a table in the GUI; changing
 either by hand turns the choice to Custom. The choice is remembered in
 `~/.config/pluto-launcher/gui-choices` (keys `QUALITY`, `RES`, `UPSCALER`), not
-in the shared config, so a saved tier never reaches a bench arm
+in the shared config, so a saved tier never reaches a test run
 (`gui/quality.py`).
 
 ## First run, saves, updates and builds

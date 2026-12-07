@@ -80,7 +80,7 @@ PROFILES: dict[str, ProfileSpec] = {
         badge="X · 1440p",
         resolution="1440p native",
         tag="OPT-IN · THIS RUN",
-        summary="1440p opt-in · RT off (G2) · FG off",
+        summary="1440p opt-in · RT off · FG off",
         is_default=False,
     ),
 }
@@ -367,7 +367,7 @@ def _fmt_num(val: object, suffix: str = "", digits: int = 1) -> str | None:
 
 
 # Resolution and upscaler presets (scripts/presets.sh is the authority; the
-# spec: docs/reviews/2026-12-05-presets-spec.md). (id, label, console).
+# spec: scripts/presets.sh). (id, label, console).
 RES_PRESETS: tuple[tuple[str, str, str], ...] = (
     ("720-1080", "1080p, drawn at 720p (Series S)", "series-s"),
     ("1080", "1080p, drawn at 1080p (Series S)", "series-s"),
@@ -385,12 +385,12 @@ UPSCALER_PRESETS: tuple[tuple[str, str], ...] = (
     *((f"fsr-{m}", f"FSR, {_MODE_WORDS[m]}") for m in _UPSCALE_MODES),
 )
 DEFAULT_UPSCALER = "title"
-# Modes the title crashes on at load (I-0045, 2026-12-06): native AA through
-# either path, and FSR balanced, performance or ultra performance (I-0047). scripts/presets.sh refuses the
+# Modes the title crashes on at load: native AA through
+# either path, and FSR balanced, performance or ultra performance. scripts/presets.sh refuses the
 # same list (preset_crash_modes); a test keeps the two equal.
 CRASHING_UPSCALERS = frozenset({"dlss-dlaa", "fsr-dlaa", "fsr-balanced", "fsr-performance",
                                 "fsr-ultraperformance"})
-# The title's FSR path survives only a 1280x720 scene (I-0049): FSR at these
+# The title's FSR path survives only a 1280x720 scene: FSR at these
 # outputs only (presets.sh preset_fsr_res; a test keeps the two equal).
 FSR_RES = frozenset({"720-1080", "1080"})
 
@@ -444,7 +444,7 @@ def preset_console(res_id: str) -> str:
 
 def read_preset_results(path: Path) -> dict[str, dict]:
     """Measured presets, keyed "<res>/<upscaler>", from the measurement
-    runner's file (I-0036). Missing or unreadable: no entries."""
+    runner's file. Missing or unreadable: no entries."""
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):

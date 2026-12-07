@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Give the windowed game the Pluto chrome: obsidian titlebar, title, and icon.
+"""Give the windowed game the Pluto chrome: a dark titlebar, title, and icon.
 
 Display-only X11/XWayland styling for the active game window:
   * Strict game-window targeting via ``_NET_CLIENT_LIST`` and ``WM_CLASS`` so
@@ -195,8 +195,8 @@ def is_game_window(name: str, wm_class: tuple[str, str] | list[str] | None) -> b
 def render_color_scheme(series_x: bool = False) -> str:
     """Generate KWin's per-window ``.colors`` scheme in Pluto's neon palette."""
     accent = "69,230,255" if series_x else "255,63,191"
-    name = "Pluto Neon X" if series_x else "Pluto Neon"
-    scheme_id = "PlutoNeonX" if series_x else "PlutoNeon"
+    name = "Pluto Launcher X" if series_x else "Pluto Launcher"
+    scheme_id = "PlutoLauncherX" if series_x else "PlutoLauncher"
     return (
         "[Colors:Button]\n"
         "BackgroundAlternate=34,19,67\n"

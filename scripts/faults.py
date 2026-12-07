@@ -3,15 +3,15 @@
 
 Reads a kernel journal excerpt (a file, or stdin: e.g. `journalctl -k -b |
 scripts/faults.py -`) plus an optional game log (`--game-log`), classifies
-every fault line into this project's taxonomy (the gate record gate G0,
-the fault notes and the runners' fault regexes), prints one
+every fault line into this project's taxonomy (run logs,
+the fault notes and the launcher's own fault patterns), prints one
 next action per fault line, a summary (counts per class, first/last
 timestamps) and a verdict — CLEAN, FAULT (a fault with no kernel driver
 line here: game-log device removal or the OOM killer) or REBOOT-REQUIRED
 (a kernel driver fault: the boot is faulted; stop GPU work, write
-bench/REBOOT-REQUIRED, file the fact; never reboot proactively).
+.pluto-restart-required, file the fact; never reboot proactively).
 
-docs/faults.md describes the same classes in words; `--self-test` checks
+docs/troubleshooting.md describes the same classes in words; `--self-test` checks
 both stay in step. Offline only: reads files, runs nothing.
 Standard library only; Python 3.10+.
 """
@@ -33,7 +33,7 @@ def _xid(n: str = r"\d+") -> str:
     """The driver's kernel form: 'NVRM: Xid (PCI:0000:01:00): 13, pid=...'
     (the number is captured). A bare 'Xid' without this prefix (an arm name
     like ab-xid32-diag) is not a fault: a bare-Xid regex once wrote a
-    false sentinel (F-0076)."""
+    false sentinel."""
     return rf"NVRM: Xid\s+(?:\([^)]*\):)?\s*({n})\b"
 
 
@@ -50,39 +50,39 @@ class FaultClass:
 
 
 CLASSES: list[FaultClass] = [
-    FaultClass("xid-13", _xid("13"), "F-0028, F-0029",
+    FaultClass("xid-13", _xid("13"), "the fault notes",
                "A GPU program faulted (an access out of range); on record from the launcher's unscrolled window (fixed) and with ray tracing on.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. If the pid is the title with RT on: play without RT (play.sh).", True),
+               "Stop GPU work, write .pluto-restart-required, file the fact. If the pid is the title with RT on: play without RT (play.sh).", True),
     FaultClass("xid-31", _xid("31"), "the fault notes; play.sh",
                "A GPU memory-page (MMU) fault; on record as intermittent startup spikes under card-memory pressure.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. Next run: close other GPU apps; PLUTO_VRAM_BUDGET_MB=7000 (play.sh).", True),
-    FaultClass("xid-32", _xid("32"), "F-0070..F-0078; F-0072",
+               "Stop GPU work, write .pluto-restart-required, file the fact. Next run: close other GPU apps; PLUTO_VRAM_BUDGET_MB=7000 (play.sh).", True),
+    FaultClass("xid-32", _xid("32"), "the fault notes",
                "PBENTRY: invalid pushbuffer entry (intr0 00040000); the recurring startup device removal, ~3 s after launch.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. No guard toggles: startup-safe and descriptor-heap-off are closed (F-0075, F-0077); wait for the owner's reboot.", True),
-    FaultClass("xid-69", _xid("69"), "the gate record G0 caveat; F-0068",
+               "Stop GPU work, write .pluto-restart-required, file the fact. No guard toggle helped: startup-safe and descriptor-heap-off are closed; wait for a reboot.", True),
+    FaultClass("xid-69", _xid("69"), "the launch-fault caveat",
                "On record once, together with Xid 32, at launch index 147 on boot 51d3cbc5; no solo occurrence yet.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact with the raw line.", True),
-    FaultClass("xid-109", _xid("109"), "F-0077; play.sh",
-               "CTX SWITCH TIMEOUT: a GPU hang; on record it left the screen black and dropped the nodh gate's first cycle.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. Next owner-approved run: PLUTO_WATER_TILES=0 (play.sh).", True),
+               "Stop GPU work, write .pluto-restart-required, file the fact with the raw line.", True),
+    FaultClass("xid-109", _xid("109"), "the fault notes; play.sh",
+               "CTX SWITCH TIMEOUT: a GPU hang; on record it left the screen black and dropped the first cycle of a startup run.",
+               "Stop GPU work, write .pluto-restart-required, file the fact. Next run: PLUTO_WATER_TILES=0 (play.sh).", True),
     FaultClass("xid-other", _xid(), "play.sh default arm",
                "An Xid number with no entry in this repo's table yet.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED; file the fact with the raw line so this number gets a class.", True),
-    FaultClass("nv-err", r"NV_ERR\w*|GspRmAlloc failed", "ab.sh:48-49,879 (no fact yet)",
+               "Stop GPU work, write .pluto-restart-required; file the fact with the raw line so this number gets a class.", True),
+    FaultClass("nv-err", r"NV_ERR\w*|GspRmAlloc failed", "play.sh (no fact yet)",
                "The driver failed an allocation: card memory full (NV_ERR_NO_MEMORY), or the leaked-TSG cascade (NV_ERR_STATE_IN_USE / GspRmAlloc failed) that follows it.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact. If the card ran full first: close other GPU apps; PLUTO_WINDOWS_BAR_MB=0 (play.sh).", True),
-    FaultClass("nvkms-sysmem", r"Failed to allocate NVKMS video memory", "ab.sh:875-879; test-launcher.sh:357 (no fact yet)",
+               "Stop GPU work, write .pluto-restart-required, file the fact. If the card ran full first: close other GPU apps; PLUTO_WINDOWS_BAR_MB=0 (play.sh).", True),
+    FaultClass("nvkms-sysmem", r"Failed to allocate NVKMS video memory", "play.sh; setup checks (no fact yet)",
                "NVKMS could not allocate video memory and fell back to system memory; five such lines came 20 min before a startup Xid 32, so the runners count it fatal.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
-    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "the gate record G0; the fault notes",
+               "Stop GPU work, write .pluto-restart-required, file the fact.", True),
+    FaultClass("ctx-buf-pool", r"ctxBufPoolReserve", "the fault notes",
                "The driver's context-buffer pool reserve failed; part of every fault regex this repo uses.",
-               "Stop GPU work, write bench/REBOOT-REQUIRED, file the fact.", True),
-    FaultClass("device-removed", r"host GPU device removed|device removed: 0x887A0005|DXGI_ERROR_DEVICE_REMOVED|host GPU failure", "F-0075; I-0043",
+               "Stop GPU work, write .pluto-restart-required, file the fact.", True),
+    FaultClass("device-removed", r"host GPU device removed|device removed: 0x887A0005|DXGI_ERROR_DEVICE_REMOVED|host GPU failure", "the fault notes",
                "The game lost its D3D12 device (0x887A0005); fatal even when the kernel log shows no Xid of its own.",
-               "Stop the session and write the sentinel too (I-0043); re-read the kernel journal for the Xid over the right time window (F-0075 missed one with a UTC window against local stamps).", False),
-    FaultClass("oom-kill", r"out of memory: killed|oom-kill|systemd-oomd.*killed", "play.sh:376-383; a long run; F-0069 (R5)",
+               "Stop the session and write the sentinel too; re-read the kernel journal for the Xid over the right time window (a UTC window once missed a locally stamped line).", False),
+    FaultClass("oom-kill", r"out of memory: killed|oom-kill|systemd-oomd.*killed", "a long run; the memory bound",
                "The kernel OOM killer or systemd-oomd ended a process for RAM; a host-memory event, not a driver fault.",
-               "No GPU sentinel. Close other apps; check RAM and swap (R5, F-0069); cap RAM on small hosts (I-0039).", False),
+               "No GPU sentinel. Close other apps; check RAM and swap; cap RAM on small hosts.", False),
 ]
 _COMPILED = [(c, re.compile(c.rx, re.IGNORECASE)) for c in CLASSES]
 
@@ -90,7 +90,7 @@ VERDICT_HELP = {
     "CLEAN": "no fault line in this excerpt",
     "NO-INPUT": "the excerpt was empty: nothing was checked, this is not CLEAN",
     "FAULT": "fault, but no kernel driver fault line in this excerpt: stop per the class action",
-    "REBOOT-REQUIRED": "kernel driver fault: the boot is faulted; stop GPU work, write bench/REBOOT-REQUIRED, file the fact; never reboot proactively (the gate record speed rules)",
+    "REBOOT-REQUIRED": "kernel driver fault: the boot is faulted; stop GPU work, write .pluto-restart-required, file the fact; never reboot proactively (stop GPU work first)",
 }
 
 # --- timestamps: journalctl -o short-iso, and the no-year syslog form ------
@@ -248,7 +248,7 @@ def self_test() -> int:
     assert res["hits"][5].num == "119", "unknown Xid number not captured"
     assert res["verdict"] == "REBOOT-REQUIRED", res["verdict"]
     checks += 4
-    # a bare Xid in an arm name is not a fault (F-0076 false sentinel)
+    # a bare Xid in an arm name is not a fault (it once made a false sentinel)
     empty = analyze("", "")
     assert empty["verdict"] == "NO-INPUT", empty["verdict"]
     res2 = analyze("ab-xid32-diag cycle 3 rc=0", "")
@@ -274,10 +274,10 @@ def self_test() -> int:
     assert doc["counts"]["xid-32"] == 1
     assert doc["faults"][2]["xid"] == 32 and doc["faults"][5]["xid"] == 119
     checks += 1
-    # docs/faults.md must name every class in the table
-    words = (ROOT / "docs" / "faults.md").read_text(encoding="utf-8")
+    # docs/troubleshooting.md must name every class in the table
+    words = (ROOT / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
     for cls, _ in _COMPILED:
-        assert cls.cid in words, f"{cls.cid} missing from docs/faults.md"
+        assert cls.cid in words, f"{cls.cid} missing from docs/troubleshooting.md"
         checks += 1
     print(f"self-test: {checks} checks OK")
     return 0

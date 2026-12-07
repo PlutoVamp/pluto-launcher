@@ -1,4 +1,4 @@
-# Patch 59 (2026-11-28, OpenCode): opt-in lean card compare.
+# Patch 59 (2026-11-28): opt-in lean card compare.
 # Source: edsuuu/VI-BR-PORT bd9a382f ("a declared range is read whole by a
 # compare once in so many submissions, its hot pieces between
 # (PLUTO_CARD_COMPARE_EVERY=<D>; off by default)", 2026-11-27). Hand-adapted
@@ -10,7 +10,7 @@
 # compared between, cutting GPU reads and card time in the opening.
 # Switch: PLUTO_CARD_COMPARE_EVERY=<positive D> (unset = OFF, default);
 # PLUTO_CARD_COMPARE_HOT_SPAN defaults to 90. No shader/translator change,
-# no re-warm. NOT compiled or benched (agent lock held by Claude).
+# no re-warm. Not compiled or benchmarked (the card was reserved).
 --- a/crates/pluto-gpu/src/host.rs
 +++ b/crates/pluto-gpu/src/host.rs
 @@ -2410,6 +2410,9 @@

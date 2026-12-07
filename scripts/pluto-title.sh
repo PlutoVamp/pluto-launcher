@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pluto-title.sh [seconds]: wait for the real Wine game window (never matching
 # Pluto Launcher or desktop apps), apply Pluto's structured title, multi-size
-# icon, and obsidian KWin color scheme, and guard WM_NAME against Wine resets
+# icon, and a dark KWin color scheme, and guard WM_NAME against Wine resets
 # using 0%-CPU X11 PropertyChangeMask events until the game exits.
 set -u
 wait_s="${1:-120}"

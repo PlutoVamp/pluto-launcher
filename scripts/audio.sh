@@ -18,7 +18,7 @@
 # Call audio_prepare before launching and audio_teardown after the game exits,
 # from the same shell (a run.sh that execs cannot tear down). Unset switches
 # change nothing. Rationale and the pre-registered listening/underrun gates:
-# docs/reviews/2026-12-05-audio-plan.md.
+# docs/troubleshooting.md.
 
 _audio_note() {
     printf 'audio: %s\n' "$*" >&2
@@ -214,7 +214,7 @@ audio_teardown() {
     return 0
 }
 
-# What the gate needs to read: server, default sink and its channels, the graph
+# What the check needs to read: server, default sink and its channels, the graph
 # quantum, and the ERR (xrun) counters. Never part of a launch.
 audio_probe() {
     printf 'server: %s\n' "$(_audio_server)"

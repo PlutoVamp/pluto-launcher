@@ -7,8 +7,6 @@ Subject: [PATCH] Port fxceless/pluto-fork#1006: Shaders: the code table
 
 Taken from fxceless's upstream fork PR #1006 (GPL-3.0-or-later), as pluto-linux-av b32932d carried it. This tree's code table started at the lowest code-relative load, so a load at a computed offset from the code's start indexed instruction bytes.
 
-Co-Authored-By: Claude Opus 5.5
-Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
 ---
  crates/pluto-shader/src/emit/lower.rs | 56 +++++++++++++++++++++----
  1 file changed, 49 insertions(+), 7 deletions(-)

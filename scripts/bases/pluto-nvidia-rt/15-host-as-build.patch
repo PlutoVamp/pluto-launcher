@@ -5,7 +5,7 @@ index 0000000..77938a1
 +++ b/crates/pluto-gpu/src/host_as.rs
 @@ -0,0 +1,1457 @@
 +//! Host acceleration structures built from the title's geometry (`PLUTO_RT_HOST_AS=3`,
-+//! off by default; I-0057 stage S1b).
++//! off by default; S1b stage).
 +//!
 +//! The title's structure builder is watched at its exports by
 +//! `pluto_hle::modules::host_as` (patch 11): with `=3` the same call that is logged
@@ -1012,7 +1012,7 @@ index 0000000..77938a1
 +/// its indices and 3x4 transform in the list's upload memory, names D3D12 takes.
 +fn triangles(list: &HostList, t: Triangles) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
 +    if t.vertex_format != 6 && t.vertex_count > 0 {
-+        // The only vertex format the descriptions name (F-0120): three 32-bit floats.
++        // The only vertex format the descriptions name: three 32-bit floats.
 +        return Err(Refusal::VertexFormat);
 +    }
 +    let stride = t.stride;
@@ -1470,7 +1470,7 @@ index 9b68e07..0fdbc51 100644
  #[cfg(windows)]
  mod host;
 +/// Host acceleration structures built from the title's geometry
-+/// (`PLUTO_RT_HOST_AS=3`, I-0057 S1b).
++/// (`PLUTO_RT_HOST_AS=3`, S1b).
 +#[cfg(windows)]
 +pub mod host_as;
  #[cfg(windows)]
@@ -1485,7 +1485,7 @@ index fedb2cf..05da3b2 100644
  /// `PLUTO_RT_HOST_AS=1`: the hook is on. `=2` is the hook and the
  /// one-shot dump ([`dumping`]): the same pass-through, one look more.
 +/// `=3` is the hook, the counting and a host build of every description
-+/// the call names (`pluto_gpu::host_as`, I-0057 S1b): the title's own
++/// the call names (`pluto_gpu::host_as`): the title's own
 +/// call still runs unchanged beside it.
  fn on() -> bool {
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

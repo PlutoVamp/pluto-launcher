@@ -50,9 +50,8 @@ nothing else of that kind is accepted.
 
 ## Exe patching (local only, owner decision 2026-12-06)
 
-A patch we write may change the running title's code **on the owner's machine
-only**, to reach behaviour no supported setting or hook can reach (the F-0088
-crash sites are the first candidate). It has the same shape as the local shader
+A patch we write may change the running title's code **on the player's machine
+only**, to reach behaviour no supported setting or hook can reach (the crash sites are the first candidate). It has the same shape as the local shader
 dump exception:
 
 - the patch is generated from the user's copy on the user's machine and kept
@@ -62,7 +61,7 @@ dump exception:
 - no patched executable, byte patch or title bytes enter the repository, a
   bundle, a finding or a reply; the offsets used to write it are ours and stay
   machine-local;
-- it stays default-OFF behind a switch, with its gate written first as a board
+- it stays default-OFF behind a switch, with its check written first as a written
   intent (cost and pass/fail rule) and a paired A/B before any default flip;
 - published findings may describe what changed in behaviour, but not precisely
   enough to reconstruct the patch, and never an address, offset, byte or patch;

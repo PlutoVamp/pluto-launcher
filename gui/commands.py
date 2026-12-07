@@ -1,8 +1,8 @@
 """Allowlisted command table for the GUI (no shell, no launch by default).
 
 Every action maps to an existing script with a fixed argv.  The GUI cannot
-invent a command: unknown keys are rejected.  A lock/sentinel gate disables Play, Warm, Stop and Fullscreen while the
-maintainer GPU lock or a reboot sentinel is set.
+invent a command: unknown keys are rejected.  A session guard disables Play, Warm, Stop and Fullscreen while the
+card is reserved or a restart is needed.
 """
 from __future__ import annotations
 
@@ -63,10 +63,10 @@ class Gate:
     @classmethod
     def read(cls, repo: Path = REPO) -> "Gate":
         try:
-            lock = (repo / ".agent-lock").read_text(errors="replace").strip()
+            lock = (repo / ".pluto-session-lock").read_text(errors="replace").strip()
         except OSError:
             lock = ""
-        return cls(lock=lock, sentinel=(repo / "bench" / "REBOOT-REQUIRED").exists())
+        return cls(lock=lock, sentinel=(repo / ".pluto-restart-required").exists())
 
     @property
     def no_gpu(self) -> bool:
@@ -82,9 +82,8 @@ class Gate:
     def reason(self, action: Action) -> str:
         if self.sentinel:
             return ("The graphics card reported a fault. Restart the PC, then delete "
-                    "bench/REBOOT-REQUIRED.")
+                    ".pluto-restart-required.")
         if action in GAME_LAUNCHING and self.no_gpu:
-            # The team's GPU lock (.agent-lock = NONE): worded for a player.
             return "The graphics card is reserved for testing right now; Play unlocks when it is free."
         return ""
 
@@ -136,7 +135,7 @@ class CommandRunner:
         return child
 
     def spawn_play(self, env: dict[str, str] | None = None) -> subprocess.Popen:
-        """Start a GUI-owned ./play.sh child (only when the gate allows it)."""
+        """Start a GUI-owned ./play.sh child (only when the guard allows it)."""
         return self._spawn("play", env)
 
     def spawn_fullscreen(self, env: dict[str, str] | None = None) -> subprocess.Popen:

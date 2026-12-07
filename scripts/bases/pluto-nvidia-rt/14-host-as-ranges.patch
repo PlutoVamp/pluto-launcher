@@ -20,7 +20,7 @@ diff -ruN before/crates/pluto-gpu/src/memory.rs after/crates/pluto-gpu/src/memor
 +/// Whether `at` lies in a title range the runtime can name without making
 +/// anything: one of the pager windows, a title buffer the shadow table
 +/// holds, or a 64 KiB page it already has a copy of. Read-only; for the
-+/// structure-builder hook's census (I-0057 S1a), nothing is made or
++/// structure-builder hook's census (S1a), nothing is made or
 +/// changed.
 +pub fn title_range_holds(at: usize) -> bool {
 +    if pager_windows().is_some_and(|w| w.cpu_has(at) || w.gpu_has(at)) {

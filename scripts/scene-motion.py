@@ -3,7 +3,7 @@
 
 A character switch can drop the character in traffic or water, and a run can die
 there - on a respawn screen the camera does not move and the late window measures
-nothing. The harness already writes screenshots at fixed times, so this compares
+nothing. The test setup already writes screenshots at fixed times, so this compares
 consecutive ones and flags a static tail.
 
     scripts/scene-motion.py ab-clock-bar1528 ab-clock-bar15282

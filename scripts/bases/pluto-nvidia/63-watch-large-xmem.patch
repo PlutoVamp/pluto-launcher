@@ -1,9 +1,9 @@
-# Patch 63 (2026-11-28, OpenCode): write-watch large XMemAllocDefault blocks.
+# Patch 63 (2026-11-28): write-watch large XMemAllocDefault blocks.
 # Source: trustno1-coder's upstream PR #1038 by shreezzz, commits
 # 783242121aa5 ("perf(xmem): write-watch large XMemAllocDefault allocations")
 # and 7cd552bd6443 ("fix(xmem): apply address_range(0) bounds to
 # watched_reservation"). Hand-adapted to our base 9f8838b; upstream's tests
-# are not included (no compile/bench allowed while Claude holds the lock).
+# are not included (no compile or benchmark while the card was reserved).
 # What it does: XMemAllocDefault blocks >= 1 MiB come from a MEM_RESERVE |
 # MEM_COMMIT | MEM_WRITE_WATCH reservation, so the kernel tells us which pages
 # were written and Shadow no longer copies the whole ~20 MiB 0x1412200 buffer
