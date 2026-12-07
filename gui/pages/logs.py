@@ -75,8 +75,6 @@ class LogsPage(Gtk.Box):
             or (Path.home() / ".local/state/pluto-launcher")
         )
         self._paths = [state / name for name in self.SOURCES]
-        self._paths += sorted((self.runner.repo / "bench").glob("bench-ab-*.log*"))
-        self._paths += sorted((self.runner.repo / "bench").glob("console-*.txt"))
         self._paths += sorted(state.glob("stalls/stall-*.txt"))
         store = Gtk.StringList()
         for p in self._paths:

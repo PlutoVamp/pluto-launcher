@@ -477,60 +477,6 @@ class PlayStateTests(unittest.TestCase):
         self.assertTrue(fs_proc.terminated)
         self.assertEqual(len(play_proc.signals), 1)
 
-    def test_read_latest_benchmark_states(self):
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            self.assertIsNone(play_state.read_latest_benchmark(root))
-            bench = root / "bench"
-            bench.mkdir()
-            self.assertIsNone(play_state.read_latest_benchmark(root))
-
-            old_p = bench / "result-old.json"
-            old_p.write_text(json.dumps({
-                "run": "old",
-                "verdict": "PASS",
-                "fps": {"median": 31.2, "p10": 26.0},
-                "ms_frame": {"median": 32.1, "p95": 41.5},
-                "dmon_peak_mb": 9836,
-                "duration_s": 1800.0,
-                "profile": {"console": "Series S", "resolution": "720p"},
-            }))
-            os.utime(old_p, (1000, 1000))
-
-            new_p = bench / "result-new.json"
-            new_p.write_text(json.dumps({
-                "run": "new",
-                "verdict": "FAIL",
-                "fps": {"median": 22.7, "p10": 17.2},
-                "ms_frame": {"median": 44.0, "p95": 62.0},
-                "dmon_peak_mb": None,
-                "duration_s": 884.1,
-                "profile": {"console": "Series S", "resolution": "720p"},
-            }))
-            os.utime(new_p, (2000, 2000))
-
-            summary = play_state.read_latest_benchmark(root)
-            self.assertIsNotNone(summary)
-            assert summary is not None
-            self.assertEqual(summary.run, "new")
-            self.assertEqual(summary.verdict, "FAIL")
-            self.assertEqual(summary.fps_text, "22.7 fps")
-            self.assertEqual(summary.fps_sub, "p10 17.2 fps")
-            self.assertEqual(summary.ms_text, "44.0 ms")
-            self.assertEqual(summary.ms_sub, "p95 62.0 ms")
-            self.assertEqual(summary.vram_text, "—")
-            self.assertEqual(summary.vram_sub, "not recorded")
-            self.assertIn("Series S", summary.meta_footer)
-
-            bad_p = bench / "result-zz-bad.json"
-            bad_p.write_text("{not-json")
-            os.utime(bad_p, (3000, 3000))
-            bad_summary = play_state.read_latest_benchmark(root)
-            self.assertIsNotNone(bad_summary)
-            assert bad_summary is not None
-            self.assertEqual(bad_summary.verdict, "UNREADABLE")
-            self.assertEqual(bad_summary.fps_text, "—")
-
     def test_explicit_launch_states(self):
         ready_game = play_state.GameSelection(path="/tmp/game.exe", source="config", exists=True)
         missing_game = play_state.GameSelection(path="/tmp/missing.exe", source="config", exists=False)

@@ -1,8 +1,8 @@
-"""Pure-Python state, config reading, shader loader, benchmark readout, and launch rules.
+"""Pure-Python state, config reading, shader loader and launch rules.
 
 Kept free of GTK/Adw imports so offline unit tests can verify every state
-transition, config precedence rule, shader-loading phase detector, benchmark
-summary parser, and launch environment contract without a display or GPU.
+transition, config precedence rule, shader-loading phase detector and launch
+environment contract without a display or GPU.
 """
 from __future__ import annotations
 
@@ -12,13 +12,12 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping, cast
+from typing import Literal, Mapping
 
 from . import warm_parser
 from .commands import Gate
 
 StateCode = Literal["blocked", "held", "running", "warming", "missing-game", "ready"]
-Verdict = Literal["PASS", "FAIL", "UNREADABLE", "not recorded"]
 DisplayChoice = Literal["window", "borderless", "fullscreen"]
 
 DISPLAY_CHOICES = (("window", "a window"),
@@ -153,21 +152,6 @@ class ShaderLoadStatus:
     detail: str = ""
     note: str = ""
     can_skip_to_game: bool = False
-
-
-@dataclass(frozen=True)
-class BenchmarkSummary:
-    """Compact, read-only readout from the latest bench/result-*.json file."""
-
-    run: str
-    verdict: Verdict     # a closed set, not a status string
-    fps_text: str        # e.g. "22.7 fps" or "—"
-    fps_sub: str         # e.g. "p10 17.2 fps" or "not recorded"
-    ms_text: str         # e.g. "44.0 ms" or "—"
-    ms_sub: str          # e.g. "p95 62.0 ms" or "not recorded"
-    vram_text: str       # e.g. "11807 MB" or "—"
-    vram_sub: str        # e.g. "peak VRAM" or "not recorded"
-    meta_footer: str     # e.g. "Run: ... · Series S · 720p · 884 s"
 
 
 @dataclass(frozen=True)
@@ -380,81 +364,6 @@ def _fmt_num(val: object, suffix: str = "", digits: int = 1) -> str | None:
         text = f"{val:.{digits}f}" if digits > 0 else f"{int(round(val))}"
         return f"{text}{suffix}"
     return None
-
-
-def read_latest_benchmark(repo: Path) -> BenchmarkSummary | None:
-    """Read the most recent bench/result-*.json without fabricating missing fields."""
-    bench_dir = Path(repo) / "bench"
-    try:
-        candidates = list(bench_dir.glob("result-*.json"))
-    except OSError:
-        return None
-    if not candidates:
-        return None
-
-    def _sort_key(p: Path) -> tuple[float, str]:
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        return (mtime, p.name)
-
-    latest = max(candidates, key=_sort_key)
-    fallback_run = latest.stem.removeprefix("result-")
-    try:
-        data = json.loads(latest.read_text(errors="replace"))
-        if not isinstance(data, dict):
-            raise ValueError("result root is not an object")
-    except (OSError, ValueError):
-        return BenchmarkSummary(
-            run=fallback_run,
-            verdict="UNREADABLE",
-            fps_text="—",
-            fps_sub="unreadable file",
-            ms_text="—",
-            ms_sub="unreadable file",
-            vram_text="—",
-            vram_sub="unreadable file",
-            meta_footer=f"Run: {fallback_run} · could not parse {latest.name}",
-        )
-
-    run = str(data.get("run") or fallback_run)
-    verdict = cast(Verdict, str(data.get("verdict") or "not recorded").upper())
-    if verdict == "NOT RECORDED":
-        verdict = "not recorded"
-
-    fps = data.get("fps") if isinstance(data.get("fps"), dict) else {}
-    ms = data.get("ms_frame") if isinstance(data.get("ms_frame"), dict) else {}
-    profile = data.get("profile") if isinstance(data.get("profile"), dict) else {}
-
-    fps_med = _fmt_num(fps.get("median"), " fps")
-    fps_p10 = _fmt_num(fps.get("p10"))
-    ms_med = _fmt_num(ms.get("median"), " ms")
-    ms_p95 = _fmt_num(ms.get("p95"), " ms")
-    peak_mb = _fmt_num(data.get("dmon_peak_mb"), " MB", digits=0)
-
-    meta_parts = [f"Run: {run}"]
-    console = profile.get("console")
-    res = profile.get("resolution")
-    if console:
-        meta_parts.append(str(console))
-    if res:
-        meta_parts.append(str(res))
-    dur = _fmt_num(data.get("duration_s"), " s", digits=0)
-    if dur:
-        meta_parts.append(dur)
-
-    return BenchmarkSummary(
-        run=run,
-        verdict=verdict,
-        fps_text=fps_med or "—",
-        fps_sub=f"p10 {fps_p10} fps" if fps_p10 else "not recorded",
-        ms_text=ms_med or "—",
-        ms_sub=f"p95 {ms_p95}" if ms_p95 else "not recorded",
-        vram_text=peak_mb or "—",
-        vram_sub="peak VRAM" if peak_mb else "not recorded",
-        meta_footer=" · ".join(meta_parts),
-    )
 
 
 # Resolution and upscaler presets (scripts/presets.sh is the authority; the

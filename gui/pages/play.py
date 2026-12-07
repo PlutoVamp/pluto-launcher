@@ -24,7 +24,6 @@ from ..play_state import (
     display_env,
     DEFAULT_UPSCALER,
     RES_PRESETS,
-    BenchmarkSummary,
     ExitReport,
     GameSelection,
     ShaderLoadStatus,
@@ -41,7 +40,6 @@ from ..play_state import (
     preset_console,
     preset_measured_label,
     read_game_selection,
-    read_latest_benchmark,
     read_log_since,
     read_preset_results,
     read_shader_load_status,
@@ -342,7 +340,6 @@ class PlayPage(Gtk.Box):
     def _build_more(self) -> Gtk.Widget:
         self.advanced = Gtk.Expander(label="More options")
         self.advanced.add_css_class("pluto-more")
-        self.advanced.connect("notify::expanded", self._on_more_toggled)
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         body.add_css_class("pluto-more-body")
 
@@ -380,12 +377,6 @@ class PlayPage(Gtk.Box):
         body.append(self._option_row(
             "Setup", "Finds the game and checks what Pluto needs to run it.", self.setup))
 
-        bench = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        bench.add_css_class("pluto-option")
-        bench.append(_label("Last test run", "pluto-option-title"))
-        bench.append(self._build_benchmark_strip())
-        body.append(bench)
-
         unavailable = _label("Ray tracing and frame generation aren't available yet.",
                              "pluto-meta", wrap=True)
         unavailable.add_css_class("pluto-option")
@@ -406,27 +397,6 @@ class PlayPage(Gtk.Box):
         row.append(text)
         row.append(control)
         return row
-
-    def _build_benchmark_strip(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        # Wraps to two lines on a narrow window instead of widening the page.
-        cells = Adw.WrapBox(child_spacing=32, line_spacing=12)
-        self._bench_cells = {}
-        for key, title in (("fps", "Typical FPS"), ("ms", "Frame time"),
-                           ("vram", "Graphics memory"), ("verdict", "Result")):
-            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            value = _label("—", "pluto-number")
-            sub = _label("", "pluto-meta")
-            cell.append(_label(title, "pluto-meta"))
-            cell.append(value)
-            cell.append(sub)
-            cells.append(cell)
-            self._bench_cells[key] = (value, sub)
-        box.append(cells)
-        self._bench_footer = _label("", "pluto-meta")
-        self._bench_footer.set_ellipsize(Pango.EllipsizeMode.END)
-        box.append(self._bench_footer)
-        return box
 
     def _install_keyboard_shortcuts(self) -> None:
         controller = Gtk.EventControllerKey()
@@ -521,29 +491,6 @@ class PlayPage(Gtk.Box):
             self.shader_bar.set_fraction(st.percent / 100.0)
         self._shader_note.set_label(st.note)
         self._shader_note.set_visible(bool(st.note))
-
-    def _update_benchmark(self, summary: BenchmarkSummary | None) -> None:
-        cells = self._bench_cells
-        if summary is None:
-            for value, sub in cells.values():
-                value.set_label("—")
-                sub.set_label("")
-            self._bench_footer.set_label("No test run recorded on this PC yet.")
-            return
-        for key, (val, sub) in (("fps", (summary.fps_text, summary.fps_sub)),
-                                ("ms", (summary.ms_text, summary.ms_sub)),
-                                ("vram", (summary.vram_text, summary.vram_sub))):
-            cells[key][0].set_label(val)
-            cells[key][1].set_label("" if sub == "not recorded" else sub)
-        verdict = cells["verdict"][0]
-        for cls in ("is-pass", "is-fail"):
-            verdict.remove_css_class(cls)
-        verdict.set_label(_VERDICT_WORDS.get(summary.verdict, "—"))
-        if summary.verdict in ("PASS", "FAIL"):
-            verdict.add_css_class("is-pass" if summary.verdict == "PASS" else "is-fail")
-        cells["verdict"][1].set_label("")
-        self._bench_footer.set_label(summary.meta_footer)
-        self._bench_footer.set_tooltip_text(summary.meta_footer)
 
     def _check_exit(self) -> None:
         """Turn a finished launch into a plain sentence on the page."""
@@ -653,10 +600,6 @@ class PlayPage(Gtk.Box):
         self._update_sentence(view.options_enabled)
         self._update_shader(self.shader_status)
         self._update_exit()
-        if self.advanced.get_expanded():
-            self._update_saves()
-            self._update_benchmark(read_latest_benchmark(self.runner.repo))
-
         for cls in _STATUS_CLASSES:
             self._status_box.remove_css_class(cls)
         self._status_box.add_css_class(f"state-{view.state_code}")
@@ -809,10 +752,6 @@ class PlayPage(Gtk.Box):
         if self._choice_error:
             note = f"{note} {self._choice_error}"
         self.quality_note.set_label(note)
-
-    def _on_more_toggled(self, expander: Gtk.Expander, _pspec) -> None:
-        if expander.get_expanded():
-            self._update_benchmark(read_latest_benchmark(self.runner.repo))
 
     # ------------------------------------------------------------------
     # Update check (look only: never pulls, merges or installs)
