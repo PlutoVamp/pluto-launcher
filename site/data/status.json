@@ -1,5 +1,5 @@
 {
-  "_comment": "The Overview's facts. Every row names its source; the site's pages carry no typed measurement of their own. Revise from GOALS.md and STATUS.md, never from memory. status classes: closed = pass, open = unfinished, rejected = fails, muted = background.",
+  "_comment": "The Overview's facts. Every row names its source; the site's pages carry no typed measurement of their own. Revise from the gate record and the gate record, never from memory. status classes: closed = pass, open = unfinished, rejected = fails, muted = background.",
   "as_of": "2026-12-07",
   "alpha": {
     "label": "Public alpha: a 20–25 fps preview, not a 30 fps build",
@@ -7,10 +7,10 @@
     "soak": "A fresh 1800 s soak measured a 41.1 ms median frame (24.3 fps), 35.0 ms in the last third, and 15.8 fps at p10.",
     "soak_source": "bench/result-g1a-stability-20261204Z.json; docs/reviews/2026-12-04-alpha-package-t3.md",
     "caveat": "Launch reliability is not solid yet: on some boots the NVIDIA driver faults at startup, so start a session on a fresh boot.",
-    "caveat_source": "GOALS.md, gate G0"
+    "caveat_source": "the launch gate"
   },
   "testbed": "CachyOS (kernel 7.3) · Ryzen 7 9800X3D · 32 GB RAM (31.1 GB reported) · RTX 5070 12 GB, resizable BAR on · driver 620.85.02 (open module) · profile 720 → 1080",
-  "testbed_source": "README.md, STATUS.md",
+  "testbed_source": "README.md, the gate record",
   "support": {
     "_comment": "The owner's donation link. Put the URL in `url` and nothing else: the site renders it in the nav, the footer and the overview's button row; while `url` is empty no link is rendered. One place only.",
     "label": "Support on Ko-fi",
@@ -33,7 +33,7 @@
       ["Copy-back (CPU)", "9–13 ms", ""],
       ["GPU", "~2 ms", ""]
     ],
-    "source": "GOALS.md gate G2; STATUS.md"
+    "source": "the frame-time gate; the gate record"
   },
   "gates": [
     {
@@ -43,7 +43,7 @@
       "status": "ONE BOOT ONLY",
       "pill": "open",
       "detail": "Passed 8 of 8 launch cycles on one boot (2026-12-05); not reproduced. Five later boots faulted at startup, so this is a historical result, not current stability.",
-      "source": "GOALS.md G0"
+      "source": "the gate record G0"
     },
     {
       "id": "G1a",
@@ -52,7 +52,7 @@
       "status": "NOT RELIABLE",
       "pill": "open",
       "detail": "A fresh 1800 s run on 2026-12-04 had no crash and no driver fault. The same run failed the swap-growth check, so a user-ready soak is not established.",
-      "source": "GOALS.md G1a"
+      "source": "the gate record G1a"
     },
     {
       "id": "G1b",
@@ -61,7 +61,7 @@
       "status": "OPEN",
       "pill": "open",
       "detail": "The 10 GB footprint is met on a 12 GB card (sampler p95 9,836 of 10,128 MB, no stand-ins, no faults); it is not yet checked on a real 10 GB card. Reported visual defects from a free-play run are still to be triaged.",
-      "source": "GOALS.md G1b"
+      "source": "the gate record G1b"
     },
     {
       "id": "G2",
@@ -70,7 +70,7 @@
       "status": "FAILS",
       "pill": "rejected",
       "detail": "Open, 10.3 ms short. The only gate that fails. Seven levers were closed by measurement.",
-      "source": "GOALS.md G2; STATUS.md"
+      "source": "the gate record G2; the gate record"
     },
     {
       "id": "G3",
@@ -79,7 +79,7 @@
       "status": "BACKGROUND",
       "pill": "muted",
       "detail": "Background research. No first frame yet.",
-      "source": "GOALS.md G3"
+      "source": "the gate record G3"
     },
     {
       "id": "G4",
@@ -88,7 +88,7 @@
       "status": "OPT-IN TRACK",
       "pill": "muted",
       "detail": "Active as an opt-in track. Never the default, and never part of a frame-time claim.",
-      "source": "GOALS.md G4"
+      "source": "the gate record G4"
     }
   ],
   "rejected": [
@@ -107,5 +107,5 @@
     "hi": 26.8,
     "source": "README.md, 2026-12-01 A/B control arms"
   },
-  "rejected_source": "GOALS.md, Ruled out"
+  "rejected_source": "the gate record, Ruled out"
 }

@@ -23,7 +23,7 @@
       "title": "Graphics cards",
       "rows": [
         {"name": "NVIDIA (tuned on an RTX 5070 12 GB)", "status": "shipped", "how": "default", "proof": "every ledger run", "preset": ""},
-        {"name": "AMD (Mesa/RADV)", "status": "experimental", "how": "PLUTO_EXPERIMENTAL_AMD=1: card memory, fault watch and Mesa's shader cache handled; never run on an AMD card by us", "proof": "scripts/test-presets.sh (faked cards); Track E in GOALS.md", "preset": ""},
+        {"name": "AMD (Mesa/RADV)", "status": "experimental", "how": "PLUTO_EXPERIMENTAL_AMD=1: card memory, fault watch and Mesa's shader cache handled; never run on an AMD card by us", "proof": "scripts/test-presets.sh (faked cards); the AMD track", "preset": ""},
         {"name": "Integrated GPU next to the real card ignored", "status": "shipped", "how": "an AMD card under 2 GB of memory never counts as the game's", "proof": "scripts/test-presets.sh; gui/tests", "preset": ""}
       ]
     },
@@ -40,7 +40,7 @@
     {
       "title": "Planned",
       "rows": [
-        {"name": "Ray tracing that keeps rain and reflections right", "status": "planned", "how": "Track C in GOALS.md; opt-in only after its gate", "proof": "", "preset": ""},
+        {"name": "Ray tracing that keeps rain and reflections right", "status": "planned", "how": "the RT track; opt-in only after its gate", "proof": "", "preset": ""},
         {"name": "A shareable report of a player's own run", "status": "planned", "how": "./play.sh --report", "proof": "", "preset": ""}
       ]
     }
