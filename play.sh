@@ -92,7 +92,7 @@ if [[ "${1:-}" == --hud ]]; then PLUTO_HUD=1; shift; fi
 if [[ "${PLUTO_HUD:-0}" == 1 ]] && (( ! warm )); then
     if command -v mangohud >/dev/null; then
         export MANGOHUD=1
-        export MANGOHUD_CONFIG="${PLUTO_HUD_CONFIG:-hud_compact,position=top-left,font_size=20,background_alpha=0.4,fps,frametime,cpu_stats,gpu_stats,vram,ram,frame_timing=0,toggle_hud=Shift_R+F12}"
+        export MANGOHUD_CONFIG="${PLUTO_HUD_CONFIG:-hud_compact,position=top-left,font_size=32,background_alpha=0.4,fps,frametime,cpu_stats,gpu_stats,vram,ram,frame_timing=0,toggle_hud=Shift_R+F12}"
     else
         echo "play.sh: the overlay needs MangoHud: sudo pacman -S mangohud" >&2
     fi
