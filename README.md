@@ -393,7 +393,7 @@ and the commit each build is pinned at. The full table is also under
 
 GPL-3.0-or-later, as upstream and every project used: see [LICENSE](LICENSE).
 
-That is not a preference. The launcher is built by applying our patches to
+The launcher is built by applying our patches to
 GPL-3.0 sources (foxhound, upstream), so the patched tree and every binary built
 from it are derivative works and stay GPL-3.0; the patches are GPL-3.0 for the
 same reason. Contributions are accepted under the same licence (inbound =
