@@ -164,7 +164,7 @@ SIGNATURES: list[Signature] = [
         "The kernel OOM killer ended a process",
         "Host RAM, not card memory, ran out.",
         "Close other programs; check RAM and swap (R5, F-0069); on a small host cap RAM (I-0039).",
-        "play.sh; bench/long-run.sh; the fault notesmd (R5); scripts/faults.py (oom-kill)",
+        "play.sh; a long run; the fault notes (R5); scripts/faults.py (oom-kill)",
         fault_classes=("oom-kill",),
         find_in=("journal", "log", "report"),
     ),

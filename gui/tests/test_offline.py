@@ -12,7 +12,7 @@ from pathlib import Path
 GUI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(GUI.parent))
 
-from gui import builds, commands, config_table, evidence_reader, first_run, play_state, quality, warm_parser  # noqa: E402
+from gui import builds, commands, config_table, first_run, play_state, quality, warm_parser  # noqa: E402
 
 # The UI must not carry the upstream name; assembled so this guard does not
 # itself put the literal in the tree.
@@ -29,7 +29,6 @@ class GateTests(unittest.TestCase):
             self.assertFalse(g.allows("play"))
             self.assertFalse(g.allows("warm"))
             self.assertFalse(g.allows("fullscreen"))
-            self.assertFalse(g.allows("evidence"))
             self.assertTrue(g.allows("doctor"))
             self.assertTrue(g.allows("setup"))
 
@@ -100,41 +99,6 @@ class DisplayChoiceTests(unittest.TestCase):
         self.assertEqual(play_state.display_env("window"), {"PLUTO_DISPLAY": "window"})
         self.assertEqual(play_state.display_env("fullscreen"), {})
         self.assertEqual(play_state.display_env("anything-else"), {})
-
-
-class EvidenceTests(unittest.TestCase):
-    def test_load_result_and_env_and_vram_csv(self):
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            (root / "bench").mkdir()
-            data = {
-                "run": "g0", "verdict": "FAIL",
-                "profile": {"console": "Series S", "resolution": "720p",
-                            "ray_tracing": "off", "frame_generation": "off"},
-                "fps": {"median": 26.9, "p10": 21.4}, "ms_frame": {"median": 37.2},
-                "dmon_peak_mb": 11807, "texture_no_room_pct": 96.3,
-                "xid_count": 0, "nv_err_no_memory_count": 0,
-                "run_dir": str(root / "session"),
-            }
-            (root / "bench" / "result-g0.json").write_text(json.dumps(data))
-            (root / "bench" / "env-g0.txt").write_text("PLUTO_TEXTURE_MAX=2048\n")
-            (root / "session").mkdir()
-            (root / "session" / "vram-pmon.csv").write_text("ts_iso,pid,proc_name,role,fb_mb\n")
-            ev = evidence_reader.load(root, root / "bench" / "result-g0.json")
-            self.assertEqual(ev.verdict, "FAIL")
-            self.assertEqual(ev.fps, "26.9 / 21.4")
-            self.assertEqual(ev.peak, "11807 MB (not recorded)")
-            self.assertTrue(ev.env_path.endswith("env-g0.txt"))
-            self.assertTrue(ev.vram_csv.endswith("vram-pmon.csv"))
-
-    def test_missing_vram_csv_is_not_recorded(self):
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            (root / "bench").mkdir()
-            (root / "bench" / "result-x.json").write_text(json.dumps({"run": "x"}))
-            ev = evidence_reader.load(root, root / "bench" / "result-x.json")
-            self.assertEqual(ev.vram_csv, "not recorded")
-            self.assertEqual(ev.verdict, "not recorded")
 
 
 class ConfigTests(unittest.TestCase):

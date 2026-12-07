@@ -12,10 +12,14 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Literal, Mapping, cast
 
 from . import warm_parser
 from .commands import Gate
+
+StateCode = Literal["blocked", "held", "running", "warming", "missing-game", "ready"]
+Verdict = Literal["PASS", "FAIL", "UNREADABLE", "not recorded"]
+DisplayChoice = Literal["window", "borderless", "fullscreen"]
 
 DISPLAY_CHOICES = (("window", "a window"),
                    ("borderless", "borderless (keeps aspect)"),
@@ -156,7 +160,7 @@ class BenchmarkSummary:
     """Compact, read-only readout from the latest bench/result-*.json file."""
 
     run: str
-    verdict: str         # "PASS", "FAIL", or "not recorded"
+    verdict: Verdict     # a closed set, not a status string
     fps_text: str        # e.g. "22.7 fps" or "—"
     fps_sub: str         # e.g. "p10 17.2 fps" or "not recorded"
     ms_text: str         # e.g. "44.0 ms" or "—"
@@ -168,7 +172,7 @@ class BenchmarkSummary:
 
 @dataclass(frozen=True)
 class LaunchViewState:
-    state_code: str      # "blocked", "held", "running", "warming", "missing-game", "ready"
+    state_code: StateCode
     play_label: str
     play_enabled: bool
     stop_label: str
@@ -415,7 +419,7 @@ def read_latest_benchmark(repo: Path) -> BenchmarkSummary | None:
         )
 
     run = str(data.get("run") or fallback_run)
-    verdict = str(data.get("verdict") or "not recorded").upper()
+    verdict = cast(Verdict, str(data.get("verdict") or "not recorded").upper())
     if verdict == "NOT RECORDED":
         verdict = "not recorded"
 

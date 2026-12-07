@@ -142,7 +142,7 @@ defaults() {
 # Refuse a launch that cannot work. Without the graphical session's variables the
 # layer fits the title's window to the screen (it logged to=(1024, 576)) and the
 # title then asserts at System Init (0x80000003). A desktop launch inherits them;
-# a boot service or an SSH shell does not. Tested by scripts/test-launcher.sh.
+# a boot service or an SSH shell does not. Covered by the offline tests.
 session_guard() {
     # Proton needs a display. Requiring Wayland's variables too refused every
     # X11 session, where DISPLAY is the only one of them that is set.
@@ -193,7 +193,7 @@ else
 fi
 
 # Both builds, the same values (foxhound's play-nvidia.ps1 and Protonida's
-# bench-phase.sh agree on these): the thin list path, copies relayed and
+# the warm paths agree on these): the thin list path, copies relayed and
 # joined, card buffers, indirect batches, uploads ahead.
 defaults THIN=1 JOIN_PARTS=8 RELAY=2 RELAY_COPY=1 WIDE_BACK=1 CARD_REHASH_RUNS=1 \
     JOIN_COPIES=1 CARD_STEPS=2 CARD_AWAKE=1 CARD_BUFFERS_MIN_KB=64 INDIRECT_BATCH=2 \
@@ -280,7 +280,7 @@ case "$sl_version" in
 esac
 
 # The bundled prebuilt exe (a release bundle's prebuilt/, made by
-# scripts/make-release.sh): the default build's runtime, so a tester
+# the release packer): the default build's runtime, so a tester
 # installs without building anything. Used only when prebuilt/BUILD_INFO.txt
 # says the exe was built from THIS tree's b90 patch stack — the same
 # patches + base-rename.sh hash scripts/base.sh pins its own builds with
@@ -307,7 +307,7 @@ prebuilt_exe() {
     fi
     # The prepared hash names the stack, not the binary: a swapped or truncated
     # pluto.exe with a matching BUILD_INFO would otherwise run. BUILD_INFO's own
-    # checksum line is the authority (make-release.sh writes it from the file).
+    # checksum line is the authority (the release packer writes it from the file).
     local want_exe got_exe
     want_exe=$(sed -nE 's/^([0-9a-f]{64})  pluto\.exe$/\1/p' "$dir/BUILD_INFO.txt" | head -n1)
     if [[ -z "$want_exe" ]]; then
@@ -516,7 +516,7 @@ case "$build" in
         ;;
     protonida)
         # deynesdev/Protonida: Linux and Wine first, NVIDIA cards. Its
-        # settings: those of its scripts/bench-phase.sh at 9432774 (dynamic
+        # settings: those of the bench harness at 9432774 (dynamic
         # slots under NVIDIA's capped heap, mip levels streamed on demand).
         # Its author (RTX 4050 Laptop 6 GB, Fedora, Wine Staging): 25-29 fps
         # in Series S without ray tracing, 27 with, once its shaders are
@@ -584,7 +584,7 @@ if [[ "${PLUTO_VKMEM:-0}" == 1 ]]; then
     fi
 fi
 
-# Diagnostic (scripts/test-launcher.sh): print what this launch resolved to and
+# Diagnostic: print what this launch resolved to and
 # exit before the prefix, the session guard or the card is touched.
 if [[ "${PLUTO_SHOW_SETTINGS:-0}" == 1 ]]; then
     echo "show-settings: build=$build backend=$backend"

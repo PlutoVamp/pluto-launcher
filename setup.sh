@@ -17,7 +17,7 @@ vendor=none
 if declare -F gpu_vendor >/dev/null; then vendor=$(gpu_vendor); fi
 
 # True when the bundled prebuilt game layer (prebuilt/, put there by
-# scripts/make-release.sh's release bundle) was built from THIS tree's b90
+# a release bundle) was built from THIS tree's b90
 # patch stack: the same patches + base-rename.sh hash scripts/base.sh pins
 # its own builds with, which run.sh's prebuilt_exe also checks before
 # launching the exe. With it, no Rust toolchain is needed at all.

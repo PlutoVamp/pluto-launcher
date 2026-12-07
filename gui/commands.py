@@ -16,7 +16,7 @@ from typing import Final, Literal
 
 Action = Literal[
     "setup", "setup-terminal", "play", "stop", "doctor", "warm",
-    "evidence", "fullscreen", "saves-backup", "fetch", "commits-behind",
+    "fullscreen", "saves-backup", "fetch", "commits-behind",
     "set-game",
 ]
 
@@ -31,7 +31,6 @@ ALLOWED: Final[dict[Action, tuple[str, ...]]] = {
     "stop": ("./play.sh", "--stop"),
     "doctor": ("./play.sh", "--doctor"),
     "warm": ("./play.sh", "--warm"),
-    "evidence": ("./scripts/evidence.sh",),
     "fullscreen": ("./scripts/fullscreen.sh", "240"),
     # Before each GUI launch: a timestamped copy of the save folder
     # (scripts/saves.sh refuses while the game runs).
@@ -53,7 +52,6 @@ NO_ARG_ACTIONS: Final[frozenset[Action]] = frozenset({
 })
 
 GAME_LAUNCHING: Final[frozenset[Action]] = frozenset({"play", "warm", "stop", "fullscreen"})
-GPU_TOOL: Final[frozenset[Action]] = frozenset({"evidence"})  # offline by design; still gated
 
 
 @dataclass
@@ -78,7 +76,7 @@ class Gate:
     def allows(self, action: Action) -> bool:
         if self.sentinel:
             return False
-        if action in GAME_LAUNCHING | GPU_TOOL:
+        if action in GAME_LAUNCHING:
             return not self.no_gpu
         return True
 
@@ -86,7 +84,7 @@ class Gate:
         if self.sentinel:
             return ("The graphics card reported a fault. Restart the PC, then delete "
                     "bench/REBOOT-REQUIRED.")
-        if action in GAME_LAUNCHING | GPU_TOOL and self.no_gpu:
+        if action in GAME_LAUNCHING and self.no_gpu:
             # The team's GPU lock (.agent-lock = NONE): worded for a player.
             return "The graphics card is reserved for testing right now; Play unlocks when it is free."
         return ""

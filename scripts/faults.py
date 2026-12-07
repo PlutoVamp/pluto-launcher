@@ -80,7 +80,7 @@ CLASSES: list[FaultClass] = [
     FaultClass("device-removed", r"host GPU device removed|device removed: 0x887A0005|DXGI_ERROR_DEVICE_REMOVED|host GPU failure", "F-0075; I-0043",
                "The game lost its D3D12 device (0x887A0005); fatal even when the kernel log shows no Xid of its own.",
                "Stop the session and write the sentinel too (I-0043); re-read the kernel journal for the Xid over the right time window (F-0075 missed one with a UTC window against local stamps).", False),
-    FaultClass("oom-kill", r"out of memory: killed|oom-kill|systemd-oomd.*killed", "play.sh:376-383; bench/long-run.sh:49; F-0069 (R5)",
+    FaultClass("oom-kill", r"out of memory: killed|oom-kill|systemd-oomd.*killed", "play.sh:376-383; a long run; F-0069 (R5)",
                "The kernel OOM killer or systemd-oomd ended a process for RAM; a host-memory event, not a driver fault.",
                "No GPU sentinel. Close other apps; check RAM and swap (R5, F-0069); cap RAM on small hosts (I-0039).", False),
 ]

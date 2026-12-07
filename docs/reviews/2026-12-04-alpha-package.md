@@ -3,7 +3,7 @@
 - **Branch:** `nvidia-cachyos`
 - **Date:** `2026-12-04`
 - **Status:** Draft public alpha package — **G0 passed 8/8 under the pre-registered amended method on boot `105a6716`** (`BENCH_SECS=120`, `WALK=0`, `FRAMETIMES=0`, 20 s cooldown; indices 11–18 consecutive, 30–33 frame reports each, kernel cursor delta 0, save restored). A separate **unscored** `play.sh` run reached the world at 50 s. The earlier boot `51d3cbc5` took Xid 69 + Xid 32 at launch index 147, so a fresh boot before a session remains the advice.
-- **Evidence bundle caveat:** `bench/result-g1a-stability-20261204Z.json` carries **`verdict: FAIL`** (its VRAM gate is an 11,004 MB cap against the 11,534 MB peak, and the `no_room` bound fails). G1a here means crash-free only, not that VRAM gate.
+- **Evidence bundle caveat:** The G1a result carries **`verdict: FAIL`** (its VRAM gate is an 11,004 MB cap against the 11,534 MB peak, and the `no_room` bound fails). G1a here means crash-free only, not that VRAM gate.
 - **Scope:** Honest **20–25 fps preview** (720p, Series S profile, RT off, DLSS off, frame generation off) that a stranger can install and judge on measured numbers.
 
 ---
@@ -24,8 +24,8 @@ Pluto Launcher is an experimental Linux launcher for running an owned Xbox Serie
   - a game executable picker;
   - a **Series S / Series X** profile selector (Series S 720p is the default; Series X is opt-in and **not measured** on the current alpha soak);
   - a **windowed / fullscreen** toggle;
-  - a read-only **benchmark readout** (from `bench/result-*.json` when present);
-  - an **in-app shader loader** on the **Play** view and a **Logs** view (the standalone `gui/pages/shaders.py` module exists but is not mounted in the current 2-tab window).
+  - a read-only **benchmark readout** (from the result files when present);
+  - an **in-app shader loader** on the **Play** view and a **Logs** view.
 - **Immediate Play by default:** `PLUTO_PRELOAD=0` is the default, so clicking **Play** (or running `./play.sh`) starts the game immediately and compiles pipelines on demand.
 - **Opt-in, cancellable shader warming:** You can precompile known pipelines via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while a warm runs. A full warm covers roughly **86,000 pipelines** and takes **~30 minutes** the first time and can be stopped at any time. A stopped warm now registers its shard (validated in an unscored test), but **whether the next warm reuses it is not measured**, and a stop may lose the last batch the driver had not flushed.
 - **Honest measurement:** A fresh 1800 s soak on reference hardware measured **24.3 fps median** (**41.1 ms** median frame time, **35.0 ms** last-third median, **15.8 fps** p10).
@@ -107,11 +107,6 @@ All repository artifacts stay inside repo-relative folders; user runtime data st
 
 | Data | Location | Notes |
 |---|---|---|
-| **Benchmark save snapshots (repo-relative)** | `bench/saves-70pct/`, `bench/saves-day/` | Pinned snapshots used by `bench/bench.sh`; created with `bench/save-snapshot.sh` |
-| **Pre-benchmark save backup (repo-relative)** | `bench/saves-before/` | Automatic copy saved by `bench/bench.sh` before restoring a benchmark snapshot |
-| **Benchmark & soak logs (repo-relative)** | `bench/bench-<name>.log`, `bench/bench-<name>.log.txt`, `bench/bench-<name>.log.world`, `bench/soak-<name>-console.log`, `bench/result-*.json` | Per-run logs, world frame lines, and GUI benchmark readout inputs |
-| **Long-run memory logs (repo-relative)** | `bench/long-mem.txt`, `bench/long-end.txt` | Written by `bench/long-run.sh` |
-| **Fault sentinel (repo-relative)** | `bench/REBOOT-REQUIRED` | Written on a driver fault; blocks further benchmark runs until reboot |
 | **Live game saves (outside repo)** | `$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/` | Default `$XDG_DATA_HOME` is `~/.local/share`; override prefix with `PREFIX` |
 | **Launcher config (outside repo)** | `$XDG_CONFIG_HOME/pluto-launcher/config` | Default `~/.config/pluto-launcher/config`; override with `PLUTO_CONFIG` |
 | **Runtime session & warm logs (outside repo)** | `$XDG_STATE_HOME/pluto-launcher/` (`play.log`, `play.raw.log`, `play.prev.log`, `play.prev.raw.log`, `warm.log`, `gui.log`) | Default `~/.local/state/pluto-launcher/`; override with `PLUTO_STATE_DIR` |
@@ -124,7 +119,7 @@ All repository artifacts stay inside repo-relative folders; user runtime data st
 Do not send vague FPS estimates or upload game files. Include:
 
 1. Output of `./play.sh --doctor` and `python3 scripts/gpu-profile.py` (GPU model, driver version, kernel, Proton version, `vkd3d-proton` commit).
-2. Relevant frame lines from `$XDG_STATE_HOME/pluto-launcher/play.raw.log` (or `bench/bench-<name>.log.world`).
+2. Relevant frame lines from `$XDG_STATE_HOME/pluto-launcher/play.raw.log` (or the benchmark log).
 3. Any `NVRM: Xid` or `NV_ERR` lines from `dmesg` / `journalctl -k -b`, plus whether the session started on a fresh boot.
 4. Your save hash and file count (see **Section 4: How to help**), plus whether the issue is reproducible or observed once.
 
@@ -145,7 +140,7 @@ Do not send vague FPS estimates or upload game files. Include:
 |---|---:|---:|---|
 | **Frame time median** | `41.1 ms` | `35.0 ms` | Does not meet 33.3 ms (30 fps) target |
 | **Frame time p95** | `68.1 ms` | `51.0 ms` |
-| **1 % / 0.1 % low** | **5.8 fps / 3.3 fps** (p99 170.94 ms, p99.9 307.18 ms; 922 frames >100 ms after a 120 s warm-up) | from `bench/soak-g1a-stability-20261204Z-console.log` | Tail latency; CPU-bound |
+| **1 % / 0.1 % low** | **5.8 fps / 3.3 fps** (p99 170.94 ms, p99.9 307.18 ms; 922 frames >100 ms after a 120 s warm-up) | from the G1a soak console log | Tail latency; CPU-bound |
 | **FPS median** | `24.3 fps` | `not measured` | 20–25 fps preview band |
 | **FPS p10** | `15.8 fps` | `not measured` | Low-end pacing during soak |
 | **1% / 0.1% low FPS** | `not measured` | `not measured` | Not reported in this soak summary |
@@ -165,8 +160,7 @@ Do not send vague FPS estimates or upload game files. Include:
 ### What changed
 
 - **GTK4 / Libadwaita launcher UI (`scripts/pluto-gui.sh`, `gui/app.py`):** Ships with the game picker, Series S/X profile switch, windowed/fullscreen toggle, read-only benchmark readout and an in-app shader loader on **Play**, plus a **Logs** view; the other page modules exist but are not mounted in the current 2-tab window. Software rendering (`GSK_RENDERER=cairo`, `LIBGL_ALWAYS_SOFTWARE=1`) is on by default for the launcher window so the UI does not provoke driver faults.
-- **Non-blocking Play startup (`play.sh`, `gui/pages/shaders.py`):** Default `PLUTO_PRELOAD=0` launches the game immediately instead of blocking Play on cold shader compilation. Precompilation remains opt-in and cancellable via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while it runs.
-- **Shaders page module:** `gui/pages/shaders.py` keeps the **Play now / Stop warm** guard (enabled only while a warm runs), but the page is not mounted in the current 2-tab window.
+- **Non-blocking Play startup (`play.sh`):** Default `PLUTO_PRELOAD=0` launches the game immediately instead of blocking Play on cold shader compilation. Precompilation remains opt-in and cancellable via `PLUTO_PRELOAD=1` or `./play.sh --warm`; the in-app loader appears while it runs.
 - **Warm shard preservation (`run.sh`):** `run.sh` captures the real status of sharded warms under `set -euo pipefail` and traps `INT`/`TERM` so a stopped warm registers its shard instead of discarding it. **Registration was observed** in an unscored test (`wv1` appeared in the manifest); **reuse by the next warm is not measured** and a stop may lose the last unflushed batch.
 - **Tightened launch gate:** Launch-to-gameplay verification now requires reaching the world in **`<= 90 s`** with **`max draws >= 1500`**, rejecting title-menu stalls as passes.
 - **Read-only GPU profile detector (`scripts/gpu-profile.py`, `docs/gpu-profiles.md`):** Reports GPU, driver, VRAM, and conservative starting settings; explicitly marks AMD as `UNSUPPORTED`.
@@ -205,7 +199,7 @@ This alpha explicitly does **not** claim any of the following:
 |---|---|---|---|---|
 | **KI-01** | **NVIDIA Xid 69 (channel error) + Xid 32 on a long-lived boot** | `major` | Confirmed (bounded) | Observed twice: index 8 on 2026-12-03 and index 147 on 2026-12-04. G0 now passes 8/8 on a fresh boot `105a6716`; the fault returns on a boot with a long launch history. **Cause unknown**; a fresh boot is advice, not a validated fix. |
 | **KI-02** | **Stopped-warm shard reuse unmeasured** | `major` | Registration validated; reuse `not measured` | A stopped warm now registers its shard (unscored test), but the next warm still re-checks and may re-make. Repro: stop a warm after 25 s, then run the next warm and check whether the canary reports a hit; launch-to-world itself is covered by the separate unscored `play.sh` run (world at 50 s), not by G0's 120 s idle window. |
-| **KI-03** | **CPU-bound frame pacing in 20–25 fps band (below 30 fps)** | `major` | Confirmed | Repro: run default 720p Series S profile (`bench/g1-soak.sh` for 1800 s). Measured `41.1 ms` median (`24.3 fps`), `35.0 ms` last-third, `68.1 ms` p95 (`51.0 ms` last-third), `15.8 fps` p10; `preparing 23.3 ms`, `copy-back 10.6 ms`, `GPU 2.3 ms`. |
+| **KI-03** | **CPU-bound frame pacing in 20–25 fps band (below 30 fps)** | `major` | Confirmed | Repro: run default 720p Series S profile (for 1800 s). Measured `41.1 ms` median (`24.3 fps`), `35.0 ms` last-third, `68.1 ms` p95 (`51.0 ms` last-third), `15.8 fps` p10; `preparing 23.3 ms`, `copy-back 10.6 ms`, `GPU 2.3 ms`. |
 | **KI-04** | **Near-ceiling VRAM (`94%`) and high host memory (`20.4 GB` RSS + `4–5 GB` swap)** | `major` | Confirmed | Repro: 1800 s soak on 12 GB VRAM / 32 GB RAM (`11,534 / 12,227 MB` peak VRAM). Leaving browsers, Discord, or other GPU/RAM apps open can exhaust VRAM or RAM; 16 GB was not tested, and the measured footprint exceeds it. |
 | **KI-05** | **Stutter while shooting / firing** | `major` | `CLAIMED, needs a save` | Reported during free play; **no event timestamps** were recorded and the magnitude is **not measured**. Needs a save right before a combat/firing sequence plus timestamped frame lines from `play.raw.log`. |
 | **KI-06** | **Green-textured arms on character model** | `major` | `CLAIMED, needs a save` | `CLAIMED, needs a save`. Reported during free play (RT off); not reproduced in a controlled capture. Needs a save at the affected scene plus `play.raw.log` and `./play.sh --doctor` output. |
@@ -235,14 +229,14 @@ Reports with structured logs and exact environment info help far more than subje
    - Output of `python3 scripts/gpu-profile.py` (GPU model, NVIDIA driver version, VRAM total/used).
    - Linux kernel version (`uname -r`) and total RAM + swap.
 2. **Frame lines:**
-   - Copy the relevant frame-report lines (including `ms/frame`, `preparing`, `copy-back`, GPU time, and `draws/frame`) from `$XDG_STATE_HOME/pluto-launcher/play.raw.log` (or `bench/bench-<name>.log.world` for benchmark runs).
+   - Copy the relevant frame-report lines (including `ms/frame`, `preparing`, `copy-back`, GPU time, and `draws/frame`) from `$XDG_STATE_HOME/pluto-launcher/play.raw.log` (or the benchmark log for benchmark runs).
    - For stutters (especially shooting/firing), note the approximate wall-clock timestamp or seconds-into-session when the hitch happened.
 3. **Kernel / driver fault lines (`dmesg` / `journalctl`):**
    - Run `journalctl -k -b --no-pager | grep -iE 'NVRM|Xid|NV_ERR|nvidia'` (or the matching `dmesg` lines) and paste every `NVRM: Xid` or `NV_ERR` line.
    - State whether the session started on a **fresh boot** and roughly how many game launches had occurred since boot.
    - If the stall watcher triggered, mention the file in `$XDG_STATE_HOME/pluto-launcher/stalls/`.
 4. **Save hash (fingerprint only, not game assets):**
-   - Compute a content hash and file count over your save folder (`$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/`) using the same sorted-content SHA-256 method `bench/bench.sh` uses:
+   - Compute a content hash and file count over your save folder (`$XDG_DATA_HOME/victory/proton/pfx/drive_c/users/<user>/AppData/Local/pluto/data/<id>/saves/`) using the same sorted-content SHA-256 method the harness uses:
      ```sh
      find "<save-dir>" -type f -print0 | sort -z | xargs -0 -r cat | sha256sum | cut -c1-16
      find "<save-dir>" -type f | wc -l
@@ -275,6 +269,6 @@ Every statement in a public alpha package that touches speed, reliability, hardw
 ### Constraint verification
 
 - **No game material:** Verified — zero game titles, character/location names, executable names, assets, offsets, or SDK text.
-- **No absolute machine paths or credentials:** Verified — only repo-relative paths (`bench/...`, `scripts/...`, `gui/...`, `docs/...`) and XDG variable paths (`$XDG_CONFIG_HOME/...`, `$XDG_STATE_HOME/...`, `$XDG_DATA_HOME/...`, `$XDG_CACHE_HOME/...`).
-- **No invented switches or numbers:** Verified — every switch exists in `play.sh`, `run.sh`, `setup.sh`, `update.sh`, `scripts/config.sh`, `bench/bench.sh`, or `gui/pages/shaders.py`; every performance and memory number matches the fixed input verbatim.
+- **No absolute machine paths or credentials:** Verified — only repo-relative paths (`scripts/...`, `gui/...`, `docs/...`) and XDG variable paths (`$XDG_CONFIG_HOME/...`, `$XDG_STATE_HOME/...`, `$XDG_DATA_HOME/...`, `$XDG_CACHE_HOME/...`).
+- **No invented switches or numbers:** Verified — every switch exists in `play.sh`, `run.sh`, `setup.sh`, `update.sh`, `scripts/config.sh` or the GUI; every performance and memory number matches the fixed input verbatim.
 - **No promised dates and no forbidden claims:** Verified — zero future dates, zero 30 fps claims, and every unmeasured area is explicitly marked `not measured`.

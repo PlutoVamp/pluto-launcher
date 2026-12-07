@@ -8,7 +8,7 @@ profile. `--json` is for the GUI or a future controller.
 
 - **NVIDIA:** the measured line. `pluto-nvidia` / `protonida`, RT off, no
   DLSS by default.
-- **AMD:** **not supported yet.** There is no AMD variant in `backends/`, no AMD
+- **AMD:** **not supported yet.** There is no AMD variant, no AMD
   patch stack under `scripts/bases/`, and no AMD test machine. Do not present
   it as working or enable it by default.
 
@@ -38,7 +38,7 @@ sampler median/p95 on the user's card, not a single peak and not `no_room_pct`.
 
 AMD is a **separate backend variant**, not an edit to the NVIDIA patch stack:
 
-1. Add `backends/variants/amd-vulkan.conf` with its own upstream, patches and
+1. Add an AMD variant with its own upstream, patches and
    cache suffix; do not silently fall back to `pluto-nvidia`.
 2. Provide an AMD patch stack under `scripts/bases/` (upstream + AMD-specific
    changes), or a tested native Vulkan drop-in.

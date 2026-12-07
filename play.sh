@@ -85,7 +85,7 @@ if [[ "${1:-}" == --hud ]]; then PLUTO_HUD=1; shift; fi
 # A small overlay in the upper left corner: MangoHud, a Vulkan layer the
 # frames pass through on their way out of vkd3d-proton. Frame rate and frame
 # time, CPU and GPU load, card memory and RAM. Off unless ./play.sh --hud or
-# PLUTO_HUD=1, and bench/bench.sh turns it off (it costs a little CPU, which
+# PLUTO_HUD=1, and a benchmark run turns it off (it costs a little CPU, which
 # would be in the numbers and it correlates with startup device removals, so
 # bench.sh refuses it in scored arms). Right Shift+F12 hides and shows it;
 # PLUTO_HUD_CONFIG replaces its settings (MangoHud's MANGOHUD_CONFIG).

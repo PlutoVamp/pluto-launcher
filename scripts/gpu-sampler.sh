@@ -11,7 +11,7 @@
 #   scripts/gpu-sampler.sh -o /tmp/arm.csv -s 400      # 400 s then stop
 #   scripts/gpu-sampler.sh -o /tmp/arm.csv             # until killed
 #
-# Then: scripts/gpu-counters.py bench/bench-<arm>.log /tmp/arm.csv
+# Then: scripts/gpu-counters.py <run-log> /tmp/arm.csv
 set -euo pipefail
 
 out=""

@@ -310,7 +310,7 @@ kernel_journal_for_preflight() {
     if [[ -f "$f" && -n "$boot" ]]; then
         b=$(sed -n 's/^boot=//p' "$f" | head -1)
         s=$(sed -n 's/^since=//p' "$f" | head -1)
-        # Seconds, or microseconds (clear-memory-fault.py's cutoff).
+        # Seconds, or microseconds (the fault tool's cutoff).
         if [[ "$b" == "$boot" && "$s" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$ ]]; then
             s=${s%Z}
             echo "preflight: kernel journal read since the recorded clearance at ${s}Z ($f)" >&2

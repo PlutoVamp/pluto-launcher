@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gpu-counters.py: join an arm's frame reports to the GPU sampler's CSV.
 
-    scripts/gpu-counters.py bench/bench-moves1.log /tmp/moves1.csv
+    scripts/gpu-counters.py <run-log> /tmp/moves1.csv
 
 Prints the onset (first sustained >= 30 ms "on the GPU"), and fb / BAR1 / power
 from the sampler 60 s before it and at it, plus mean and p95 power over the

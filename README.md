@@ -243,7 +243,7 @@ Resolution and Upscaler lists):
   not the game's frame time.
 - **`fsr-<mode>`** uses the game's own FidelityFX path and works on any card.
 - **No frame rate is published for these presets yet.** They are tested
-  offline (`scripts/test-presets.sh`); the first measurements are still to be
+  offline (the preset checks); the first measurements are still to be
   run, and a number appears on the
   [project site](#project-site) only after its own run.
 
@@ -398,16 +398,6 @@ Pluto Launcher is free and stays GPL-3.0. If it gets you into the game, the tip
 jar is on the [project site](https://plutovamp.github.io/pluto-launcher/) — one
 link, no account needed. Nothing in the launcher is gated behind it.
 
-## Project site
-
-`site/` builds a static page set (overview, capabilities, architecture and the
-public experiment ledger) with `python3 site/build.py --base /pluto-launcher`.
-Every number on it comes from a data file or a bench record, never from typed
-text. The capabilities page says, for each feature, how to turn it on and what
-test backs it.
-
----
-
 ## For developers and testers
 
 Everything below is detail. It is kept here, not deleted, so nothing is lost.
@@ -417,9 +407,9 @@ Everything below is detail. It is kept here, not deleted, so nothing is lost.
 
 | | |
 |---|---|
-| **Build** | default NVIDIA build: [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) `b90bb90` + 18 patches (`01`–`18`; `opt-in/` patches are separate and not applied by default), in a window (the base has no full screen; `scripts/fullscreen.sh` full-screens it in benches) |
+| **Build** | default NVIDIA build: [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) `b90bb90` + the `b90` patch stack (`opt-in/` patches are separate and not applied by default), in a window (the base has no full screen; `scripts/fullscreen.sh` full-screens it in benches) |
 | **Profile** | Series S: renders 1280x720, presents **1920x1080** (the title's own FSR), 30 fps pacing; VRAM-scaled defaults (`PLUTO_PORT_CONSTANTS=1` and 2048 MB target reserve on >=10 GB VRAM, `0` and 1024 MB under 10 GB) |
-| **Speed** | ~24–27 fps on the 300 s `BENCH_TIER=cpu` bench with `PLUTO_TEXTURE_MAX=1024`, 12 GB RTX 5070 (2026-12-01 A/B control arms, `v082old`: 24.6–26.8 fps median, p10 21–23); older porch bench 18–20 fps |
+| **Speed** | ~24–27 fps on the 300 s run with `PLUTO_TEXTURE_MAX=1024`, 12 GB RTX 5070 (2026-12-01 A/B control arms, `v082old`: 24.6–26.8 fps median, p10 21–23); older porch bench 18–20 fps |
 | **Picture** | heat-haze/in-scattering pass on (`731a39171b568298`), tuned light stand-ins (`AMBIENT=0.8`, `AMBIENT_SPECULAR=0.25`, `AMBIENT_SPECULAR_ALPHA=0`, `AMBIENT_SHADE=1.3,1.0`, `AMBIENT_AIR=1.5`) |
 | **Tested on** | CachyOS (kernel 7.3), Ryzen 7 9800X3D, 32 GB RAM (31.1 GB reported), RTX 5070 12 GB (driver 620.85.02, open module, resizable BAR on; the earliest rows in the notes are 620.70.06) |
 | **Stack** | Proton Experimental 11 with the view-tree Wine server, pinned vkd3d-proton `71cae091` (SHA-256 checked), ntsync, isolated per-game NVIDIA shader cache |
@@ -433,9 +423,6 @@ Everything below is detail. It is kept here, not deleted, so nothing is lost.
 | To... | Run |
 |---|---|
 | rebuild with the pinned vkd3d-proton again, or fetch the newest unchecked | `./update.sh --vkd3d`, `VKD3D_PROTON_COMMIT=master ./update.sh` |
-| play and log RAM, swap and VRAM (for crashes and slowdowns) | `bench/long-run.sh` |
-| measure one setting (about 4 minutes, hands off) | `bench/bench.sh <name> [VAR=value ...]` |
-| measure every optional setting, one by one | `bench/ab.sh` |
 | try Protonida (Linux-first NVIDIA build; its ray tracing does not work on this card yet) | `PLUTO_BUILD=protonida ./play.sh` |
 | ... with its ray tracing on | `PLUTO_BUILD=protonida PLUTO_PROTONIDA_RT=1 ./play.sh` |
 | try the Series X profile | `PLUTO_NVIDIA_RES=1080to1440 ./play.sh` (the older spelling of `PLUTO_RES=1080-1440`) |
@@ -449,7 +436,6 @@ Your paths are in `~/.config/pluto-launcher/config` (written by `setup.sh`).
 Runtime logs and stall captures live in
 `${XDG_STATE_HOME:-~/.local/state}/pluto-launcher` (`PLUTO_STATE_DIR` to
 move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
-[bench/README.md](bench/README.md) explains the benchmarks.
 
 </details>
 
@@ -505,45 +491,7 @@ move): `play.log`, `play.prev.log`, `warm.log`, and `stalls/`.
 
 </details>
 
-<details>
-<summary><b>Measured results</b> (older benches, with builds and settings)</summary>
 
-150 s in the world, medians (`bench/bench.sh`, 2026-11-27/28; the first row is a 300 s run from 2026-12-01):
-
-| Build and setting | fps | GPU ms | Notes |
-|---|---|---|---|
-| **`v082old` control, `BENCH_TIER=cpu`, 300 s** | **26.8** (`24.6–26.8`) | - | newest control (2026-12-01, boot-clean pair, `PLUTO_TEXTURE_MAX=1024`, `TEXTURES_IN_PC=0`): p10 22.9, frame p50 35.2 ms, hitches >50 ms 703. Rejected on the same bench: `PLUTO_WINDOWS_BAR_MB=768` (24.0 fps, hitches 1768); the default stays 0 |
-| **NVIDIA b90 foxhound `9f8838b` + patches `01`–`40`, Series S, fullscreen porch** | **19.3** (`17.7–19.6`) | 1.4 | historical baseline on the old `9f8838b` base (2026-11-28, 3-pair A/B porch bench, 12 GB card, CPU-bound; patches `29`–`35`, `37`–`38` + `WAIT_RESIDENT=0`, `STORE_BESIDE=1`, `COPY_BESIDE=1` on by default; patch `36` opt-in; fixed patch 29 cut flight waits `12.9 -> 1.4 ms` and lifted worst 5 s fps `+2.1–2.5`) |
-| NVIDIA b90 foxhound `9f8838b`, Series S, window (parking lot walk) | 25.5–26.0 | 2–12 | earlier parking-lot walk round (2026-11-27) with `PLUTO_PORT_CONSTANTS=1` (21.0–22.9 without); different scene and windowed, not directly comparable to the fullscreen porch bench |
-| NVIDIA b90 foxhound `9f8838b`, Series S, window (parking lot, initial A/B) | 22.4–22.9 | 6 | initial A/B against `959dcaf` (22.9–23.0). NVIDIA's shader cache grew 15–94 MB a start instead of 108–179 (static samplers in one order), fewer textures waiting |
-| NVIDIA b90 `959dcaf`, Series S, full screen | 22.1–23.1 | 5–7 | the base before (no longer built), with patch 17 (title watchdog off), raw view clamp off (on: 19.0 fps, ~1,220 draws dropped a frame; off: 23.1 fps, 267), ambient specular 0.5 |
-| NVIDIA b90 `c437b05`, Series S | 23.5 (25.3 once) | 5.5 | the build before; CPU-bound: ~27 ms preparing a frame |
-| NVIDIA b90 `1010e02`, Series S | 18.4 | 10 | before that update; the best picture then |
-| NVIDIA b90, Series S, fog stand-in on (before haze pass) | 18.7 | 12 | a brown fog over rooms before `731a39171b568298` was re-enabled |
-| NVIDIA b90, Series X, scene at 1080p | 6.5 | 82 | the GPU can't keep up |
-| protonida, `PLUTO_PROTONIDA_RT=1`, after a full `./play.sh --warm` | 2.1 | 423 | scene black (only the HUD drawn), NVIDIA Xid 13 four times; 83,535 pipelines made in 31 min, 0 failures |
-| an early test build, Series S at half scale | 16.1 | 28 | since removed; a "clay" look |
-
-Protonida's first runs (`PLUTO_BUILD=protonida`) were not comparable:
-with its pipelines still being made (about 1,200 waiting, and under 1,000
-draws a frame left out) it drew 1,950 draws a frame instead of 4,470, at 28.0
-fps (21.5 with its ray tracing). Its own launcher makes them all ahead first
-("Prebake Shaders"). The opt-in switches are compared with `bench/ab.sh`.
-
-The newer, level-camera gate numbers (late median 38.4–44.6 ms, late p95
-44–53 ms) and the closed levers are in the gate record kept in the development tree. Every run
-of the public ledger is on the project site.
-
-**Release evidence page.** `index.html` shows one release the way a reviewer
-wants it: the gates that judged it, frame time, host memory, the runs, and the
-known limits, all rendered from `evidence.js` (`schema pluto.evidence/2`) with
-no server and nothing fetched; a double-click works. `node test.js` runs the
-contract's checks; the page's own numbers are never typed into the code.
-Regenerate the data with `bench/evidence-export.py` (`--summary`, `--report`,
-`--gates`, `--memory`, `--release`). Contract:
-[docs/reviews/2026-12-02-pluto-evidence-contract.md](docs/reviews/2026-12-02-pluto-evidence-contract.md).
-
-</details>
 
 <details>
 <summary><b>Known problems</b>, with causes and numbers</summary>
@@ -569,7 +517,7 @@ Regenerate the data with `bench/evidence-export.py` (`--summary`, `--report`,
 - **Running out of memory ends the run; it does not slow it down.** At 4K the
   frame rate falls to ~2.6 fps (377 ms) once the 7,500 MB texture budget fills
   (F-0090); at a 16 GiB RAM cap both control runs crashed at 59 s. Close other
-  programs; `bench/long-run.sh` shows whether memory was the cause.
+  programs; a long run shows whether memory was the cause.
 - **The title's own watchdog** ended the game about 30 s after loading the
   porch save in about half the runs (a write to address 0 after a thread
   stalled for ~30 s). `PLUTO_NO_WATCHDOG=1` did nothing in this build until
@@ -641,12 +589,11 @@ scripts/
   proton-run.sh             runs a build under Proton
   streamline.sh             fetches optional NVIDIA Streamline DLSS files
   vkd3d-proton-master.sh    fetches pinned vkd3d-proton 71cae091 with SHA-256 verification
-bench/                      benchmarks: bench.sh, ab.sh, long-run.sh, rt-diag.sh, report.py
 docs/
   asset-policy.md           what may never enter the repository
   gpu-profiles.md           NVIDIA and AMD support
   troubleshooting.md        what each fault means
-  reviews/                  the alpha sheet and the evidence contract
+  reviews/                  the alpha sheet
 CREDITS.md                  every project used, and what came from each
 ```
 
