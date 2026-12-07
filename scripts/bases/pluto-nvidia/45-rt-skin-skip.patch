@@ -1,0 +1,24 @@
+--- a/crates/pluto-gpu/src/pipeline/make.rs
++++ b/crates/pluto-gpu/src/pipeline/make.rs
+@@ -107,6 +107,21 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+         return Some("ray activation shader without BVH, left out");
+     }
++    // Patch 45 (after edsuuu/VI-BR-PORT, as advantyx/VIctyx b25591f carries
++    // it): the title poses every animated mesh again for the ray-tracing
++    // structures (`CSComputeSkinning*`, ~600 dispatches a frame), which are
++    // never built without the builder. `PLUTO_RT_SKIN=0` leaves them out;
++    // unset or anything else, they run as before. Case-sensitive on purpose:
++    // the skinning that draws use (`CS_PedStandardSkinning*`,
++    // `computeclothSkinning`) does not match.
++    static SKIP_RT_SKIN: OnceLock<bool> = OnceLock::new();
++    let skip_skin = *SKIP_RT_SKIN.get_or_init(|| {
++        std::env::var_os("PLUTO_BVH_BUILDER").is_none_or(|v| v != "1")
++            && std::env::var_os("PLUTO_RT_SKIN").is_some_and(|v| v == "0")
++    });
++    if skip_skin && named(shaders, b"CSComputeSkinning") {
++        return Some("skinning for ray-tracing structures without BVH (PLUTO_RT_SKIN=0), left out");
++    }
+     None
+ }
+ 

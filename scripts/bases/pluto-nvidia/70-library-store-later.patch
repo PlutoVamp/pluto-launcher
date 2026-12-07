@@ -1,0 +1,146 @@
+diff --git a/crates/pluto-gpu/src/pipeline/library.rs b/crates/pluto-gpu/src/pipeline/library.rs
+index eeeb908..d63a105 100644
+--- a/crates/pluto-gpu/src/pipeline/library.rs
++++ b/crates/pluto-gpu/src/pipeline/library.rs
+@@ -577,12 +577,44 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
+ /// Pipelines compiled while [`save`] held the write lock on `saving`: queued
+ /// here so worker threads return the compiled PSO to waiting draw threads
+ /// immediately instead of stalling behind a multi-hundred-MB library write.
+-struct PendingStore(HSTRING, ID3D12PipelineState);
++struct PendingStore {
++    name: String,
++    wide: HSTRING,
++    pso: ID3D12PipelineState,
++}
+ // SAFETY: D3D12 pipeline states are immutable and free-threaded.
+ unsafe impl Send for PendingStore {}
+ 
+ static PENDING_STORES: Mutex<Vec<PendingStore>> = Mutex::new(Vec::new());
+ 
++/// Opt-in queue cap: past this many pending stores, use patch 41's inline
++/// `StorePipeline` instead of growing the queue without bound.
++const STORE_LATER_MAX: usize = 256;
++
++/// Pure queue rule, separated from the COM values so it can be unit-tested
++/// without a GPU: names are checked in place (no temporary Vec on a worker
++/// thread), a name already queued is not queued twice, and a full queue falls
++/// through to patch 41's own store path.
++fn queue_has_room<'a>(
++    mut names: impl Iterator<Item = &'a str>,
++    current: usize,
++    name: &str,
++    cap: usize,
++) -> bool {
++    current < cap && !names.any(|n| n == name)
++}
++
++/// Opt-in cool_fox `PLUTO_LIBRARY_STORE_LATER=1` (on top of patch 41):
++/// never call `StorePipeline` on a pipeline worker; queue the PSO instead and
++/// store it in `drain_pending_stores()` at the next library save. Unset keeps
++/// patch 41's behaviour (inline store unless a save holds `saving`).
++fn store_later() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("PLUTO_LIBRARY_STORE_LATER").as_deref() == Some(std::ffi::OsStr::new("1"))
++    })
++}
++
+ fn drain_pending_stores(library: &Library) {
+     let pending: Vec<PendingStore> = {
+         let mut q = PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -593,7 +625,7 @@ fn drain_pending_stores(library: &Library) {
+     };
+     let _all = one_call();
+     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+-    for PendingStore(wide, pso) in pending {
++    for PendingStore { wide, pso, .. } in pending {
+         // SAFETY: live pipeline; duplicate names are ignored by the library.
+         if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+             library.added.fetch_add(1, Ordering::Relaxed);
+@@ -648,7 +680,33 @@ pub(crate) fn pipeline(
+         )
+     });
+     let _all = one_call();
+-    if let Ok(_stores) = library.saving.try_read() {
++    // Opt-in: queue when there is room and the name is new. A cap hit or a
++    // duplicate falls through to patch 41's own branch below, so the inline
++    // store still respects `saving.try_read()` (no store during a save) and
++    // defers when a save holds the lock — even past the opt-in queue cap.
++    let queued = if store_later() {
++        let mut q = PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner());
++        if queue_has_room(
++            q.iter().map(|s| s.name.as_str()),
++            q.len(),
++            name,
++            STORE_LATER_MAX,
++        ) {
++            q.push(PendingStore {
++                name: name.to_owned(),
++                wide: wide.clone(),
++                pso: pso.clone(),
++            });
++            true
++        } else {
++            false
++        }
++    } else {
++        false
++    };
++    if queued {
++        let _call = call("store (later)", name);
++    } else if let Ok(_stores) = library.saving.try_read() {
+         let _call = call("store", name);
+         // SAFETY: a live pipeline; a name already stored (a description that
+         // differs) is refused, which leaves the library as it was.
+@@ -661,7 +719,11 @@ pub(crate) fn pipeline(
+         PENDING_STORES
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+-            .push(PendingStore(wide, pso.clone()));
++            .push(PendingStore {
++                name: name.to_owned(),
++                wide,
++                pso: pso.clone(),
++            });
+     }
+     Ok(pso)
+ }
+@@ -683,6 +745,13 @@ pub(crate) fn save(now: bool) {
+ fn save_with_interval(now: bool, min_interval: std::time::Duration) {
+     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
++    // Opt-in stores are drained before the interval check: a throttled
++    // `save_mid_burst()` (120 s) or `save(false)` from `make::drained()`
++    // still flushes them. Gated on the switch; the drains below (patch 41's,
++    // before and after serialisation) are unchanged, so OFF is as in 01-65.
++    if store_later() {
++        drain_pending_stores(library);
++    }
+     {
+         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+         if !now && last.is_some_and(|t| t.elapsed() < min_interval) {
+@@ -1068,3 +1137,24 @@ mod tests {
+         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+     }
+ }
++
++/// GPU-free unit test for the opt-in queue rule (cap + dedupe by name).
++#[cfg(test)]
++mod store_later_tests {
++    use super::{STORE_LATER_MAX, queue_has_room};
++
++    fn room(names: &[String], name: &str, cap: usize) -> bool {
++        queue_has_room(names.iter().map(|n| n.as_str()), names.len(), name, cap)
++    }
++
++    #[test]
++    fn the_queue_is_capped_and_deduplicated_by_name() {
++        let mut names: Vec<String> = (0..STORE_LATER_MAX).map(|i| format!("p{i}")).collect();
++        assert!(!room(&names, "p0", STORE_LATER_MAX), "a queued name must not be queued twice");
++        assert!(!room(&names, "new", STORE_LATER_MAX), "a full queue must fall through");
++        names.pop();
++        assert!(room(&names, "new", STORE_LATER_MAX), "one slot freed by a drain must be usable");
++        assert!(room(&[], "new", STORE_LATER_MAX));
++        assert!(!room(&[], "new", 0), "a zero cap disables queueing");
++    }
++}

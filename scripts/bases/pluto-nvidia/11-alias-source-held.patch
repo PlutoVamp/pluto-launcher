@@ -1,0 +1,95 @@
+diff --git a/crates/pluto-gpu/src/external.rs b/crates/pluto-gpu/src/external.rs
+index a52cafb..c96c117 100644
+--- a/crates/pluto-gpu/src/external.rs
++++ b/crates/pluto-gpu/src/external.rs
+@@ -29,7 +29,7 @@ pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Optio
+ /// rules a compute shader's resource view has in the renderer.
+ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
+     let texture = crate::resource::host_resource(resource)?;
+-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
++    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source.get()));
+     if !aliased && crate::texture::title_written(texture) {
+         crate::texture::upload_from(list, resource, 0);
+     }
+diff --git a/crates/pluto-gpu/src/object.rs b/crates/pluto-gpu/src/object.rs
+index 6671d4b..af1e794 100644
+--- a/crates/pluto-gpu/src/object.rs
++++ b/crates/pluto-gpu/src/object.rs
+@@ -71,6 +71,15 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
+     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+ }
+ 
++/// Adds a reference to an object that has one; false if it has none any
++/// more (its last one is being released). From fxceless's pluto-fork.
++#[cfg(windows)]
++pub(crate) fn add_ref_alive(this: This) -> bool {
++    // SAFETY: `this` is one of our objects, not freed yet.
++    let refs = &unsafe { &*this }.refs;
++    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
++}
++
+ pub(crate) extern "system" fn release(this: This) -> u32 {
+     // SAFETY: `this` is one of our objects.
+     let refs = &unsafe { &*this }.refs;
+diff --git a/crates/pluto-gpu/src/resource.rs b/crates/pluto-gpu/src/resource.rs
+index ab2931a..afa45e3 100644
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -1491,8 +1491,27 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+ /// all zeros from a first stage that held light (run 88).
+ /// `PLUTO_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
+ /// of one level and one layer, as at first.
++/// A title texture held alive while the host copies it ([`alias_of`]).
+ #[cfg(windows)]
+-pub(crate) fn alias_of(this: This) -> Option<This> {
++pub(crate) struct Held(This);
++
++#[cfg(windows)]
++impl Held {
++    /// The texture the handle keeps alive.
++    pub(crate) fn get(&self) -> This {
++        self.0
++    }
++}
++
++#[cfg(windows)]
++impl Drop for Held {
++    fn drop(&mut self) {
++        crate::object::release_boxed::<Resource>(self.0);
++    }
++}
++
++#[cfg(windows)]
++pub(crate) fn alias_of(this: This) -> Option<Held> {
+     use std::sync::atomic::Ordering::Relaxed;
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     if this.is_null()
+@@ -1553,7 +1572,14 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
+             );
+         }
+     }
+-    same.then_some(other)
++    // Pinned under the lock (fxceless's pluto-fork #1336): once it is let
++    // go, the title can drop its last reference, and the caller's alias copy
++    // would read freed memory, or the next texture made at the same address
++    // (faces and shirts drawn with another texture's blocks).
++    if !same || !crate::object::add_ref_alive(other) {
++        return None;
++    }
++    Some(Held(other))
+ }
+ 
+ /// Says (once per kind of pair, at most 64 lines) that the texture the
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+index c09e693..5c56a8e 100644
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -5602,7 +5603,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
+             // a texture the host writes: that texture's texels, copied on
+             // the host (title memory does not have them).
+             let aliased = crate::resource::alias_of(*resource as This)
+-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
++                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+             if !aliased
+                 && let Some(t) = crate::resource::host_copy(*resource as This)
+                 && t.flags() & 0x7 == 0

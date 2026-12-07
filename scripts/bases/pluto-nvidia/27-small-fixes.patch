@@ -1,0 +1,71 @@
+From 515e7ecb7dbaab936eedc8eacc13751925783617 Mon Sep 17 00:00:00 2001
+From: CreepyTobi
+Date: Fri, 27 Nov 2026 20:29:05 +0100
+Subject: [PATCH] Port fxceless/pluto-fork#1407: a big compare's first slice
+ cut saturates at the copy's start (it wrapped: the first slice was never
+ compared)
+
+Shadow::differing cuts ranges of 32 MiB or more into slices on piece
+boundaries; for a copy whose start is not on a piece, the first cut
+lay below it and the subtraction wrapped, so in a release build the
+first slice was never compared (changes there were missed). Upstream's
+test needs a helper this tree lacks; the fix alone.
+
+(pluto-linux-av 4acf24a)
+
+Co-Authored-By: Claude Opus 5.5
+Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
+---
+ crates/pluto-gpu/src/shadow.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index 94102b88..d0dd05cc 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -3566,7 +3566,9 @@ impl Shadow {
+                 return to;
+             }
+             let at = from + (to - from) / threads * i;
+-            (at - (start + at) % PIECE).max(from)
++            // (saturating: near the copy's start, the piece `at` lies in may
++            // begin before the copy does)
++            at.saturating_sub((start + at) % PIECE).max(from)
+         };
+         let scan = &scan;
+         std::thread::scope(|s| {
+From 472f08291ba5cd50138fd361603df12773b4c851 Mon Sep 17 00:00:00 2001
+From: CreepyTobi
+Date: Fri, 27 Nov 2026 20:33:25 +0100
+Subject: [PATCH] Port upstream Belobug-AMD #27: The host heap behind a
+ descriptor heap is returned without taking the pending lock once it is made,
+ since nothing is queued after that
+
+Read line by line before merging.
+
+(cherry picked from commit 13d6b73a7ac052891a833d150109098d9856fd7d)
+
+(pluto-linux-av 648f9c0)
+
+Co-Authored-By: Claude Opus 5.5
+Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
+---
+ crates/pluto-gpu/src/descriptor.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crates/pluto-gpu/src/descriptor.rs b/crates/pluto-gpu/src/descriptor.rs
+index baa229cf..fdf53f1d 100644
+--- a/crates/pluto-gpu/src/descriptor.rs
++++ b/crates/pluto-gpu/src/descriptor.rs
+@@ -143,6 +143,11 @@ impl Heap {
+         {
+             return None;
+         }
++        // `mirror` queues only while the host heap is unset, under the lock
++        // that makes it, so nothing waits in `pending` once it is set.
++        if let Some(h) = self.host.get() {
++            return h.as_ref();
++        }
+         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+         // A recorder can take the fast path as soon as the OnceLock is
+         // initialized. Publish only after replaying the queued writes.

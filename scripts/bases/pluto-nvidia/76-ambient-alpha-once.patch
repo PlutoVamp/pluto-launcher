@@ -1,0 +1,28 @@
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+index 0085a16..b5ade32 100644
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -3841,6 +3841,14 @@ impl State {
+         }
+     }
+ 
++    /// `PLUTO_AMBIENT_SPECULAR_ALPHA=0` turns off the alpha layer of the
++    /// stand-in light. Read once: this is consulted by every ambient dispatch
++    /// and the environment does not change while the title runs.
++    fn ambient_specular_alpha() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| !std::env::var("PLUTO_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0"))
++    }
++
+     /// The stand-in for the indirect light after a dispatch of `p`
+     /// (`crate::ambient`). Whether it recorded anything.
+     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+@@ -3871,7 +3879,7 @@ impl State {
+         // On again by default (2026-11-27): those dark patches were water tiles the tile
+         // list had dropped (`PLUTO_LOOPS_WAVE`), not this; without it glass in a dark room
+         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
+-        let alpha_too = !std::env::var("PLUTO_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
++        let alpha_too = Self::ambient_specular_alpha();
+         if role == Role::Miss
+             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+         {

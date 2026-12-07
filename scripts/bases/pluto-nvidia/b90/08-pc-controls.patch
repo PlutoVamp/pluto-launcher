@@ -1,0 +1,1970 @@
+diff --git a/crates/pluto-hle/src/modules/gameinput.rs b/crates/pluto-hle/src/modules/gameinput.rs
+index edaa2fd..23c7574 100644
+--- a/crates/pluto-hle/src/modules/gameinput.rs
++++ b/crates/pluto-hle/src/modules/gameinput.rs
+@@ -11,12 +11,19 @@
+ use std::collections::VecDeque;
+ use std::ffi::c_void;
+ use std::ops::Deref;
++use std::path::Path;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
++use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+ use std::thread::ThreadId;
+ use std::time::{Duration, Instant};
+ 
++mod layout;
++#[cfg(windows)]
++pub(crate) mod window;
++
++use layout::{Code, Layout, MouseStick, Wheel};
++
+ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
+ use super::xgameruntime::{HRESULT, S_OK};
+ use crate::{HleExport, HleModule};
+@@ -118,6 +125,12 @@ trait Source: Send {
+     fn mouse(&mut self, _c: &Controls) -> Mouse {
+         Mouse::default()
+     }
++    /// The mouse for the keyboard and mouse layout (`pc_controls`); nothing
++    /// for sources that have no raw mouse. Named `pc_mouse` so it does not
++    /// collide with the `PLUTO_CONTROLS` mouse above.
++    fn pc_mouse(&mut self) -> PcMouse {
++        PcMouse::default()
++    }
+ }
+ 
+ /// The stand-in pad's functions as the controls file names them, in its
+@@ -257,6 +270,21 @@ struct Mouse {
+     y: f32,
+ }
+ 
++/// Mouse movement in counts (y down) and wheel notches (up positive) since
++/// the last look, and the mouse buttons held (virtual keys), for the
++/// keyboard and mouse layout (`pc_controls`). Distinct from [`Mouse`], which
++/// is the `PLUTO_CONTROLS` stand-in pad's smoothed stick.
++#[derive(Clone, Debug, Default, PartialEq)]
++struct PcMouse {
++    dx: i32,
++    dy: i32,
++    wheel: i32,
++    buttons: Vec<u8>,
++    /// The mouse is not the title's now (another window is in front, or
++    /// the cursor is freed): no movement, buttons or wheel come with it.
++    away: bool,
++}
++
+ /// Mouse movement the title's window was told of since the last poll
+ /// (raw input, `lifecycle`).
+ static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+@@ -351,6 +379,159 @@ fn one_pad() -> bool {
+     std::env::var_os("PLUTO_ONE_PAD").is_none_or(|v| v != "0")
+ }
+ 
++/// Keyboard and mouse controls, `PLUTO_PC_CONTROLS=1` (off by default),
++/// read once. On, the stand-in pad follows a layout (`layout`, rebindable in
++/// `input.ini` beside the title's saves) whose built-in keys are the
++/// keyboard table above, with the left and right mouse buttons on the right
++/// and left triggers as well as C and Z, and the mouse turning the right
++/// stick together with I J K L; the title's window holds and hides the
++/// cursor (`window`; F1 frees it). Off, none of that runs: no file, no raw
++/// input, no cursor hold, the keyboard table as it always was.
++pub(crate) fn pc_controls() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_PC_CONTROLS").is_some_and(|v| v == "1"))
++}
++
++/// The keyboard and mouse layout ([`pc_controls`]), loaded at first use.
++static LAYOUT: LazyLock<Layout> = LazyLock::new(load_layout);
++
++fn load_layout() -> Layout {
++    let (layout, problem) = layout_for(&crate::runtime::title().storage);
++    if let Some(problem) = problem {
++        tracing::warn!("{problem}; using the built-in keyboard and mouse layout");
++    }
++    layout
++}
++
++/// The layout in `input.ini` beside the title's storage folder `storage`
++/// (where its saves are), and what was wrong with it. A missing file is
++/// written with the built-in layout, whole or not at all; a file that
++/// cannot be read or has a line not understood counts as missing
++/// (built-in layout) but is left as it is. Logs name the file only.
++fn layout_for(storage: &Path) -> (Layout, Option<String>) {
++    if storage.as_os_str().is_empty() {
++        tracing::info!("no title data folder: built-in keyboard and mouse layout");
++        return (Layout::default(), None);
++    }
++    let path = storage.with_file_name("input.ini");
++    match std::fs::read_to_string(&path) {
++        Ok(text) => {
++            let (layout, notes) = Layout::parse(&text);
++            match notes.first() {
++                None => {
++                    tracing::info!("keyboard and mouse layout from input.ini");
++                    (layout, None)
++                }
++                Some(first) => {
++                    let count = notes.len();
++                    (
++                        Layout::default(),
++                        Some(format!(
++                            "input.ini: {count} line(s) not understood, first {first}"
++                        )),
++                    )
++                }
++            }
++        }
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++            match write_whole(&path, layout::DEFAULT) {
++                Ok(()) => {
++                    tracing::info!("input.ini written with the built-in keyboard and mouse layout");
++                    (Layout::default(), None)
++                }
++                Err(e) => (
++                    Layout::default(),
++                    Some(format!("input.ini not written ({:?})", e.kind())),
++                ),
++            }
++        }
++        Err(e) => (
++            Layout::default(),
++            Some(format!("input.ini not readable ({:?})", e.kind())),
++        ),
++    }
++}
++
++/// Writes `text` to `path` through a temporary file beside it, so a write
++/// that fails (a full disk, the process ending) leaves no cut-short file.
++fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
++    let temporary = path.with_extension("ini.new");
++    let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
++    if written.is_err() {
++        // The write's own error is the one reported; a temporary file that
++        // cannot be removed either is ignored when read.
++        let _ = std::fs::remove_file(&temporary);
++    }
++    written
++}
++
++/// Frees the cursor if the title's window holds it ([`pc_controls`]), for
++/// the ways the process ends, which no focus change reaches.
++pub(crate) fn free_cursor() {
++    #[cfg(windows)]
++    if pc_controls() {
++        window::free_cursor();
++    }
++}
++
++/// The keyboard and mouse's stand-in pad ([`pc_controls`]).
++struct KeyboardMouse {
++    layout: Layout,
++    stick: MouseStick,
++    wheel: Wheel,
++    /// When the last poll was (µs).
++    last_poll: u64,
++    /// The mouse was not the title's at the last poll ([`PcMouse::away`]).
++    away: bool,
++    /// Mouse buttons held since the mouse came back, until let go.
++    held_back: Vec<u8>,
++}
++
++impl KeyboardMouse {
++    fn new(layout: Layout) -> KeyboardMouse {
++        KeyboardMouse {
++            layout,
++            stick: MouseStick::default(),
++            wheel: Wheel::default(),
++            last_poll: now(),
++            away: false,
++            held_back: Vec::new(),
++        }
++    }
++
++    /// The pad that `keys` and `mouse` make at `now` (µs).
++    fn pad(&mut self, keys: &[KeyState], mouse: &PcMouse, now: u64) -> PadState {
++        if mouse.away {
++            // Notches still queued press nothing for the title in the background.
++            self.wheel = Wheel::default();
++        } else if self.away {
++            // The click that took the mouse back, or brought the window to
++            // the front, is not a trigger pull.
++            self.held_back.clone_from(&mouse.buttons);
++        }
++        self.away = mouse.away;
++        self.held_back.retain(|b| mouse.buttons.contains(b));
++        let mut held: Vec<Code> = keys.iter().map(|k| Code::from(k.virtual_key)).collect();
++        held.extend(
++            mouse
++                .buttons
++                .iter()
++                .filter(|b| !self.held_back.contains(b))
++                .map(|&b| Code::from(b)),
++        );
++        held.extend(self.wheel.update(mouse.wheel, now, self.layout.wheel_pulse));
++        let since = now.saturating_sub(self.last_poll).clamp(1_000, 100_000);
++        self.last_poll = now;
++        let stick = self.stick.update(
++            &self.layout.mouse,
++            mouse.dx,
++            mouse.dy,
++            Duration::from_micros(since),
++        );
++        self.layout.pad(&held, stick)
++    }
++}
++
+ #[repr(C)]
+ struct Table<const N: usize>([*const (); N]);
+ // SAFETY: function addresses only.
+@@ -549,6 +730,8 @@ pub struct Hub {
+     source: Mutex<Box<dyn Source>>,
+     /// The title sees one pad ([`one_pad`]).
+     one_pad: bool,
++    /// The keyboard and mouse's stand-in pad, only with [`pc_controls`].
++    pc: Option<Mutex<KeyboardMouse>>,
+     state: Mutex<State>,
+     /// A device callback returned.
+     returned: Condvar,
+@@ -572,7 +755,13 @@ fn now() -> u64 {
+ }
+ 
+ impl Hub {
++    #[cfg(test)]
+     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
++        Hub::new_pc(source, one_pad, None)
++    }
++
++    /// A hub, with the keyboard and mouse's stand-in pad by `layout` if given.
++    fn new_pc(source: Box<dyn Source>, one_pad: bool, layout: Option<Layout>) -> &'static Hub {
+         let hub = Box::into_raw(Box::new(Hub {
+             object: Object {
+                 vtable: &INPUT,
+@@ -581,6 +770,7 @@ impl Hub {
+             devices: std::array::from_fn(Device::new),
+             source: Mutex::new(source),
+             one_pad,
++            pc: layout.map(|layout| Mutex::new(KeyboardMouse::new(layout))),
+             state: Mutex::new(State {
+                 slots: Default::default(),
+                 callbacks: Vec::new(),
+@@ -601,7 +791,8 @@ impl Hub {
+ 
+     /// A hub over the host's input, polled from now on.
+     fn start(source: Box<dyn Source>) -> &'static Hub {
+-        let hub = Hub::new(source, one_pad());
++        let layout = pc_controls().then(|| LAYOUT.clone());
++        let hub = Hub::new_pc(source, one_pad(), layout);
+         hub.poll();
+         std::thread::spawn(move || {
+             loop {
+@@ -618,6 +809,10 @@ impl Hub {
+ 
+     /// Reads the host once; device callbacks run on the calling thread.
+     fn poll(&self) {
++        if let Some(pc) = &self.pc {
++            self.poll_pc(pc);
++            return;
++        }
+         let c = controls();
+         let (pads, keys, mouse) = {
+             let mut source = lock(&self.source);
+@@ -628,6 +823,26 @@ impl Hub {
+         self.deliver(events);
+     }
+ 
++    /// [`Hub::poll`] with the keyboard and mouse's stand-in pad. Locks are
++    /// taken and dropped in order: source, pc, state; callbacks are delivered
++    /// with none held (they re-enter the hub and lock the state).
++    fn poll_pc(&self, pc: &Mutex<KeyboardMouse>) {
++        let (pads, keys, mouse) = {
++            let mut source = lock(&self.source);
++            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
++            (pads, source.keys(), source.pc_mouse())
++        };
++        let stand_in = {
++            let mut pc = lock(pc);
++            pc.pad(&keys, &mouse, now())
++        };
++        let events = {
++            let mut state = self.state();
++            state.poll_pc(&self.devices, self.one_pad, pads, keys, stand_in)
++        };
++        self.deliver(events);
++    }
++
+     /// Runs callbacks, never under our lock: they call back into us. One
+     /// unregistered since the event was taken does not run, and
+     /// `UnregisterCallback` waits for one that runs.
+@@ -691,6 +906,33 @@ impl State {
+         events
+     }
+ 
++    /// [`State::poll`] with `stand_in` in place of the keyboard table's pad.
++    fn poll_pc(
++        &mut self,
++        devices: &[Device; DEVICES],
++        one_pad: bool,
++        pads: [Option<PadState>; PADS],
++        keys: Vec<KeyState>,
++        stand_in: PadState,
++    ) -> Vec<Event> {
++        let now = now();
++        let mut events = std::mem::take(&mut self.pending);
++        if one_pad {
++            let pad = pads.into_iter().flatten().fold(stand_in, merged);
++            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
++            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
++            return events;
++        }
++        let any_pad = pads.iter().any(Option::is_some);
++        for (slot, pad) in pads.into_iter().enumerate() {
++            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
++        }
++        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
++        self.update(devices, FALLBACK, fallback, now, &mut events);
++        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
++        events
++    }
++
+     /// Records a device's state: a reading when it changed, callbacks when
+     /// the device came or went.
+     fn update(
+@@ -1323,7 +1565,7 @@ mod host {
+         XInputSetState,
+     };
+     use windows_sys::Win32::UI::WindowsAndMessaging::{
+-        GetForegroundWindow, GetWindowThreadProcessId,
++        GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_SWAPBUTTON,
+     };
+ 
+     use super::*;
+@@ -1469,6 +1711,35 @@ mod host {
+             Mouse { buttons, x, y }
+         }
+ 
++        /// The raw mouse and wheel for the keyboard and mouse layout
++        /// ([`pc_controls`](super::pc_controls)); [`PcMouse::away`] when the
++        /// title's window is not in front, so nothing stays held for it.
++        fn pc_mouse(&mut self) -> PcMouse {
++            let (dx, dy, wheel, live) = super::window::take_mouse();
++            let ours = live && focused();
++            let buttons = if ours {
++                // The key state is of the physical buttons; the user's left
++                // click is the right one when the system swaps them.
++                // SAFETY: plain query.
++                let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
++                super::layout::MOUSE_BUTTONS
++                    .into_iter()
++                    // SAFETY: plain queries.
++                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
++                    .map(|vk| super::layout::logical_button(vk, swapped))
++                    .collect()
++            } else {
++                Vec::new()
++            };
++            PcMouse {
++                dx,
++                dy,
++                wheel,
++                buttons,
++                away: !ours,
++            }
++        }
++
+         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+             let speeds = XINPUT_VIBRATION {
+                 wLeftMotorSpeed: low,
+@@ -1669,6 +1940,11 @@ mod tests {
+         pads: [Option<PadState>; PADS],
+         keys: Vec<KeyState>,
+         rumble: Vec<(usize, u16, u16)>,
++        /// The `PLUTO_CONTROLS` mouse, read by `Source::mouse`.
++        mouse: Mouse,
++        /// The raw mouse of the `pc_controls` path, distinct from the
++        /// `PLUTO_CONTROLS` mouse read by `Source::mouse`.
++        pc_mouse: PcMouse,
+     }
+ 
+     struct Fake(Arc<Mutex<FakeHost>>);
+@@ -1683,6 +1959,12 @@ mod tests {
+         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+             self.0.lock().unwrap().rumble.push((slot, low, high));
+         }
++        fn mouse(&mut self, _c: &Controls) -> Mouse {
++            std::mem::take(&mut self.0.lock().unwrap().mouse)
++        }
++        fn pc_mouse(&mut self) -> PcMouse {
++            std::mem::take(&mut self.0.lock().unwrap().pc_mouse)
++        }
+     }
+ 
+     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+@@ -1696,6 +1978,26 @@ mod tests {
+         (hub, host)
+     }
+ 
++    /// A hub with the keyboard and mouse's stand-in pad ([`pc_controls`]).
++    fn fake_pc(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
++        let host = Arc::new(Mutex::new(FakeHost::default()));
++        let hub = Hub::new_pc(
++            Box::new(Fake(Arc::clone(&host))),
++            one_pad,
++            Some(Layout::default()),
++        );
++        hub.poll();
++        (hub, host)
++    }
++
++    /// The newest reading of the stand-in pad.
++    fn stand_in(hub: &Hub) -> PadState {
++        match &hub.state().slots[FALLBACK].history.back().unwrap().value {
++            Value::Pad(p) => *p,
++            Value::Keys(_) => unreachable!(),
++        }
++    }
++
+     fn key(virtual_key: u8) -> KeyState {
+         KeyState {
+             scan_code: u32::from(virtual_key) + 0x100,
+@@ -2088,4 +2390,256 @@ mod tests {
+         rumble(device, std::ptr::null());
+         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+     }
++
++    /// Without the switch the hub has no keyboard and mouse pad: the raw
++    /// mouse is never asked, and the `PLUTO_CONTROLS` path is unchanged.
++    #[test]
++    fn the_switch_unset_keeps_the_keyboard_table() {
++        let (hub, host) = fake_with(true);
++        assert!(hub.pc.is_none());
++        let keys = vec![key(b'W'), key(b'L'), key(b'Z')];
++        let mouse = Mouse {
++            buttons: vec![0x02],
++            ..Default::default()
++        };
++        let pc = PcMouse {
++            dx: 50,
++            dy: -50,
++            wheel: 1,
++            buttons: vec![0x01],
++            away: false,
++        };
++        {
++            let mut host = host.lock().unwrap();
++            host.keys = keys.clone();
++            host.mouse = mouse.clone();
++            host.pc_mouse = pc.clone();
++        }
++        hub.poll();
++        assert_eq!(stand_in(hub), fallback_with(&keys, &mouse, &Controls::default()));
++        assert_eq!(host.lock().unwrap().pc_mouse, pc, "the raw mouse was not read");
++    }
++
++    #[test]
++    fn pc_controls_add_the_mouse_to_the_stand_in_pad() {
++        let (hub, host) = fake_pc(true);
++        assert!(hub.pc.is_some());
++        // Left click and movement right: right trigger, camera right.
++        host.lock().unwrap().pc_mouse = PcMouse {
++            dx: 100,
++            buttons: vec![0x01],
++            ..Default::default()
++        };
++        hub.poll();
++        let pad = stand_in(hub);
++        assert_eq!((pad.right_trigger, pad.left_trigger), (1.0, 0.0));
++        assert!(pad.right_x > 0.2, "{pad:?}");
++        // Right click: left trigger.
++        host.lock().unwrap().pc_mouse = PcMouse {
++            buttons: vec![0x02],
++            ..Default::default()
++        };
++        hub.poll();
++        assert_eq!(stand_in(hub).left_trigger, 1.0);
++        // The keys of the keyboard table, as without the switch.
++        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
++        host.lock().unwrap().keys = keys.clone();
++        for _ in 0..40 {
++            hub.poll();
++        }
++        assert_eq!(stand_in(hub), fallback(&keys));
++        // The keyboard device still sees the keys.
++        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
++        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
++        assert_eq!(count(r), 4);
++        release(r);
++    }
++
++    #[test]
++    fn pc_controls_merge_a_host_pad_as_without_them() {
++        let (hub, host) = fake_pc(true);
++        let keys = vec![key(b'D'), key(b'Z')];
++        let pad = PadState {
++            buttons: A,
++            left_y: -0.5,
++            left_x: -0.2,
++            ..Default::default()
++        };
++        {
++            let mut host = host.lock().unwrap();
++            host.keys = keys.clone();
++            host.pads[2] = Some(pad);
++        }
++        hub.poll();
++        assert_eq!(stand_in(hub), merged(fallback(&keys), pad));
++    }
++
++    #[test]
++    fn pc_controls_without_one_pad_keep_the_stand_in_while_no_pad_is_there() {
++        let (hub, host) = fake_pc(false);
++        assert!(hub.state().slots[FALLBACK].connected);
++        host.lock().unwrap().pads[0] = Some(PadState::default());
++        hub.poll();
++        assert!(!hub.state().slots[FALLBACK].connected);
++        host.lock().unwrap().pads[0] = None;
++        host.lock().unwrap().pc_mouse = PcMouse {
++            buttons: vec![0x01],
++            ..Default::default()
++        };
++        hub.poll();
++        assert!(hub.state().slots[FALLBACK].connected);
++        assert_eq!(stand_in(hub).right_trigger, 1.0);
++    }
++
++    /// An emptied or cut short input.ini (a failed write leaves one) keeps
++    /// every built-in key it does not name.
++    #[test]
++    fn an_empty_or_short_input_ini_keeps_the_built_in_keys() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = dir.path().join("storage");
++        let file = dir.path().join("input.ini");
++        std::fs::write(&file, "").unwrap();
++        assert_eq!(layout_for(&storage), (Layout::default(), None));
++        std::fs::write(&file, "[mouse]\nsensitivity = 2.0\n").unwrap();
++        let (layout, problem) = layout_for(&storage);
++        assert_eq!(problem, None);
++        let keys: Vec<Code> = [b'W', b'C', b'I', 0x0D].map(Code::from).to_vec();
++        assert_eq!(
++            layout.pad(&keys, (0.0, 0.0)),
++            Layout::default().pad(&keys, (0.0, 0.0))
++        );
++        assert_eq!(layout.pad(&[0x01], (0.0, 0.0)).right_trigger, 1.0);
++    }
++
++    fn wheel_layout() -> Layout {
++        Layout::parse(&layout::DEFAULT.replace("LB = Q", "LB = Q, WheelUp")).0
++    }
++
++    /// Notches still queued when the mouse stops being the title's are
++    /// dropped: nothing stays pressed for it in the background.
++    #[test]
++    fn queued_wheel_notches_stop_when_the_mouse_goes_away() {
++        let mut pc = KeyboardMouse::new(wheel_layout());
++        let ms = |m: u64| m * 1000;
++        let lb = |pad: PadState| pad.buttons & LEFT_SHOULDER != 0;
++        let notches = PcMouse {
++            wheel: 8,
++            ..Default::default()
++        };
++        assert!(lb(pc.pad(&[], &notches, ms(0))));
++        let away = PcMouse {
++            away: true,
++            ..Default::default()
++        };
++        assert!(!lb(pc.pad(&[], &away, ms(20))));
++        for t in (40..3000).step_by(20) {
++            assert!(
++                !lb(pc.pad(&[], &PcMouse::default(), ms(t))),
++                "pressed at {t} ms"
++            );
++        }
++        // Without going away the queue plays out as before.
++        let mut pc = KeyboardMouse::new(wheel_layout());
++        assert!(lb(pc.pad(&[], &notches, ms(0))));
++        let presses = (20..3000)
++            .step_by(20)
++            .map(|t| lb(pc.pad(&[], &PcMouse::default(), ms(t))))
++            .collect::<Vec<_>>()
++            .windows(2)
++            .filter(|w| !w[0] && w[1])
++            .count();
++        assert_eq!(presses, 7);
++    }
++
++    /// The click that takes the mouse back (or brings the window to the
++    /// front) is not a trigger pull; the next click is.
++    #[test]
++    fn the_click_that_takes_the_mouse_back_pulls_no_trigger() {
++        let mut pc = KeyboardMouse::new(Layout::default());
++        let at = |buttons: Vec<u8>, away: bool| PcMouse {
++            buttons,
++            away,
++            ..Default::default()
++        };
++        assert_eq!(pc.pad(&[], &at(vec![0x01], false), 0).right_trigger, 1.0);
++        assert_eq!(pc.pad(&[], &at(vec![], true), 8_000).right_trigger, 0.0);
++        // Back, with the click still down: held through, then let go.
++        for t in [16_000, 24_000, 32_000] {
++            let pad = pc.pad(&[], &at(vec![0x01, 0x02], false), t);
++            assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 0.0), "{t}");
++        }
++        assert_eq!(
++            pc.pad(&[], &at(vec![0x02], false), 40_000).left_trigger,
++            0.0
++        );
++        assert_eq!(pc.pad(&[], &at(vec![], false), 48_000).left_trigger, 0.0);
++        let pad = pc.pad(&[], &at(vec![0x01, 0x02], false), 56_000);
++        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
++        // Keys are never held back: C pulls the trigger even then.
++        pc.pad(&[], &at(vec![], true), 64_000);
++        let pad = pc.pad(&[key(b'C')], &at(vec![0x01], false), 72_000);
++        assert_eq!(pad.right_trigger, 1.0);
++    }
++
++    #[test]
++    fn a_missing_input_ini_is_written_with_the_built_in_layout() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = dir.path().join("storage");
++        let (layout, problem) = layout_for(&storage);
++        assert_eq!((layout, problem), (Layout::default(), None));
++        let file = dir.path().join("input.ini");
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), layout::DEFAULT);
++        assert!(!dir.path().join("input.ini.new").exists());
++        // Read back as it was written.
++        assert_eq!(layout_for(&storage), (Layout::default(), None));
++    }
++
++    #[test]
++    fn input_ini_rebinds_keys() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = dir.path().join("storage");
++        let text = layout::DEFAULT.replace("RT = C, Mouse1", "RT = Space");
++        std::fs::write(dir.path().join("input.ini"), &text).unwrap();
++        let (layout, problem) = layout_for(&storage);
++        assert_eq!(problem, None);
++        assert_eq!(layout.pad(&[0x20], (0.0, 0.0)).right_trigger, 1.0);
++        assert_eq!(layout.pad(&[0x01], (0.0, 0.0)).right_trigger, 0.0);
++    }
++
++    #[test]
++    fn a_bad_or_unreadable_input_ini_gives_the_built_in_layout_and_stays() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = dir.path().join("storage");
++        let file = dir.path().join("input.ini");
++        let bad = "[foot]\nRT = Space\nLT = Nope\nWho = Q\n";
++        std::fs::write(&file, bad).unwrap();
++        let (layout, problem) = layout_for(&storage);
++        assert_eq!(layout, Layout::default());
++        let problem = problem.unwrap();
++        assert!(
++            problem.contains("2 line(s)") && problem.contains("line 3"),
++            "{problem}"
++        );
++        assert!(
++            !problem.contains(&*dir.path().to_string_lossy()),
++            "no path: {problem}"
++        );
++        assert_eq!(
++            std::fs::read_to_string(&file).unwrap(),
++            bad,
++            "never overwritten"
++        );
++        // Not text.
++        std::fs::write(&file, [0xFF, 0xFE, 0x00]).unwrap();
++        let (layout, problem) = layout_for(&storage);
++        assert_eq!(layout, Layout::default());
++        assert!(problem.unwrap().contains("not readable"));
++        assert_eq!(std::fs::read(&file).unwrap(), [0xFF, 0xFE, 0x00]);
++    }
++
++    #[test]
++    fn no_title_data_folder_reads_and_writes_nothing() {
++        assert_eq!(layout_for(Path::new("")), (Layout::default(), None));
++        assert!(!Path::new("input.ini").exists());
++    }
+ }
+diff --git a/crates/pluto-hle/src/modules/gameinput/layout.rs b/crates/pluto-hle/src/modules/gameinput/layout.rs
+new file mode 100644
+index 0000000..915aea3
+--- /dev/null
++++ b/crates/pluto-hle/src/modules/gameinput/layout.rs
+@@ -0,0 +1,916 @@
++//! Keyboard and mouse on the stand-in pad (`PLUTO_PC_CONTROLS=1`): a layout
++//! file says which keys and mouse buttons press which pad input, and the
++//! mouse moves the right stick together with the keys bound to it. The
++//! built-in layout ([`DEFAULT`]) is the stand-in pad's own keyboard table
++//! (`FALLBACK_BUTTONS`, Z and C on the triggers, W A S D and I J K L on the
++//! sticks) with the two mouse buttons added to the triggers.
++//!
++//! Adapted from makita-vi's Makita Launcher (razda-controls.patch, commit
++//! a5829c6), GPL-3.0-or-later; changes are listed in the commit that added
++//! this file.
++
++use std::time::Duration;
++
++use super::{
++    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
++    RIGHT_STICK, UP, VIEW, X, Y,
++};
++
++/// Input codes: Windows virtual keys (mouse buttons are 0x01, 0x02, 0x04,
++/// 0x05, 0x06), and the wheel above them.
++pub(super) type Code = u16;
++pub(super) const WHEEL_UP: Code = 0x100;
++pub(super) const WHEEL_DOWN: Code = 0x101;
++/// Mouse button virtual keys.
++#[cfg_attr(not(windows), allow(dead_code))]
++pub(super) const MOUSE_BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
++/// The key that frees the cursor when a file names none.
++const F1: Code = 0x70;
++
++/// What a key does on the pad.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Target {
++    Button(u32),
++    LeftTrigger,
++    RightTrigger,
++    /// Stick (false left, true right) and direction: 0 up, 1 down, 2 left, 3 right.
++    Stick(bool, u8),
++    /// Holds the left stick at half way.
++    Walk,
++}
++
++const TARGETS: [(&str, Target); 27] = [
++    ("A", Target::Button(A)),
++    ("B", Target::Button(B)),
++    ("X", Target::Button(X)),
++    ("Y", Target::Button(Y)),
++    ("LB", Target::Button(LEFT_SHOULDER)),
++    ("RB", Target::Button(RIGHT_SHOULDER)),
++    ("LT", Target::LeftTrigger),
++    ("RT", Target::RightTrigger),
++    ("LS", Target::Button(LEFT_STICK)),
++    ("RS", Target::Button(RIGHT_STICK)),
++    ("Up", Target::Button(UP)),
++    ("Down", Target::Button(DOWN)),
++    ("Left", Target::Button(LEFT)),
++    ("Right", Target::Button(RIGHT)),
++    ("Menu", Target::Button(MENU)),
++    ("View", Target::Button(VIEW)),
++    ("LeftUp", Target::Stick(false, 0)),
++    ("LeftDown", Target::Stick(false, 1)),
++    ("LeftLeft", Target::Stick(false, 2)),
++    ("LeftRight", Target::Stick(false, 3)),
++    ("RightUp", Target::Stick(true, 0)),
++    ("RightDown", Target::Stick(true, 1)),
++    ("RightLeft", Target::Stick(true, 2)),
++    ("RightRight", Target::Stick(true, 3)),
++    ("Walk", Target::Walk),
++    // Common spellings.
++    ("Start", Target::Button(MENU)),
++    ("Back", Target::Button(VIEW)),
++];
++
++/// Key names (case does not matter) and their virtual keys.
++const KEYS: &[(&str, Code)] = &[
++    ("Mouse1", 0x01),
++    ("Mouse2", 0x02),
++    ("Mouse3", 0x04),
++    ("Mouse4", 0x05),
++    ("Mouse5", 0x06),
++    ("WheelUp", WHEEL_UP),
++    ("WheelDown", WHEEL_DOWN),
++    ("Backspace", 0x08),
++    ("Tab", 0x09),
++    ("Enter", 0x0D),
++    ("Pause", 0x13),
++    ("CapsLock", 0x14),
++    ("Esc", 0x1B),
++    ("Escape", 0x1B),
++    ("Space", 0x20),
++    ("PageUp", 0x21),
++    ("PageDown", 0x22),
++    ("End", 0x23),
++    ("Home", 0x24),
++    ("Left", 0x25),
++    ("Up", 0x26),
++    ("Right", 0x27),
++    ("Down", 0x28),
++    ("Insert", 0x2D),
++    ("Delete", 0x2E),
++    ("Num0", 0x60),
++    ("Num1", 0x61),
++    ("Num2", 0x62),
++    ("Num3", 0x63),
++    ("Num4", 0x64),
++    ("Num5", 0x65),
++    ("Num6", 0x66),
++    ("Num7", 0x67),
++    ("Num8", 0x68),
++    ("Num9", 0x69),
++    ("NumMul", 0x6A),
++    ("NumAdd", 0x6B),
++    ("NumSub", 0x6D),
++    ("NumDecimal", 0x6E),
++    ("NumDiv", 0x6F),
++    ("LShift", 0xA0),
++    ("RShift", 0xA1),
++    ("LCtrl", 0xA2),
++    ("RCtrl", 0xA3),
++    ("LAlt", 0xA4),
++    ("RAlt", 0xA5),
++    ("Semicolon", 0xBA),
++    ("Equals", 0xBB),
++    ("Comma", 0xBC),
++    ("Minus", 0xBD),
++    ("Period", 0xBE),
++    ("Slash", 0xBF),
++    ("Grave", 0xC0),
++    ("LBracket", 0xDB),
++    ("Backslash", 0xDC),
++    ("RBracket", 0xDD),
++    ("Quote", 0xDE),
++];
++
++pub(super) fn key_code(name: &str) -> Option<Code> {
++    let name = name.trim();
++    let bytes = name.as_bytes();
++    if bytes.len() == 1 && bytes[0].is_ascii_alphanumeric() {
++        return Some(Code::from(bytes[0].to_ascii_uppercase()));
++    }
++    if let Some(n) = name
++        .strip_prefix(['F', 'f'])
++        .and_then(|n| n.parse::<u16>().ok())
++        .filter(|n| (1..=24).contains(n))
++    {
++        return Some(0x6F + n);
++    }
++    KEYS.iter()
++        .find(|(k, _)| k.eq_ignore_ascii_case(name))
++        .map(|&(_, code)| code)
++}
++
++/// A code's name in the layout file.
++#[cfg_attr(not(windows), allow(dead_code))]
++pub(super) fn key_name(code: Code) -> &'static str {
++    const F: [&str; 24] = [
++        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14",
++        "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
++    ];
++    const CHARS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
++    match code {
++        0x70..=0x87 => F[usize::from(code - 0x70)],
++        0x30..=0x39 => &CHARS[usize::from(code - 0x30)..][..1],
++        0x41..=0x5A => &CHARS[usize::from(code - 0x41 + 10)..][..1],
++        _ => KEYS
++            .iter()
++            .find(|&&(_, c)| c == code)
++            .map_or("?", |&(n, _)| n),
++    }
++}
++
++/// Whether a key-down message's `wparam` and `lparam` are the key `code`.
++/// Key messages carry Shift, Ctrl and Alt without their side (0x10 to
++/// 0x12, never 0xA0 to 0xA5); the scan code tells the two Shifts apart and
++/// the extended-key bit the two Ctrls and Alts.
++#[cfg_attr(not(windows), allow(dead_code))]
++pub(super) fn is_key_message(code: Code, wparam: usize, lparam: isize) -> bool {
++    let scan = (lparam >> 16) & 0xFF;
++    let extended = lparam & (1 << 24) != 0;
++    match code {
++        0xA0 => wparam == 0x10 && scan != 0x36,
++        0xA1 => wparam == 0x10 && scan == 0x36,
++        0xA2 => wparam == 0x11 && !extended,
++        0xA3 => wparam == 0x11 && extended,
++        0xA4 => wparam == 0x12 && !extended,
++        0xA5 => wparam == 0x12 && extended,
++        _ => usize::from(code) == wparam,
++    }
++}
++
++/// The mouse button `vk` (read from the physical buttons) as the user means
++/// it, with the system's primary and secondary buttons `swapped` or not.
++#[cfg_attr(not(windows), allow(dead_code))]
++pub(super) fn logical_button(vk: u8, swapped: bool) -> u8 {
++    match (vk, swapped) {
++        (0x01, true) => 0x02,
++        (0x02, true) => 0x01,
++        _ => vk,
++    }
++}
++
++fn target(name: &str) -> Option<Target> {
++    TARGETS
++        .iter()
++        .find(|(t, _)| t.eq_ignore_ascii_case(name.trim()))
++        .map(|&(_, t)| t)
++}
++
++/// The built-in layout, and the text written to `input.ini` when there is
++/// none, for the user to edit.
++pub(super) const DEFAULT: &str = r#"# Keyboard and mouse on the pad the title sees (PLUTO_PC_CONTROLS=1).
++# Edit, save, and start the title again. One line per pad input:
++#     <pad input> = <key>, <key>, ...
++# An empty right side unbinds it; a pad input or setting the file leaves out
++# keeps its built-in keys or value. A line that is not understood makes the
++# whole file count as missing: the built-in layout is used and the log says
++# which line. Delete this file to get the built-in layout back.
++#
++# Pad inputs: A B X Y LB RB LT RT LS RS (stick clicks) Up Down Left Right
++#   (d-pad) Menu View, LeftUp LeftDown LeftLeft LeftRight (left stick),
++#   RightUp RightDown RightLeft RightRight (right stick; the mouse moves it
++#   too), Walk (the left stick only half way).
++# Keys: A-Z 0-9 F1-F24 Esc Tab Enter Space Backspace CapsLock LShift RShift
++#   LCtrl RCtrl LAlt RAlt Up Down Left Right Insert Delete Home End PageUp
++#   PageDown Num0-Num9 NumAdd NumSub NumMul NumDiv NumDecimal Minus Equals
++#   LBracket RBracket Semicolon Quote Comma Period Slash Backslash Grave,
++#   Mouse1 (left) Mouse2 (right) Mouse3 (middle) Mouse4 Mouse5 WheelUp WheelDown.
++#
++# A gamepad works at the same time; the two are merged.
++
++[foot]
++LeftUp = W
++LeftDown = S
++LeftLeft = A
++LeftRight = D
++RightUp = I
++RightDown = K
++RightLeft = J
++RightRight = L
++LT = Z, Mouse2
++RT = C, Mouse1
++A = Enter
++B = Backspace
++X = X
++Y = Y
++LB = Q
++RB = E
++LS = F
++RS = H
++Up = Up
++Down = Down
++Left = Left
++Right = Right
++Menu = Esc
++View = Tab
++Walk =
++
++[mouse]
++# 1.0: the right stick is fully over at 1200 mouse counts a second.
++sensitivity = 1.0
++invert_y = false
++# Where the title's own stick dead zone ends: the smallest movement starts here.
++deadzone = 0.2
++# Higher is smoother and slower to stop.
++smoothing_ms = 35
++# 1 is linear; above 1 small movements are finer.
++curve = 1.0
++# Hide and hold the cursor in the window while it has focus.
++capture = true
++
++[options]
++# Frees the cursor (and takes it back); a keyboard key, not a mouse button
++# or the wheel. With capture on there is always one: F1 when this is empty.
++release_mouse = F1
++# How long one wheel notch holds its pad input.
++wheel_pulse_ms = 150
++"#;
++
++#[derive(Clone, Debug, PartialEq)]
++pub(super) struct MouseSettings {
++    pub sensitivity: f32,
++    pub invert_y: bool,
++    pub deadzone: f32,
++    pub smoothing: Duration,
++    pub curve: f32,
++    pub capture: bool,
++}
++
++impl Default for MouseSettings {
++    fn default() -> Self {
++        MouseSettings {
++            sensitivity: 1.0,
++            invert_y: false,
++            deadzone: 0.2,
++            smoothing: Duration::from_millis(35),
++            curve: 1.0,
++            capture: true,
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub(super) struct Layout {
++    pub foot: Vec<(Target, Vec<Code>)>,
++    pub mouse: MouseSettings,
++    pub release_mouse: Option<Code>,
++    pub wheel_pulse: Duration,
++}
++
++impl Default for Layout {
++    fn default() -> Self {
++        Layout::parse(DEFAULT).0
++    }
++}
++
++impl Layout {
++    /// The layout in `text`, and a note for each line not understood (its
++    /// number and why, never its text: notes go to the log). What `text`
++    /// leaves out is the built-in layout's.
++    pub fn parse(text: &str) -> (Layout, Vec<String>) {
++        let built_in = Layout::parse_over(Vec::new(), DEFAULT).0.foot;
++        Layout::parse_over(built_in, text)
++    }
++
++    /// [`Layout::parse`] with `foot` as the bindings before the file's.
++    fn parse_over(foot: Vec<(Target, Vec<Code>)>, text: &str) -> (Layout, Vec<String>) {
++        let mut layout = Layout {
++            foot,
++            mouse: MouseSettings::default(),
++            release_mouse: None,
++            wheel_pulse: Duration::from_millis(150),
++        };
++        let mut notes = Vec::new();
++        let mut section = String::new();
++        for (number, line) in text.lines().enumerate() {
++            let line = line.split('#').next().unwrap_or("").trim();
++            if line.is_empty() {
++                continue;
++            }
++            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
++                section = name.trim().to_ascii_lowercase();
++                if !matches!(section.as_str(), "foot" | "mouse" | "options") {
++                    notes.push(format!("line {}: unknown section", number + 1));
++                }
++                continue;
++            }
++            let mut note = |what: &str| notes.push(format!("line {}: {what}", number + 1));
++            let Some((key, value)) = line.split_once('=') else {
++                note("no '='");
++                continue;
++            };
++            let (key, value) = (key.trim(), value.trim());
++            let flag = || match value.to_ascii_lowercase().as_str() {
++                "true" | "yes" | "on" | "1" => Some(true),
++                "false" | "no" | "off" | "0" => Some(false),
++                _ => None,
++            };
++            let number = || {
++                value
++                    .parse::<f32>()
++                    .ok()
++                    .filter(|v| v.is_finite() && *v >= 0.0)
++            };
++            let millis = |v: f32| Duration::from_micros((f64::from(v) * 1000.0).round() as u64);
++            match section.as_str() {
++                "foot" => {
++                    let Some(target) = target(key) else {
++                        note("unknown pad input");
++                        continue;
++                    };
++                    let mut codes = Vec::new();
++                    for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
++                        match key_code(name) {
++                            Some(code) => codes.push(code),
++                            None => note("unknown key"),
++                        }
++                    }
++                    match layout.foot.iter_mut().find(|(t, _)| *t == target) {
++                        Some((_, bound)) => *bound = codes,
++                        None => layout.foot.push((target, codes)),
++                    }
++                }
++                "mouse" => {
++                    let m = &mut layout.mouse;
++                    let ok = match key.to_ascii_lowercase().as_str() {
++                        "sensitivity" => number().map(|v| m.sensitivity = v),
++                        "invert_y" => flag().map(|v| m.invert_y = v),
++                        "deadzone" => number().filter(|v| *v < 1.0).map(|v| m.deadzone = v),
++                        "smoothing_ms" => number().map(|v| m.smoothing = millis(v)),
++                        "curve" => number().filter(|v| *v > 0.0).map(|v| m.curve = v),
++                        "capture" => flag().map(|v| m.capture = v),
++                        _ => None,
++                    };
++                    if ok.is_none() {
++                        note("not understood");
++                    }
++                }
++                "options" => {
++                    let ok = match key.to_ascii_lowercase().as_str() {
++                        "release_mouse" if value.is_empty() => {
++                            layout.release_mouse = None;
++                            Some(())
++                        }
++                        // Mouse buttons and the wheel never come as key-down messages.
++                        "release_mouse" => key_code(value)
++                            .filter(|c| (0x08..0x100).contains(c))
++                            .map(|c| layout.release_mouse = Some(c)),
++                        "wheel_pulse_ms" => number().map(|v| layout.wheel_pulse = millis(v)),
++                        _ => None,
++                    };
++                    if ok.is_none() {
++                        note("not understood");
++                    }
++                }
++                _ => note("outside a known section"),
++            }
++        }
++        // A held cursor can always be freed.
++        if layout.mouse.capture && layout.release_mouse.is_none() {
++            layout.release_mouse = Some(F1);
++        }
++        (layout, notes)
++    }
++
++    /// The codes bound to `target`.
++    fn codes(&self, target: Target) -> &[Code] {
++        self.foot
++            .iter()
++            .find(|(t, _)| *t == target)
++            .map_or(&[], |(_, c)| c.as_slice())
++    }
++
++    /// The pad that `held` keys (and wheel pulses) and the mouse's stick
++    /// make. Keys give full axes, diagonals included, as the keyboard table
++    /// does; on the right stick, keys and mouse join axis by axis, the one
++    /// pushed further counting (the rule of `merged`).
++    pub fn pad(&self, held: &[Code], mouse: (f32, f32)) -> PadState {
++        let on = |t: Target| self.codes(t).iter().any(|c| held.contains(c));
++        let axis = |t: Target| if on(t) { 1.0 } else { 0.0 };
++        let mut buttons = 0;
++        for &(_, t) in &TARGETS {
++            if let Target::Button(bit) = t
++                && on(t)
++            {
++                buttons |= bit;
++            }
++        }
++        let stick = |right: bool| {
++            let x = axis(Target::Stick(right, 3)) - axis(Target::Stick(right, 2));
++            let y = axis(Target::Stick(right, 0)) - axis(Target::Stick(right, 1));
++            (x, y)
++        };
++        let (mut lx, mut ly) = stick(false);
++        if on(Target::Walk) {
++            lx *= 0.5;
++            ly *= 0.5;
++        }
++        let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
++        let (kx, ky) = stick(true);
++        PadState {
++            buttons,
++            left_trigger: axis(Target::LeftTrigger),
++            right_trigger: axis(Target::RightTrigger),
++            left_x: lx,
++            left_y: ly,
++            right_x: further(kx, mouse.0),
++            right_y: further(ky, mouse.1),
++        }
++    }
++}
++
++/// Mouse movement as a stick: counts a second, smoothed, then scaled so the
++/// smallest movement already passes the title's dead zone.
++#[derive(Default)]
++pub(super) struct MouseStick {
++    /// Smoothed speed, counts a second (x right, y down).
++    speed: (f32, f32),
++}
++
++/// Counts a second that put the stick fully over at sensitivity 1.
++const FULL_SPEED: f32 = 1200.0;
++
++impl MouseStick {
++    pub fn update(
++        &mut self,
++        settings: &MouseSettings,
++        dx: i32,
++        dy: i32,
++        dt: Duration,
++    ) -> (f32, f32) {
++        let dt = dt.as_secs_f32().max(1e-4);
++        let blend = if settings.smoothing.is_zero() {
++            1.0
++        } else {
++            1.0 - (-dt / settings.smoothing.as_secs_f32()).exp()
++        };
++        let target = (dx as f32 / dt, dy as f32 / dt);
++        self.speed.0 += (target.0 - self.speed.0) * blend;
++        self.speed.1 += (target.1 - self.speed.1) * blend;
++        let full = FULL_SPEED / settings.sensitivity.max(0.01);
++        let (x, y) = (self.speed.0 / full, self.speed.1 / full);
++        let length = f32::hypot(x, y);
++        if length < 0.01 {
++            self.speed = if dx == 0 && dy == 0 {
++                (0.0, 0.0)
++            } else {
++                self.speed
++            };
++            return (0.0, 0.0);
++        }
++        let shaped = length.min(1.0).powf(settings.curve);
++        let out = settings.deadzone + (1.0 - settings.deadzone) * shaped;
++        let scale = out / length;
++        // Up on the stick is positive; the mouse's y grows downwards.
++        let y = if settings.invert_y { y } else { -y };
++        (x * scale, y * scale)
++    }
++}
++
++/// Wheel notches as presses of a fixed length, one after another with a gap,
++/// so a title that reads the pad a few times a second sees each.
++#[derive(Default)]
++pub(super) struct Wheel {
++    queue: i32,
++    /// The code held and until when (µs), then the gap's end.
++    holding: Option<(Code, u64)>,
++    gap_until: u64,
++}
++
++impl Wheel {
++    /// Adds `notches` (up positive) and returns the code held at `now` (µs).
++    pub fn update(&mut self, notches: i32, now: u64, pulse: Duration) -> Option<Code> {
++        // A turn the other way drops what is left of the last one.
++        if notches != 0 && self.queue.signum() == -notches.signum() {
++            self.queue = 0;
++        }
++        self.queue = (self.queue + notches).clamp(-8, 8);
++        let pulse = pulse.as_micros() as u64;
++        if let Some((code, until)) = self.holding {
++            if now < until {
++                return Some(code);
++            }
++            self.holding = None;
++            self.gap_until = until + pulse / 2;
++        }
++        if self.queue == 0 || now < self.gap_until {
++            return None;
++        }
++        let code = if self.queue > 0 { WHEEL_UP } else { WHEEL_DOWN };
++        self.queue -= self.queue.signum();
++        self.holding = Some((code, now + pulse));
++        Some(code)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{FALLBACK_BUTTONS, KeyState, fallback};
++    use super::*;
++
++    fn code(c: u8) -> Code {
++        Code::from(c)
++    }
++
++    /// The stand-in pad's keyboard table for these keys, as dev has it.
++    fn table(keys: &[u8]) -> PadState {
++        let keys: Vec<KeyState> = keys
++            .iter()
++            .map(|&virtual_key| KeyState {
++                virtual_key,
++                ..Default::default()
++            })
++            .collect();
++        fallback(&keys)
++    }
++
++    /// Every key the keyboard table uses: its buttons, the triggers, the sticks.
++    fn table_keys() -> Vec<u8> {
++        let mut keys: Vec<u8> = FALLBACK_BUTTONS.iter().map(|&(vk, _)| vk).collect();
++        keys.extend(*b"ZCWASDIJKL");
++        keys
++    }
++
++    #[test]
++    fn the_default_file_parses_without_notes() {
++        let (layout, notes) = Layout::parse(DEFAULT);
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.release_mouse, Some(F1));
++        assert_eq!(layout.mouse, MouseSettings::default());
++        assert_eq!(layout.wheel_pulse, Duration::from_millis(150));
++    }
++
++    /// Requirement: every key that works without the switch works the same
++    /// with it (and so do scripted keys, which arrive as keys).
++    #[test]
++    fn the_default_layout_is_the_keyboard_table() {
++        let layout = Layout::default();
++        let keys = table_keys();
++        assert_eq!(keys.len(), 24);
++        for &a in &keys {
++            assert_eq!(
++                layout.pad(&[code(a)], (0.0, 0.0)),
++                table(&[a]),
++                "key {a:#x}"
++            );
++            for &b in &keys {
++                assert_eq!(
++                    layout.pad(&[code(a), code(b)], (0.0, 0.0)),
++                    table(&[a, b]),
++                    "keys {a:#x} {b:#x}"
++                );
++            }
++        }
++        assert_eq!(
++            layout.pad(
++                &keys.iter().map(|&k| code(k)).collect::<Vec<_>>(),
++                (0.0, 0.0)
++            ),
++            table(&keys)
++        );
++    }
++
++    /// Requirement: left click and C pull the right trigger, right click and
++    /// Z the left one.
++    #[test]
++    fn mouse_buttons_pull_the_triggers_as_well_as_z_and_c() {
++        let layout = Layout::default();
++        let (mouse1, mouse2) = (0x01, 0x02);
++        for held in [vec![mouse2], vec![code(b'Z')], vec![mouse2, code(b'Z')]] {
++            let pad = layout.pad(&held, (0.0, 0.0));
++            assert_eq!(
++                (pad.left_trigger, pad.right_trigger),
++                (1.0, 0.0),
++                "{held:?}"
++            );
++        }
++        for held in [vec![mouse1], vec![code(b'C')], vec![mouse1, code(b'C')]] {
++            let pad = layout.pad(&held, (0.0, 0.0));
++            assert_eq!(
++                (pad.left_trigger, pad.right_trigger),
++                (0.0, 1.0),
++                "{held:?}"
++            );
++        }
++        let both = layout.pad(&[mouse1, mouse2], (0.0, 0.0));
++        assert_eq!((both.left_trigger, both.right_trigger), (1.0, 1.0));
++        assert_eq!(both.buttons, 0);
++    }
++
++    /// Requirement: I J K L still move the camera, and the mouse moves it
++    /// too, at the same time.
++    #[test]
++    fn keys_and_mouse_move_the_camera_together() {
++        let layout = Layout::default();
++        let i_j_k_l = [
++            (b'I', (0.0, 1.0)),
++            (b'K', (0.0, -1.0)),
++            (b'J', (-1.0, 0.0)),
++            (b'L', (1.0, 0.0)),
++        ];
++        for (key, stick) in i_j_k_l {
++            let pad = layout.pad(&[code(key)], (0.0, 0.0));
++            assert_eq!((pad.right_x, pad.right_y), stick);
++        }
++        // The mouse alone.
++        let pad = layout.pad(&[], (0.4, -0.3));
++        assert_eq!((pad.right_x, pad.right_y), (0.4, -0.3));
++        // L held, mouse up: the key's x and the mouse's y.
++        let pad = layout.pad(&[code(b'L')], (0.1, 0.6));
++        assert_eq!((pad.right_x, pad.right_y), (1.0, 0.6));
++        // Opposite ways: the one pushed further.
++        let pad = layout.pad(&[code(b'J')], (0.5, 0.0));
++        assert_eq!(pad.right_x, -1.0);
++        // The left stick never takes the mouse.
++        assert_eq!(layout.pad(&[], (0.4, 0.4)).left_x, 0.0);
++    }
++
++    #[test]
++    fn diagonals_are_not_shortened() {
++        let layout = Layout::default();
++        let pad = layout.pad(
++            &[code(b'W'), code(b'D'), code(b'I'), code(b'L')],
++            (0.0, 0.0),
++        );
++        assert_eq!(
++            (pad.left_x, pad.left_y, pad.right_x, pad.right_y),
++            (1.0, 1.0, 1.0, 1.0)
++        );
++    }
++
++    #[test]
++    fn no_default_key_beyond_the_keyboard_table() {
++        let layout = Layout::default();
++        let table = table_keys();
++        let others = (0x01..=0xFE_u16)
++            .chain([WHEEL_UP, WHEEL_DOWN])
++            .filter(|&c| !matches!(c, 0x01 | 0x02))
++            .filter(|&c| u8::try_from(c).is_err() || !table.contains(&(c as u8)));
++        for c in others {
++            assert_eq!(
++                layout.pad(&[c], (0.0, 0.0)),
++                PadState::default(),
++                "code {c:#x}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_key_can_be_rebound() {
++        let text = DEFAULT
++            .replace("RT = C, Mouse1", "RT = Space")
++            .replace("A = Enter", "A = Enter, G");
++        let (layout, notes) = Layout::parse(&text);
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.pad(&[0x20], (0.0, 0.0)).right_trigger, 1.0);
++        assert_eq!(layout.pad(&[0x01], (0.0, 0.0)).right_trigger, 0.0);
++        assert_eq!(layout.pad(&[code(b'C')], (0.0, 0.0)), PadState::default());
++        assert_eq!(layout.pad(&[code(b'G')], (0.0, 0.0)).buttons, A);
++        // An empty right side unbinds.
++        let (layout, _) = Layout::parse(&DEFAULT.replace("LT = Z, Mouse2", "LT ="));
++        assert_eq!(
++            layout.pad(&[code(b'Z'), 0x02], (0.0, 0.0)).left_trigger,
++            0.0
++        );
++        // Walk, bound, halves the left stick.
++        let (layout, _) = Layout::parse(&DEFAULT.replace("Walk =", "Walk = LAlt"));
++        assert_eq!(layout.pad(&[code(b'W'), 0xA4], (0.0, 0.0)).left_y, 0.5);
++    }
++
++    #[test]
++    fn bad_lines_are_noted() {
++        let (_, notes) = Layout::parse(
++            "[foot]\nA = Space, Nope\nZZ = Q\nno equals\n[mouse]\nsensitivity = fast\n\
++             [vehicle]\nRT = W\n[options]\nrelease_mouse = Nope\n",
++        );
++        assert_eq!(notes.len(), 7, "{notes:?}");
++        assert!(notes[0].starts_with("line 2:"), "{notes:?}");
++        let (_, notes) = Layout::parse("A = Enter\n");
++        assert_eq!(notes.len(), 1, "a line before any section: {notes:?}");
++    }
++
++    #[test]
++    fn a_layout_without_a_release_key_gets_f1() {
++        let (layout, notes) =
++            Layout::parse(&DEFAULT.replace("release_mouse = F1", "release_mouse ="));
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.release_mouse, Some(F1));
++        let (layout, _) = Layout::parse("[foot]\nA = Enter\n");
++        assert_eq!(layout.release_mouse, Some(F1));
++        // Another key is kept; without the hold none is needed.
++        let (layout, _) = Layout::parse("[options]\nrelease_mouse = F8\n");
++        assert_eq!(layout.release_mouse, key_code("F8"));
++        let (layout, _) = Layout::parse("[mouse]\ncapture = false\n");
++        assert_eq!(layout.release_mouse, None);
++    }
++
++    #[test]
++    fn the_mouse_moves_the_stick_past_the_dead_zone_and_stops() {
++        let settings = MouseSettings {
++            smoothing: Duration::ZERO,
++            ..Default::default()
++        };
++        let mut stick = MouseStick::default();
++        let tick = Duration::from_millis(10);
++        // 3 counts in 10 ms = 300/s, a quarter of full speed.
++        let (x, y) = stick.update(&settings, 3, 0, tick);
++        assert!((x - (0.2 + 0.8 * 0.25)).abs() < 1e-4 && y == 0.0, "{x} {y}");
++        // Mouse down is stick down; far too fast is fully over.
++        let (_, y) = stick.update(&settings, 0, 1000, tick);
++        assert!((y + 1.0).abs() < 1e-5, "{y}");
++        assert_eq!(stick.update(&settings, 0, 0, tick), (0.0, 0.0));
++        // Smoothed, it eases out over a few polls but does stop.
++        let mut smooth = MouseStick::default();
++        let settings = MouseSettings::default();
++        assert!(smooth.update(&settings, 12, 0, tick).0 > 0.2);
++        let mut last = 1.0;
++        for _ in 0..40 {
++            last = smooth.update(&settings, 0, 0, tick).0;
++        }
++        assert_eq!(last, 0.0);
++    }
++
++    #[test]
++    fn wheel_notches_become_separate_presses() {
++        let mut wheel = Wheel::default();
++        let pulse = Duration::from_millis(100);
++        let ms = |m: u64| m * 1000;
++        assert_eq!(wheel.update(2, ms(0), pulse), Some(WHEEL_UP));
++        assert_eq!(wheel.update(0, ms(90), pulse), Some(WHEEL_UP));
++        assert_eq!(wheel.update(0, ms(110), pulse), None);
++        assert_eq!(wheel.update(0, ms(160), pulse), Some(WHEEL_UP));
++        assert_eq!(wheel.update(0, ms(270), pulse), None);
++        assert_eq!(wheel.update(0, ms(400), pulse), None);
++        assert_eq!(wheel.update(-1, ms(500), pulse), Some(WHEEL_DOWN));
++    }
++
++    /// A file only changes what it names: one cut short, emptied or trimmed
++    /// to the lines the user changed keeps every other built-in key.
++    #[test]
++    fn a_file_that_leaves_lines_out_keeps_the_built_in_keys() {
++        let (layout, notes) = Layout::parse("");
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout, Layout::default());
++        let (layout, notes) = Layout::parse("[mouse]\nsensitivity = 2.0\n");
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.mouse.sensitivity, 2.0);
++        assert_eq!(layout.foot, Layout::default().foot);
++        let (layout, _) = Layout::parse("[foot]\nRT = Space\n");
++        assert_eq!(layout.pad(&[0x20], (0.0, 0.0)).right_trigger, 1.0);
++        assert_eq!(layout.pad(&[code(b'C')], (0.0, 0.0)).right_trigger, 0.0);
++        assert_eq!(layout.pad(&[0x02], (0.0, 0.0)).left_trigger, 1.0);
++        assert_eq!(layout.pad(&[code(b'W')], (0.0, 0.0)).left_y, 1.0);
++        // Every prefix of the default file that ends at a line break.
++        for (end, _) in DEFAULT.match_indices('\n') {
++            let (layout, notes) = Layout::parse(&DEFAULT[..=end]);
++            assert!(notes.is_empty(), "{notes:?}");
++            assert_eq!(layout.foot, Layout::default().foot, "cut at {end}");
++        }
++    }
++
++    /// Notes reach the log, and logs reach bug reports: line numbers and
++    /// reasons only, never what the file says.
++    #[test]
++    fn notes_carry_no_text_from_the_file() {
++        let (_, notes) = Layout::parse(
++            "[foot]\nA = Space, Secret1\nSecret2 = Q\nSecret3\n[Secret4]\n\
++             [mouse]\nsensitivity = Secret5\n",
++        );
++        assert_eq!(notes.len(), 5, "{notes:?}");
++        for note in &notes {
++            assert!(!note.contains("Secret"), "{note}");
++            assert!(note.starts_with("line "), "{note}");
++        }
++    }
++
++    /// The release key arrives as a key-down message, which a mouse button
++    /// or the wheel never is: such a file is not understood.
++    #[test]
++    fn the_release_key_must_be_a_keyboard_key() {
++        for name in [
++            "Mouse1",
++            "Mouse2",
++            "Mouse3",
++            "Mouse4",
++            "Mouse5",
++            "WheelUp",
++            "WheelDown",
++        ] {
++            let text = DEFAULT.replace("release_mouse = F1", &format!("release_mouse = {name}"));
++            let (_, notes) = Layout::parse(&text);
++            assert_eq!(notes.len(), 1, "{name}: {notes:?}");
++        }
++        let (layout, notes) = Layout::parse(&DEFAULT.replace("= F1", "= LShift"));
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.release_mouse, key_code("LShift"));
++    }
++
++    /// Key-down messages carry Shift, Ctrl and Alt without their side: the
++    /// scan code (Shift) or the extended-key bit (Ctrl, Alt) tells it.
++    #[test]
++    fn left_and_right_modifiers_are_told_apart_in_key_messages() {
++        let message =
++            |scan: isize, extended: bool| (scan << 16) | if extended { 1 << 24 } else { 0 };
++        let (shift, ctrl, alt) = (0x10, 0x11, 0x12);
++        let cases = [
++            ("LShift", shift, message(0x2A, false), true),
++            ("LShift", shift, message(0x36, false), false),
++            ("RShift", shift, message(0x36, false), true),
++            ("RShift", shift, message(0x2A, false), false),
++            ("LCtrl", ctrl, message(0x1D, false), true),
++            ("LCtrl", ctrl, message(0x1D, true), false),
++            ("RCtrl", ctrl, message(0x1D, true), true),
++            ("RCtrl", ctrl, message(0x1D, false), false),
++            ("LAlt", alt, message(0x38, false), true),
++            ("LAlt", alt, message(0x38, true), false),
++            ("RAlt", alt, message(0x38, true), true),
++            ("RAlt", alt, message(0x38, false), false),
++            ("F1", 0x70, message(0x3B, false), true),
++            ("F1", 0x71, message(0x3C, false), false),
++            ("Q", usize::from(b'Q'), message(0x10, false), true),
++            ("LShift", 0xA0, message(0x2A, false), false),
++        ];
++        for (name, wparam, lparam, want) in cases {
++            let code = key_code(name).unwrap();
++            assert_eq!(
++                is_key_message(code, wparam, lparam),
++                want,
++                "{name} vs {wparam:#x} {lparam:#x}"
++            );
++        }
++    }
++
++    /// With the system's buttons swapped, the physical right button is the
++    /// user's left click (Mouse1).
++    #[test]
++    fn swapped_mouse_buttons_follow_the_system_setting() {
++        assert_eq!(logical_button(0x01, false), 0x01);
++        assert_eq!(logical_button(0x02, false), 0x02);
++        assert_eq!(logical_button(0x01, true), 0x02);
++        assert_eq!(logical_button(0x02, true), 0x01);
++        for vk in [0x04, 0x05, 0x06] {
++            assert_eq!(logical_button(vk, true), vk);
++        }
++    }
++
++    #[test]
++    fn key_names() {
++        assert_eq!(key_code("f12"), Some(0x7B));
++        assert_eq!(key_code("q"), Some(Code::from(b'Q')));
++        assert_eq!(key_code("lshift"), Some(0xA0));
++        assert_eq!(key_code("WheelDown"), Some(WHEEL_DOWN));
++        assert_eq!(key_code("F25"), None);
++        for name in ["F1", "F24", "Q", "7", "LShift", "Mouse2", "WheelUp"] {
++            assert_eq!(key_name(key_code(name).unwrap()), name);
++        }
++    }
++}
+diff --git a/crates/pluto-hle/src/modules/gameinput/window.rs b/crates/pluto-hle/src/modules/gameinput/window.rs
+new file mode 100644
+index 0000000..d1cac21
+--- /dev/null
++++ b/crates/pluto-hle/src/modules/gameinput/window.rs
+@@ -0,0 +1,269 @@
++//! The title window's side of the keyboard and mouse controls
++//! ([`super::pc_controls`]), run from our window procedure on the title's
++//! window thread: raw mouse movement, the wheel, and holding the cursor in
++//! the window while it has focus. Nothing here runs with the switch off.
++//!
++//! Raw mouse input arrives only while the window is in front, which is when
++//! the title should see it.
++//!
++//! Adapted from makita-vi's Makita Launcher (razda-controls.patch, commit
++//! a5829c6), GPL-3.0-or-later; changes are listed in the commit that added
++//! this file.
++
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
++
++use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
++use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
++use windows_sys::Win32::UI::Input::{
++    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
++    RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
++};
++use windows_sys::Win32::UI::WindowsAndMessaging::{
++    self as wm, ClipCursor, GetClientRect, SetCursor, SetCursorPos,
++};
++
++use super::layout::Layout;
++
++static DX: AtomicI32 = AtomicI32::new(0);
++static DY: AtomicI32 = AtomicI32::new(0);
++/// Wheel movement in the system's units (120 a notch).
++static WHEEL: AtomicI32 = AtomicI32::new(0);
++/// The cursor is hidden and held in the window.
++static CAPTURED: AtomicBool = AtomicBool::new(false);
++/// The window is in front.
++static FOCUSED: AtomicBool = AtomicBool::new(false);
++/// The player freed the cursor with the release key.
++static RELEASED: AtomicBool = AtomicBool::new(false);
++/// The window raw input goes to.
++static TARGET: AtomicUsize = AtomicUsize::new(0);
++static RAW_MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
++
++fn layout() -> &'static Layout {
++    &super::LAYOUT
++}
++
++/// The mouse is the title's now: the cursor is held in the window, or
++/// holding it is turned off and the window is in front.
++fn live() -> bool {
++    CAPTURED.load(Ordering::Relaxed) || (!layout().mouse.capture && FOCUSED.load(Ordering::Relaxed))
++}
++
++/// Mouse counts and wheel notches since the last call, and whether the mouse
++/// is the title's ([`live`]); no movement while it is not.
++pub(super) fn take_mouse() -> (i32, i32, i32, bool) {
++    let live = live();
++    let (dx, dy) = (DX.swap(0, Ordering::Relaxed), DY.swap(0, Ordering::Relaxed));
++    // Whole notches; the rest waits for the next call.
++    let wheel = WHEEL.load(Ordering::Relaxed) / 120;
++    WHEEL.fetch_sub(wheel * 120, Ordering::Relaxed);
++    if live {
++        (dx, dy, wheel, true)
++    } else {
++        (0, 0, 0, false)
++    }
++}
++
++/// Called first for every message of a title window; `Some` answers it.
++pub(crate) fn message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
++    if !super::pc_controls() {
++        return None;
++    }
++    match message {
++        wm::WM_ACTIVATE => {
++            if wparam & 0xFFFF != wm::WA_INACTIVE as usize {
++                focus(hwnd);
++            } else {
++                unfocus();
++            }
++        }
++        wm::WM_SETFOCUS => focus(hwnd),
++        wm::WM_KILLFOCUS => unfocus(),
++        wm::WM_DESTROY if hwnd as usize == TARGET.load(Ordering::Relaxed) => release(),
++        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED => {
++            if CAPTURED.load(Ordering::Relaxed) {
++                clip(hwnd);
++            }
++        }
++        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
++            // A click in the window takes the cursor back.
++            if RELEASED.swap(false, Ordering::Relaxed) {
++                tracing::info!("cursor held again");
++            }
++            focus(hwnd);
++        }
++        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
++            let first = lparam & (1 << 30) == 0;
++            if first
++                && layout()
++                    .release_mouse
++                    .is_some_and(|k| super::layout::is_key_message(k, wparam, lparam))
++            {
++                let released = !RELEASED.fetch_xor(true, Ordering::Relaxed);
++                tracing::info!(released, "cursor release key");
++                if released {
++                    release();
++                } else {
++                    focus(hwnd);
++                }
++                return Some(0);
++            }
++        }
++        wm::WM_SETCURSOR => {
++            if CAPTURED.load(Ordering::Relaxed) && lparam & 0xFFFF == wm::HTCLIENT as isize {
++                // SAFETY: a null cursor hides it.
++                unsafe { SetCursor(std::ptr::null_mut()) };
++                return Some(1);
++            }
++        }
++        wm::WM_MOUSEWHEEL => {
++            if FOCUSED.load(Ordering::Relaxed) {
++                WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::Relaxed);
++            }
++        }
++        wm::WM_INPUT => raw(lparam as HRAWINPUT),
++        _ => {}
++    }
++    None
++}
++
++fn focus(hwnd: HWND) {
++    // Only the title's top-level window.
++    // SAFETY: plain query.
++    if unsafe { wm::GetParent(hwnd) } as usize != 0 {
++        return;
++    }
++    FOCUSED.store(true, Ordering::Relaxed);
++    if TARGET.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
++        register(hwnd);
++    }
++    if layout().mouse.capture && !RELEASED.load(Ordering::Relaxed) {
++        if !CAPTURED.swap(true, Ordering::Relaxed) {
++            let key = layout()
++                .release_mouse
++                .map_or("no key", super::layout::key_name);
++            tracing::info!("cursor held in the window ({key} frees it)");
++            centre(hwnd);
++        }
++        clip(hwnd);
++        // SAFETY: hides the cursor now, not at its next move.
++        unsafe { SetCursor(std::ptr::null_mut()) };
++    }
++}
++
++fn unfocus() {
++    FOCUSED.store(false, Ordering::Relaxed);
++    release();
++    // Nothing stays held for the title while it is in the background.
++    WHEEL.store(0, Ordering::Relaxed);
++}
++
++/// Frees the cursor if it is held; see [`super::free_cursor`].
++pub(super) fn free_cursor() {
++    release();
++}
++
++fn release() {
++    if CAPTURED.swap(false, Ordering::Relaxed) {
++        // SAFETY: a null rectangle frees the cursor.
++        unsafe { ClipCursor(std::ptr::null()) };
++    }
++    DX.store(0, Ordering::Relaxed);
++    DY.store(0, Ordering::Relaxed);
++}
++
++fn client_rect(hwnd: HWND) -> Option<RECT> {
++    let mut rect = RECT::default();
++    let mut corner = POINT::default();
++    let mut far = POINT::default();
++    // SAFETY: plain queries on our window.
++    unsafe {
++        if GetClientRect(hwnd, &mut rect) == 0 {
++            return None;
++        }
++        far.x = rect.right;
++        far.y = rect.bottom;
++        if ClientToScreen(hwnd, &mut corner) == 0 || ClientToScreen(hwnd, &mut far) == 0 {
++            return None;
++        }
++    }
++    (far.x > corner.x && far.y > corner.y).then_some(RECT {
++        left: corner.x,
++        top: corner.y,
++        right: far.x,
++        bottom: far.y,
++    })
++}
++
++fn clip(hwnd: HWND) {
++    if let Some(rect) = client_rect(hwnd) {
++        // SAFETY: a valid rectangle.
++        unsafe { ClipCursor(&rect) };
++    }
++}
++
++fn centre(hwnd: HWND) {
++    if let Some(r) = client_rect(hwnd) {
++        // SAFETY: plain call.
++        unsafe { SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2) };
++    }
++}
++
++/// Raw input for the mouse only (usage page 1, usage 2), to this window.
++fn register(hwnd: HWND) {
++    let mouse = RAWINPUTDEVICE {
++        usUsagePage: 1,
++        usUsage: 2,
++        dwFlags: 0,
++        hwndTarget: hwnd,
++    };
++    // SAFETY: one valid registration.
++    let ok = unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) };
++    if ok == 0 {
++        tracing::warn!("raw mouse input registration failed: no mouse look");
++    } else {
++        tracing::info!("raw mouse input");
++    }
++}
++
++fn raw(handle: HRAWINPUT) {
++    let header = size_of::<RAWINPUTHEADER>() as u32;
++    let mut size = 0;
++    // SAFETY: asks for the size only.
++    unsafe { GetRawInputData(handle, RID_INPUT, std::ptr::null_mut(), &mut size, header) };
++    if size == 0 {
++        return;
++    }
++    // u64s: RAWINPUT holds pointers.
++    let words = (size as usize)
++        .div_ceil(8)
++        .max(size_of::<RAWINPUT>().div_ceil(8));
++    let mut buffer = vec![0u64; words];
++    // SAFETY: room for `size` bytes.
++    let got = unsafe {
++        GetRawInputData(
++            handle,
++            RID_INPUT,
++            buffer.as_mut_ptr().cast(),
++            &mut size,
++            header,
++        )
++    };
++    if got == u32::MAX || got < header {
++        return;
++    }
++    // SAFETY: the system wrote a RAWINPUT there.
++    let input = unsafe { &*buffer.as_ptr().cast::<RAWINPUT>() };
++    if input.header.dwType != RIM_TYPEMOUSE {
++        return;
++    }
++    // SAFETY: a mouse event's data.
++    let mouse = unsafe { input.data.mouse };
++    // Tablets and remote desktops report positions, not movement.
++    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && live() {
++        DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
++        DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
++    }
++    if RAW_MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed) == 0 {
++        tracing::info!("first raw mouse event");
++    }
++}
+diff --git a/crates/pluto-hle/src/modules/lifecycle.rs b/crates/pluto-hle/src/modules/lifecycle.rs
+index bb8df15..df2b42a 100644
+--- a/crates/pluto-hle/src/modules/lifecycle.rs
++++ b/crates/pluto-hle/src/modules/lifecycle.rs
+@@ -393,29 +393,43 @@ extern "system" fn window_proc(
+     if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && tell_launcher(wparam, lparam) {
+         return 0;
+     }
+-    match message {
+-        wm::WM_INPUT => raw_mouse(lparam),
+-        // (The low word: WA_INACTIVE is 0.)
+-        wm::WM_ACTIVATE => {
+-            let active = wparam & 0xFFFF != 0;
+-            if active {
+-                mouse_input(hwnd);
+-                display_later(hwnd);
+-            }
+-            keep_cursor(hwnd, active);
++    // Keyboard and mouse controls (`PLUTO_PC_CONTROLS`): the window side
++    // (raw mouse, wheel, holding the cursor) runs on the title's window
++    // thread and never touches the input hub's locks.
++    if super::gameinput::pc_controls() {
++        if let Some(answer) = super::gameinput::window::message(hwnd, message, wparam, lparam) {
++            return answer;
+         }
+-        wm::WM_SIZE | wm::WM_MOVE => {
+-            // SAFETY: a plain query.
+-            let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+-            keep_cursor(hwnd, front);
++        // The display mode switch is not part of the controls: still honour
++        // it on activation with either path.
++        if message == wm::WM_ACTIVATE && wparam & 0xFFFF != 0 {
++            display_later(hwnd);
+         }
+-        // No cursor over the picture while the mouse turns the camera.
+-        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
+-            // SAFETY: a plain call.
+-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+-            return 1;
++    } else {
++        match message {
++            wm::WM_INPUT => raw_mouse(lparam),
++            // (The low word: WA_INACTIVE is 0.)
++            wm::WM_ACTIVATE => {
++                let active = wparam & 0xFFFF != 0;
++                if active {
++                    mouse_input(hwnd);
++                    display_later(hwnd);
++                }
++                keep_cursor(hwnd, active);
++            }
++            wm::WM_SIZE | wm::WM_MOVE => {
++                // SAFETY: a plain query.
++                let front = unsafe { wm::GetForegroundWindow() } == hwnd;
++                keep_cursor(hwnd, front);
++            }
++            // No cursor over the picture while the mouse turns the camera.
++            wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
++                // SAFETY: a plain call.
++                unsafe { wm::SetCursor(std::ptr::null_mut()) };
++                return 1;
++            }
++            _ => {}
+         }
+-        _ => {}
+     }
+     // A user close (close button, Alt+F4, window or taskbar menu); a
+     // console title never sees one, nor a WM_CLOSE from it.
+@@ -450,6 +464,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+     if ENDING.swap(true, Ordering::SeqCst) {
+         return;
+     }
++    // Before the window's thread is suspended and can no longer free it.
++    // A no-op unless the keyboard and mouse controls are on.
++    super::gameinput::free_cursor();
+     let constrain = constrained().clone();
+     let suspend = routines().clone();
+     tracing::info!(
+@@ -548,6 +565,7 @@ pub fn wait_for_previous() {
+ }
+ 
+ fn end() {
++    super::gameinput::free_cursor();
+     // Compiled host pipelines kept for the next run.
+     #[cfg(windows)]
+     pluto_gpu::pipeline::save_pipeline_cache();

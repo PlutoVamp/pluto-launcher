@@ -1,0 +1,43 @@
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -3498,6 +3498,21 @@
+     settle_now(WHY_FENCE);
+ }
+ 
++/// Whether the submitting thread leaves [`land`] to the `pluto-late-wait`
++/// helper after each send (`PLUTO_LAND_HELPER=1`, patch 51). Only with
++/// [`relay`]: without it the helper may sit in a card wait, and the lists
++/// would come back late (more new host lists).
++fn land_helper() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = relay() && std::env::var_os("PLUTO_LAND_HELPER").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("landed host lists are reset by the helper thread, not the submitting one (PLUTO_LAND_HELPER=1)");
++        }
++        on
++    })
++}
++
+ /// Resets the host lists of settled flights and keeps them for reuse, as
+ /// a queue does for the lists it ran (`crate::list::recycle`).
+ fn land() {
+@@ -5509,8 +5524,16 @@
+             LINE_MOVED.notify_one();
+         }
+         drop(submitted);
+-        let _landing = crate::timeline::span("landed lists reset and given back");
+-        land();
++        if land_helper() {
++            // Patch 51: the helper thread resets and gives back the landed
++            // host lists (~49 us each, ~240 a frame: 11.7 ms of "after the
++            // sending" on this thread, the one that bounds the frame).
++            line().poke = true;
++            LINE_MOVED.notify_one();
++        } else {
++            let _landing = crate::timeline::span("landed lists reset and given back");
++            land();
++        }
+         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+     }
+ 

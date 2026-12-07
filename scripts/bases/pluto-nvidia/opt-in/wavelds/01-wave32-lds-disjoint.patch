@@ -1,0 +1,276 @@
+--- /dev/null
++++ b/crates/pluto-shader/src/emit/wave_lds_disjoint.rs
+@@ -0,0 +1,263 @@
++//! A sound static proof that a group=64 program's LDS accesses never cross the
++//! 32-lane halves, so it can be lowered to two host waves of 32 without LDS
++//! exchange buffers or group barriers.
++//!
++//! `PLUTO_WAVE32_LDS_DISJOINT=1` (default OFF) asks the lowering for the proof;
++//! an access whose address, guard or reach cannot be shown confined to one
++//! half keeps the program on 64-lane waves. The pure decision is here; the IR
++//! adapter belongs to the lowering, where instructions and lane sets live.
++#![allow(dead_code)]
++
++use std::sync::OnceLock;
++
++/// Whether the static proof is asked for (default off).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("PLUTO_WAVE32_LDS_DISJOINT").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// Which 32-lane halves of a 64-lane console wave can run a point in the
++/// program.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct HalfMask(u8);
++
++impl HalfMask {
++    pub(crate) const EMPTY: Self = Self(0);
++    pub(crate) const LOW: Self = Self(1);
++    pub(crate) const HIGH: Self = Self(2);
++    pub(crate) const BOTH: Self = Self(3);
++
++    pub(crate) const fn union(self, other: Self) -> Self {
++        Self(self.0 | other.0)
++    }
++
++    pub(crate) const fn intersect(self, other: Self) -> Self {
++        Self(self.0 & other.0)
++    }
++
++    pub(crate) const fn has_low(self) -> bool {
++        self.0 & 1 != 0
++    }
++
++    pub(crate) const fn has_high(self) -> bool {
++        self.0 & 2 != 0
++    }
++}
++
++/// An LDS address as `base + half_coeff * h + [lo, hi]`, where `h` is the
++/// wave-half bit (`tid >> 5 & 1`) and `[lo, hi]` over-approximates the
++/// intra-half lane and bounded-loop terms.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SymVal {
++    Affine {
++        base: Option<u32>,
++        half_coeff: i64,
++        lo: i64,
++        hi: i64,
++    },
++    /// Depends on a wave-wide reduction or a cross-lane move.
++    CrossLanePoison,
++    /// Not proven: an unknown load, an unbounded loop, an overflow.
++    Unknown,
++}
++
++/// One LDS access: a read unless `write`, its byte width, the halves that can
++/// run it, and its address.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct LdsAccess {
++    pub(crate) write: bool,
++    pub(crate) bytes: i64,
++    pub(crate) halves: HalfMask,
++    pub(crate) addr: SymVal,
++}
++
++/// Why the proof does not hold.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Refusal {
++    WaveReductionOrCrossLaneIndex,
++    UnprovenAddress,
++    DistinctSymbolicBases,
++    CrossHalfOverlap,
++}
++
++/// Whether `accesses` provably never alias across the two halves. Any access
++/// with a cross-lane or unknown address refuses; any pair whose low-half range
++/// meets the other's high-half range refuses (a read next to a write is
++/// enough). Unproven is always refused.
++pub(crate) fn check_access_set(accesses: &[LdsAccess]) -> Result<(), Refusal> {
++    for a in accesses {
++        if matches!(a.addr, SymVal::CrossLanePoison) {
++            return Err(Refusal::WaveReductionOrCrossLaneIndex);
++        }
++    }
++    for a in accesses {
++        for b in accesses {
++            if !(a.write || b.write) || !a.halves.has_low() || !b.halves.has_high() {
++                continue;
++            }
++            match (a.addr, b.addr) {
++                (
++                    SymVal::Affine {
++                        base: ba,
++                        lo: la,
++                        hi: ha,
++                        ..
++                    },
++                    SymVal::Affine {
++                        base: bb,
++                        half_coeff: hcb,
++                        lo: lb,
++                        hi: hb,
++                    },
++                ) => {
++                    if ba != bb {
++                        return Err(Refusal::DistinctSymbolicBases);
++                    }
++                    let a_end = ha.checked_add(a.bytes).ok_or(Refusal::UnprovenAddress)?;
++                    let b_start = hcb.checked_add(lb).ok_or(Refusal::UnprovenAddress)?;
++                    let b_end = hcb
++                        .checked_add(hb)
++                        .and_then(|v| v.checked_add(b.bytes))
++                        .ok_or(Refusal::UnprovenAddress)?;
++                    if a_end > b_start && b_end > la {
++                        return Err(Refusal::CrossHalfOverlap);
++                    }
++                }
++                (SymVal::CrossLanePoison, _) | (_, SymVal::CrossLanePoison) => {
++                    return Err(Refusal::WaveReductionOrCrossLaneIndex);
++                }
++                _ => return Err(Refusal::UnprovenAddress),
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{HalfMask, LdsAccess, Refusal, SymVal, check_access_set};
++
++    fn aff(hc: i64, lo: i64, hi: i64) -> SymVal {
++        SymVal::Affine {
++            base: None,
++            half_coeff: hc,
++            lo,
++            hi,
++        }
++    }
++
++    fn access(write: bool, bytes: i64, halves: HalfMask, addr: SymVal) -> LdsAccess {
++        LdsAccess {
++            write,
++            bytes,
++            halves,
++            addr,
++        }
++    }
++
++    /// `tid & 31` in a branch only the low half takes: the high half never
++    /// runs LDS, so no exchange is needed.
++    #[test]
++    fn a_single_guarded_half_passes() {
++        let low = access(true, 4, HalfMask::LOW, aff(0, 0, 31));
++        assert_eq!(check_access_set(&[low]), Ok(()));
++    }
++
++    /// Both guarded halves write the same `tid & 31` address: the two waves
++    /// can now skew, so it refuses even though each half is guarded.
++    #[test]
++    fn guarded_halves_at_the_same_address_refuse() {
++        let low = access(true, 4, HalfMask::LOW, aff(0, 0, 31));
++        let high = access(true, 4, HalfMask::HIGH, aff(0, 0, 31));
++        assert_eq!(
++            check_access_set(&[low, high]),
++            Err(Refusal::CrossHalfOverlap)
++        );
++    }
++
++    /// `index = (tid >> 5) * 128 + (tid & 31) * 4`: the halves sit in
++    /// [0, 128) and [128, 256).
++    #[test]
++    fn halves_at_disjoint_offsets_pass() {
++        let both = access(true, 4, HalfMask::BOTH, aff(128, 0, 124));
++        assert_eq!(check_access_set(&[both]), Ok(()));
++    }
++
++    /// `index = tid * 4`: low [0, 4), high [32, 36).
++    #[test]
++    fn a_full_lane_id_passes() {
++        let both = access(true, 4, HalfMask::BOTH, aff(32, 0, 0));
++        assert_eq!(check_access_set(&[both]), Ok(()));
++    }
++
++    /// Both halves at the same `tid & 31` index collide: refuse.
++    #[test]
++    fn unguarded_same_index_refuses() {
++        let both = access(true, 4, HalfMask::BOTH, aff(0, 0, 31));
++        assert_eq!(
++            check_access_set(&[both]),
++            Err(Refusal::CrossHalfOverlap)
++        );
++    }
++
++    /// A uniform address written by both halves is a race on the two waves.
++    #[test]
++    fn a_uniform_address_refuses() {
++        let both = access(true, 4, HalfMask::BOTH, aff(0, 0, 0));
++        assert_eq!(
++            check_access_set(&[both]),
++            Err(Refusal::CrossHalfOverlap)
++        );
++    }
++
++    /// `idx = WaveActiveSum(x)`: I-0074's DROP condition.
++    #[test]
++    fn a_wave_reduction_refuses() {
++        let both = access(true, 4, HalfMask::BOTH, SymVal::CrossLanePoison);
++        assert_eq!(
++            check_access_set(&[both]),
++            Err(Refusal::WaveReductionOrCrossLaneIndex)
++        );
++    }
++
++    /// An unknown load or an unbounded loop.
++    #[test]
++    fn an_unknown_address_refuses() {
++        let both = access(true, 4, HalfMask::BOTH, SymVal::Unknown);
++        assert_eq!(
++            check_access_set(&[both]),
++            Err(Refusal::UnprovenAddress)
++        );
++    }
++
++    /// Two uniform bases cannot be shown disjoint: refuse.
++    #[test]
++    fn distinct_bases_refuse() {
++        let a = access(
++            true,
++            4,
++            HalfMask::LOW,
++            SymVal::Affine {
++                base: Some(1),
++                half_coeff: 0,
++                lo: 0,
++                hi: 0,
++            },
++        );
++        let b = access(
++            true,
++            4,
++            HalfMask::HIGH,
++            SymVal::Affine {
++                base: Some(2),
++                half_coeff: 0,
++                lo: 0,
++                hi: 0,
++            },
++        );
++        assert_eq!(
++            check_access_set(&[a, b]),
++            Err(Refusal::DistinctSymbolicBases)
++        );
++    }
++}
+--- a/crates/pluto-shader/src/emit/mod.rs
++++ b/crates/pluto-shader/src/emit/mod.rs
+@@ -93,6 +93,7 @@
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
+ mod lower;
++mod wave_lds_disjoint;
+ mod own_bits;
+ #[cfg(all(test, windows))]
+ mod permlane_tests;

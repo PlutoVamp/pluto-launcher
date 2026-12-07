@@ -1,0 +1,544 @@
+diff --git a/crates/pluto-gpu/src/pool.rs b/crates/pluto-gpu/src/pool.rs
+index eff2f0d..0fe3e70 100644
+--- a/crates/pluto-gpu/src/pool.rs
++++ b/crates/pluto-gpu/src/pool.rs
+@@ -17,7 +17,7 @@
+ //! goes (an object of ours the texture holds says so), a staging buffer's
+ //! when the last list that recorded its copy is reset.
+ 
+-use std::collections::{BTreeMap, VecDeque};
++use std::collections::{BTreeMap, HashMap, VecDeque};
+ use std::ffi::c_void;
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+@@ -692,16 +692,181 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+     }
+ }
+ 
+-/// A texture of `desc` (no target, depth or unordered access) in a block;
+-/// `None`: not pooled, or the host refused.
+-///
+-/// # Safety
+-/// `desc` is a valid description.
+-pub(crate) unsafe fn texture(
++/// Placed-texture cache cap (`PLUTO_TEXTURE_RECYCLE=1`, opt-in): bounded to
++/// two blocks so parked resources stay modest and flush under VRAM pressure.
++const RECYCLE_CAP: u64 = 2 * BLOCK;
++/// Single cached texture size ceiling: huge textures free their piece back to
++/// `TEXTURES` immediately rather than displacing many small streaming textures.
++const RECYCLE_MAX_ONE: u64 = 16 << 20;
++
++/// Opt-in same-shape placed `ID3D12Resource` recycle cache
++/// (`PLUTO_TEXTURE_RECYCLE=1`), keeping retired pooled textures ready across
++/// `let_go_idle`, mip growth, and title releases instead of destroying and
++/// re-creating them via `CreatePlacedResource`.
++pub(crate) fn recycle_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_TEXTURE_RECYCLE").is_some_and(|v| v == "1"))
++}
++
++/// Exact D3D12 shape key for recycling a placed filled host texture.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct ShapeKey {
++    dimension: u32,
++    width: u64,
++    height: u32,
++    depth_or_array_size: u16,
++    mip_levels: u16,
++    format: u32,
++    sample_count: u32,
++    sample_quality: u32,
++    flags: u32,
++}
++
++impl ShapeKey {
++    fn from_desc(d: &D3D12_RESOURCE_DESC) -> Self {
++        Self {
++            dimension: d.Dimension.0 as u32,
++            width: d.Width,
++            height: d.Height,
++            depth_or_array_size: d.DepthOrArraySize,
++            mip_levels: d.MipLevels,
++            format: d.Format.0 as u32,
++            sample_count: d.SampleDesc.Count,
++            sample_quality: d.SampleDesc.Quality,
++            flags: d.Flags.0 as u32,
++        }
++    }
++}
++
++/// Metadata kept on a pooled `HostTexture` so recycling and construction skip
++/// redundant `GetDesc` and `GetResourceAllocationInfo` calls.
++#[derive(Clone, Copy)]
++pub(crate) struct PooledTexture {
++    pub(crate) key: ShapeKey,
++    pub(crate) bytes: u64,
++    pub(crate) flags: u32,
++}
++
++struct RecycledEntry<T> {
++    value: T,
++    state: u32,
++    bytes: u64,
++    ready_at: u64,
++    after_sub: u64,
++    seq: u64,
++}
++
++/// Bounded shape-keyed cache holding retired resources until `REST` and prior
++/// GPU submissions finish; separate from `ID3D12Resource` so tests run on CPU.
++struct RecyclePool<T> {
++    buckets: HashMap<ShapeKey, VecDeque<RecycledEntry<T>>>,
++    lru: VecDeque<(u64, ShapeKey)>,
++    bytes: u64,
++    cap: u64,
++    next_seq: u64,
++}
++
++impl<T> RecyclePool<T> {
++    fn new(cap: u64) -> Self {
++        Self {
++            buckets: HashMap::new(),
++            lru: VecDeque::new(),
++            bytes: 0,
++            cap,
++            next_seq: 1,
++        }
++    }
++
++    fn take(&mut self, key: ShapeKey, now: u64, finished: u64) -> Option<(T, u64, u32)> {
++        let bucket = self.buckets.get_mut(&key)?;
++        let pos = bucket
++            .iter()
++            .position(|entry| entry.ready_at <= now && entry.after_sub <= finished)?;
++        let entry = bucket.remove(pos)?;
++        self.bytes = self.bytes.saturating_sub(entry.bytes);
++        if bucket.is_empty() {
++            self.buckets.remove(&key);
++        }
++        Some((entry.value, entry.bytes, entry.state))
++    }
++
++    fn give(
++        &mut self,
++        key: ShapeKey,
++        value: T,
++        state: u32,
++        bytes: u64,
++        ready_at: u64,
++        after_sub: u64,
++    ) -> Vec<T> {
++        let mut drop_out = Vec::new();
++        if bytes == 0 || bytes > RECYCLE_MAX_ONE || bytes > self.cap {
++            drop_out.push(value);
++            return drop_out;
++        }
++        while self.bytes.saturating_add(bytes) > self.cap {
++            let Some((seq, old_key)) = self.lru.pop_front() else {
++                break;
++            };
++            if let Some(bucket) = self.buckets.get_mut(&old_key)
++                && bucket.front().is_some_and(|e| e.seq == seq)
++                && let Some(evicted) = bucket.pop_front()
++            {
++                self.bytes = self.bytes.saturating_sub(evicted.bytes);
++                if bucket.is_empty() {
++                    self.buckets.remove(&old_key);
++                }
++                drop_out.push(evicted.value);
++            }
++        }
++        let seq = self.next_seq;
++        self.next_seq = self.next_seq.wrapping_add(1).max(1);
++        self.bytes = self.bytes.saturating_add(bytes);
++        self.lru.push_back((seq, key));
++        self.buckets.entry(key).or_default().push_back(RecycledEntry {
++            value,
++            state,
++            bytes,
++            ready_at,
++            after_sub,
++            seq,
++        });
++        drop_out
++    }
++
++    fn drain_all(&mut self) -> Vec<T> {
++        self.bytes = 0;
++        self.lru.clear();
++        self.buckets.drain().flat_map(|(_, bucket)| bucket.into_iter().map(|e| e.value)).collect()
++    }
++}
++
++static RECYCLE: std::sync::LazyLock<Mutex<RecyclePool<ID3D12Resource>>> =
++    std::sync::LazyLock::new(|| Mutex::new(RecyclePool::new(RECYCLE_CAP)));
++
++/// Drops all parked recycled textures outside `RECYCLE` so `Reclaim::release`
++/// can safely return their `Piece`s under `TEXTURES` without lock nesting.
++pub(crate) fn trim_recycle() {
++    let drained = lock(&RECYCLE).drain_all();
++    drop(drained);
++}
++
++/// Returns a retired pooled `ID3D12Resource` to the same-shape cache.
++pub(crate) fn recycle_give(spec: PooledTexture, texture: ID3D12Resource, state: u32) {
++    let now_ms = now();
++    let after_sub = crate::host::submissions().0;
++    let evicted = lock(&RECYCLE).give(spec.key, texture, state, spec.bytes, now_ms + REST, after_sub);
++    // Drop evicted resources outside RECYCLE lock so Reclaim::release may lock TEXTURES.
++    drop(evicted);
++}
++
++/// Shared implementation for `pool::texture` and `pool::texture_recycled`:
++/// places a texture into a 64 MiB block and returns `(resource, allocated_bytes)`.
++unsafe fn texture_with_info(
+     device: &ID3D12Device,
+     desc: *const D3D12_RESOURCE_DESC,
+     state: D3D12_RESOURCE_STATES,
+-) -> Option<ID3D12Resource> {
++) -> Option<(ID3D12Resource, u64)> {
+     if !on() {
+         return None;
+     }
+@@ -781,7 +946,7 @@ pub(crate) unsafe fn texture(
+                     )
+                 });
+             }
+-            Some(made)
++            Some((made, info.SizeInBytes))
+         }
+         _ => {
+             lock(&TEXTURES).give(piece, now());
+@@ -790,6 +955,51 @@ pub(crate) unsafe fn texture(
+     }
+ }
+ 
++/// Returns a recycled placed texture matching `desc` if ready, or creates one
++/// via `texture_with_info`, along with its actual D3D12 state and metadata.
++///
++/// # Safety
++/// `desc` is a valid description.
++pub(crate) unsafe fn texture_recycled(
++    device: &ID3D12Device,
++    desc: *const D3D12_RESOURCE_DESC,
++    state: D3D12_RESOURCE_STATES,
++) -> Option<(ID3D12Resource, u32, PooledTexture)> {
++    if !on() {
++        return None;
++    }
++    // SAFETY: valid description pointer per caller contract.
++    let d = unsafe { *desc };
++    let key = ShapeKey::from_desc(&d);
++    let flags = d.Flags.0 as u32;
++    let finished = crate::host::submissions().1;
++    if let Some((resource, bytes, actual_state)) = lock(&RECYCLE).take(key, now(), finished) {
++        made_now(&resource);
++        return Some((resource, actual_state, PooledTexture { key, bytes, flags }));
++    }
++    // Flush parked resources before taking a new block if VRAM is already tight.
++    if crate::resource::below_floor(crate::host::host_made().and_then(|h| h.video_memory()), BLOCK) {
++        trim_recycle();
++    }
++    // SAFETY: forwarded from caller.
++    let (resource, bytes) = unsafe { texture_with_info(device, desc, state)? };
++    Some((resource, state.0 as u32, PooledTexture { key, bytes, flags }))
++}
++
++/// A texture of `desc` (no target, depth or unordered access) in a block;
++/// `None`: not pooled, or the host refused.
++///
++/// # Safety
++/// `desc` is a valid description.
++pub(crate) unsafe fn texture(
++    device: &ID3D12Device,
++    desc: *const D3D12_RESOURCE_DESC,
++    state: D3D12_RESOURCE_STATES,
++) -> Option<ID3D12Resource> {
++    // SAFETY: forwarded from caller.
++    unsafe { texture_with_info(device, desc, state) }.map(|(made, _)| made)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -957,4 +1167,43 @@ mod tests {
+             assert!(host.device.GetDeviceRemovedReason().is_ok());
+         }
+     }
++
++    #[test]
++    fn recycle_pool_respects_shape_rest_submission_and_cap() {
++        let mut cache: RecyclePool<u32> = RecyclePool::new(128 << 10);
++        let key_a = ShapeKey {
++            dimension: 3,
++            width: 256,
++            height: 256,
++            depth_or_array_size: 1,
++            mip_levels: 7,
++            format: 71,
++            sample_count: 1,
++            sample_quality: 0,
++            flags: 0,
++        };
++        let key_b = ShapeKey { width: 512, ..key_a };
++
++        // Stored at ready_at = 10 + REST, after_sub = 5.
++        assert!(cache.give(key_a, 100, 0x80, 64 << 10, 10 + REST, 5).is_empty());
++        // Different shape misses.
++        assert!(cache.take(key_b, 10 + REST, 10).is_none());
++        // Same shape before REST or before submission completion misses.
++        assert!(cache.take(key_a, 10 + REST - 1, 10).is_none());
++        assert!(cache.take(key_a, 10 + REST, 4).is_none());
++        // Ready once both REST and submission complete, preserving last state.
++        assert_eq!(cache.take(key_a, 10 + REST, 5), Some((100, 64 << 10, 0x80)));
++        assert_eq!(cache.bytes, 0);
++
++        // Exceeding cap evicts oldest entry FIFO.
++        assert!(cache.give(key_a, 1, 0, 64 << 10, 0, 0).is_empty());
++        assert!(cache.give(key_a, 2, 0, 64 << 10, 0, 0).is_empty());
++        assert_eq!(cache.give(key_b, 3, 0, 64 << 10, 0, 0), vec![1]);
++        assert_eq!(cache.bytes, 128 << 10);
++
++        // Oversized single entry (> RECYCLE_MAX_ONE) is rejected rather than displacing small ones.
++        assert_eq!(cache.give(key_b, 99, 0, RECYCLE_MAX_ONE + 65536, 0, 0), vec![99]);
++        assert_eq!(cache.drain_all().len(), 2);
++        assert_eq!(cache.bytes, 0);
++    }
+ }
+diff --git a/crates/pluto-gpu/src/resource.rs b/crates/pluto-gpu/src/resource.rs
+index 8e0e7c3..c3af749 100644
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -1260,6 +1260,8 @@ pub(crate) struct HostTexture {
+     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
+     /// every texture of every draw is asked about).
+     flags: u32,
++    /// Pool metadata when made under `PLUTO_TEXTURE_RECYCLE=1`.
++    pooled: Option<crate::pool::PooledTexture>,
+ }
+ 
+ /// What a host copy was filled with last: the first level of it and the
+@@ -1738,15 +1740,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+                 base = base_level(&r.desc, first);
+             }
+         }
+-        let texture = match texture {
+-            Some(texture) => Some(texture),
+-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
++        let made_res = match texture {
++            Some(texture) => Some(MadeResource::Plain(texture)),
++            None => host_texture_made(&r.desc.from_level(base), r.host.state, clear, false),
+         };
+-        let Some(texture) = texture else {
++        let Some(made_res) = made_res else {
+             r.host.refused.store(true, Relaxed);
+             return None;
+         };
+-        let twin = twin_texture(&r.desc, &texture);
++        let texture_ref = match &made_res {
++            MadeResource::Plain(t) | MadeResource::Pooled { resource: t, .. } => t,
++        };
++        let twin = twin_texture(&r.desc, texture_ref);
+         // One line per depth texture with unordered access: its address is
+         // the one target dumps and the captured frame's list of commands
+         // name.
+@@ -1758,10 +1763,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+                 "depth texture with unordered access"
+             );
+         }
+-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+-        let mut host = match tiled {
+-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
+-            None => HostTexture::new(texture, state),
++        let mut host = match (tiled, made_res) {
++            (Some(tiled), made_res) => {
++                let texture = match made_res {
++                    MadeResource::Plain(t) | MadeResource::Pooled { resource: t, .. } => t,
++                };
++                let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
++                HostTexture::new_tiled(texture, state, tiled)
++            }
++            (None, MadeResource::Pooled { resource, state, spec }) => {
++                HostTexture::new_pooled(resource, state, spec)
++            }
++            (None, MadeResource::Plain(texture)) => {
++                let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
++                HostTexture::new(texture, state)
++            }
+         };
+         host.base = base;
+         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+@@ -2503,6 +2519,11 @@ pub(crate) fn let_go_idle() {
+     SWEPT_US[0].fetch_add(1, Relaxed);
+     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
++    if crate::pool::recycle_on()
++        && below_floor(crate::host::host_made().and_then(|h| h.video_memory()), 64 << 20)
++    {
++        crate::pool::trim_recycle();
++    }
+     if went > 0 {
+         crate::host::trail(|| {
+             format!(
+@@ -2658,10 +2679,28 @@ impl HostTexture {
+     }
+ 
+     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+-        use std::sync::atomic::Ordering::Relaxed;
+         let bytes = host_bytes(&texture);
+         // SAFETY: a live texture.
+         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
++        Self::finish_new(texture, state, bytes, flags, None)
++    }
++
++    fn new_pooled(
++        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++        state: u32,
++        spec: crate::pool::PooledTexture,
++    ) -> HostTexture {
++        Self::finish_new(texture, state, spec.bytes, spec.flags, Some(spec))
++    }
++
++    fn finish_new(
++        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++        state: u32,
++        bytes: u64,
++        flags: u32,
++        pooled: Option<crate::pool::PooledTexture>,
++    ) -> HostTexture {
++        use std::sync::atomic::Ordering::Relaxed;
+         HOST_TEXTURES[0].fetch_add(1, Relaxed);
+         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+         HostTexture {
+@@ -2676,6 +2715,7 @@ impl HostTexture {
+             holds: Default::default(),
+             ahead: crate::texture::ahead::fresh(),
+             flags,
++            pooled,
+         }
+     }
+ 
+@@ -2701,6 +2741,7 @@ impl HostTexture {
+             holds: Default::default(),
+             ahead: crate::texture::ahead::fresh(),
+             flags,
++            pooled: None,
+         }
+     }
+ }
+@@ -2715,6 +2756,14 @@ impl Drop for HostTexture {
+             KINDS[0].fetch_sub(1, Relaxed);
+             KINDS[1].fetch_sub(self.bytes, Relaxed);
+         }
++        if self.filled
++            && self.tiled.is_none()
++            && crate::pool::recycle_on()
++            && let Some(spec) = self.pooled.take()
++            && crate::host::references(&self.texture) == 1
++        {
++            crate::pool::recycle_give(spec, self.texture.clone(), self.state.load(Relaxed));
++        }
+     }
+ }
+ 
+@@ -2782,26 +2831,38 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+     hosted(this, false).map(|made| made.0)
+ }
+ 
++#[cfg(windows)]
++enum MadeResource {
++    Plain(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
++    Pooled {
++        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++        state: u32,
++        spec: crate::pool::PooledTexture,
++    },
++}
++
+ /// A host texture like the title's: same description, in GPU memory,
+-/// without the console's layout and flags.
++/// without the console's layout and flags. `reserved`: without memory of
++/// its own, to be given tiles level by level (`crate::tiles`).
+ #[cfg(windows)]
+-fn host_texture(
++fn host_texture_as(
+     desc: &ResourceDesc,
+     state: u32,
+     clear: *const c_void,
++    reserved: bool,
+ ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+-    host_texture_as(desc, state, clear, false)
++    host_texture_made(desc, state, clear, reserved).map(|made| match made {
++        MadeResource::Plain(t) | MadeResource::Pooled { resource: t, .. } => t,
++    })
+ }
+ 
+-/// [`host_texture`]; `reserved`: without memory of its own, to be given
+-/// tiles level by level (`crate::tiles`).
+ #[cfg(windows)]
+-fn host_texture_as(
++fn host_texture_made(
+     desc: &ResourceDesc,
+     state: u32,
+     clear: *const c_void,
+     reserved: bool,
+-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
++) -> Option<MadeResource> {
+     use windows::Win32::Graphics::Direct3D12::*;
+     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
+     if desc.dimension == BUFFER {
+@@ -2862,19 +2923,33 @@ fn host_texture_as(
+         && d.sample_count <= 1
+         && clear_value.is_none()
+         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+-        // SAFETY: the description has the host layout, as below.
+-        && let Some(t) = unsafe {
+-            crate::pool::texture(
+-                &host.device,
+-                (&raw const d).cast(),
+-                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+-            )
+-        }
+     {
+-        crate::host::name(&t, || {
+-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+-        });
+-        return Some(t);
++        let initial = D3D12_RESOURCE_STATES(
++            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
++        );
++        if crate::pool::recycle_on() {
++            // SAFETY: the description has the host layout, as below.
++            if let Some((t, actual_state, spec)) =
++                unsafe { crate::pool::texture_recycled(&host.device, (&raw const d).cast(), initial) }
++            {
++                crate::host::name(&t, || {
++                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
++                });
++                return Some(MadeResource::Pooled {
++                    resource: t,
++                    state: actual_state,
++                    spec,
++                });
++            }
++        } else {
++            // SAFETY: the description has the host layout, as below.
++            if let Some(t) = unsafe { crate::pool::texture(&host.device, (&raw const d).cast(), initial) } {
++                crate::host::name(&t, || {
++                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
++                });
++                return Some(MadeResource::Plain(t));
++            }
++        }
+     }
+     let mut texture: Option<ID3D12Resource> = None;
+     let made = if reserved {
+@@ -2926,7 +3001,7 @@ fn host_texture_as(
+             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+         });
+     }
+-    texture
++    texture.map(MadeResource::Plain)
+ }
+ 
+ /// The host copy of title texture `this` if it is made and was made

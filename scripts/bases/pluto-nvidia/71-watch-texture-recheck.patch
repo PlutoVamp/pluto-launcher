@@ -1,0 +1,70 @@
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+index 7a26eaa..456ca30 100644
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -278,6 +278,30 @@ thread_local! {
+     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+ }
+ 
++/// Opt-in `PLUTO_WATCH_TEXTURE_RECHECK=1`: a CPU write-watch hit also
++/// tells the texture queue its memory changed, so a texture picked by index
++/// is looked at once instead of waiting out the blind recheck delay.
++/// Unset keeps the old path byte-for-byte.
++fn watch_texture_recheck() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_WATCH_TEXTURE_RECHECK").is_some_and(|v| v == "1"))
++}
++
++/// Contiguous byte ranges covering the pages the kernel reported written,
++/// for the texture-queue wake-up. Sparse hits must not wake textures in the
++/// pages between them: one asking spans up to `AHEAD_MAX` (1 GiB). The pages
++/// arrive in order, once each; pure so this can be tested without a GPU.
++fn wake_ranges(pages: &[(usize, u16)]) -> Vec<(usize, usize)> {
++    let mut runs: Vec<(usize, usize)> = Vec::new();
++    for &(page, _) in pages {
++        match runs.last_mut() {
++            Some((_, last)) if *last == page => *last = page + 1,
++            _ => runs.push((page, page + 1)),
++        }
++    }
++    runs.into_iter().map(|(first, last)| (first * PAGE, last * PAGE)).collect()
++}
++
+ /// The pages of `[first, last)` the kernel says were written since it was
+ /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
+ /// memory of one reservation. The caller holds the range ([`Asking`]).
+@@ -330,6 +354,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+                 _ => pages.push((page, part)),
+             }
+         }
++        if watch_texture_recheck() {
++            for (from, to) in wake_ranges(&pages) {
++                // No new lock of ours: `remapped` only notes the range under
++                // its own mutex, and the texture pass takes it from there.
++                crate::descriptor::host::remapped(from, to - from);
++            }
++        }
+         Some(pages)
+     })
+ }
+@@ -5601,3 +5632,20 @@ mod many_askers_tests {
+         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+     }
+ }
++
++/// GPU-free test: a sparse write-watch hit wakes only its own page runs,
++/// never the pages between them.
++#[cfg(test)]
++mod item5_watch_tests {
++    use super::{PAGE, wake_ranges};
++
++    #[test]
++    fn a_write_watch_hit_wakes_only_contiguous_page_runs() {
++        assert!(wake_ranges(&[]).is_empty());
++        let pages = [(3usize, 1u16), (4, 3), (7, 2), (8, 1), (11, 1)];
++        assert_eq!(
++            wake_ranges(&pages),
++            vec![(3 * PAGE, 5 * PAGE), (7 * PAGE, 9 * PAGE), (11 * PAGE, 12 * PAGE)]
++        );
++    }
++}

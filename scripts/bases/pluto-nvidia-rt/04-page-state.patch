@@ -1,0 +1,122 @@
+diff --git a/crates/pluto-gpu/src/texture.rs b/crates/pluto-gpu/src/texture.rs
+--- a/crates/pluto-gpu/src/texture.rs
++++ b/crates/pluto-gpu/src/texture.rs
+@@ -2323,6 +2323,41 @@
+     true
+ }
+ 
++/// The state Windows gives a page, as [`os_state`] asks it.
++pub(crate) enum OsState {
++    /// No allocation covers the address.
++    Free,
++    /// Reserved, with no memory committed behind it.
++    Reserved,
++    /// Committed memory.
++    Committed,
++}
++
++/// The state of the page `at` lies on: free, reserved but not committed,
++/// or committed. One `VirtualQuery` over that page and no byte of it read
++/// (the working-set ask [`committed`] counts on cannot say free from
++/// reserved), for pages that are turned down and never touched: to tell a
++/// wrong address decode (mostly free) from memory the title reserved but
++/// never filled, or memory that is there while our books missed it. An
++/// ask that fails counts as free, as a failed [`committed_by_query`]
++/// counts the memory not committed.
++pub(crate) fn os_state(at: *const u8) -> OsState {
++    use windows_sys::Win32::System::Memory::{
++        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
++    };
++    // SAFETY: plain data filled in by the query.
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a valid out pointer of the right size.
++    if unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) } == 0 {
++        return OsState::Free;
++    }
++    match info.State {
++        MEM_COMMIT => OsState::Committed,
++        MEM_RESERVE => OsState::Reserved,
++        _ => OsState::Free,
++    }
++}
++
+ /// How many bytes of `[at, at + len)` are committed memory: all of a
+ /// texture that is there, some of one streaming in (its smaller mips lie
+ /// at the start of its memory, and their pages are mapped first), none of
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -114,6 +114,9 @@
+ /// A page turned down that is served within that many frames of the first
+ /// time was only asked for early (a structure built after the ray ran).
+ const SOON: u64 = 8;
++/// Pages a report window asks the OS about, at most: one ask can take
++/// milliseconds inside a large title block (texture.rs, round 6).
++const OS_ASKS: u64 = 64;
+ 
+ /// What a draw or dispatch does with title memory by address.
+ #[derive(Clone, Copy, PartialEq)]
+@@ -227,6 +230,17 @@
+     outside: u64,
+     /// Pages turned down or given back past the [`KEPT`] places of a table.
+     unkept: u64,
++    /// Of the pages turned down: what Windows said of the page, asked once
++    /// each time ([`crate::texture::os_state`]).
++    os_free: u64,
++    os_reserved: u64,
++    os_committed: u64,
++    /// Of the pages turned down: those our books know (a page we hold, or
++    /// one inside a title buffer our books name) yet judged not the
++    /// title's memory.
++    known: u64,
++    /// Pages asked about this window (the shares above are of these).
++    os_asked: u64,
+     back: u64,
+     /// Pages looked at, bytes that changed, packed structures sent.
+     looked: u64,
+@@ -333,6 +347,22 @@
+             if committed {
+                 self.stats.unwatched += 1;
+             }
++            // What Windows says of a page turned down (one ask, no byte of
++            // it read), and whether our books know it all the same.
++            // A sample: pages new to this window's ledger, at most OS_ASKS.
++            if !self.turned.contains_key(&page) && self.stats.os_asked < OS_ASKS {
++                self.stats.os_asked += 1;
++                match crate::texture::os_state(at as *const u8) {
++                    crate::texture::OsState::Free => self.stats.os_free += 1,
++                    crate::texture::OsState::Reserved => self.stats.os_reserved += 1,
++                    crate::texture::OsState::Committed => self.stats.os_committed += 1,
++                }
++            }
++            if self.pages.contains_key(&page)
++                || crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
++            {
++                self.stats.known += 1;
++            }
+             if let Some(turned) = self.turned.get_mut(&page) {
+                 turned.times += 1;
+             } else if self.turned.len() < KEPT {
+@@ -856,7 +886,8 @@
+              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; of the pages turned down {:.1} committed but not watched; \
+              the {} distinct pages turned down since the last line ({} not kept: a table was full): {:.0} % served before, {:.0} % served within 8 frames, \
+-             {:.0} % turned down in at least half the frames, and {:.0} % of the pages that had no copy outside the directory",
++             {:.0} % turned down in at least half the frames, and {:.0} % of the pages that had no copy outside the directory; \
++             of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know",
+             self.pages.len(),
+             (self.pages.len() as u64 * PAGE) >> 20,
+             self.arenas.len(),
+@@ -885,7 +916,11 @@
+             100.0 * served as f64 / distinct.max(1) as f64,
+             100.0 * soon as f64 / distinct.max(1) as f64,
+             100.0 * often as f64 / distinct.max(1) as f64,
+-            100.0 * s.outside as f64 / s.faults.max(1) as f64
++            100.0 * s.outside as f64 / s.faults.max(1) as f64,
++            100.0 * s.os_free as f64 / s.os_asked.max(1) as f64,
++            100.0 * s.os_reserved as f64 / s.os_asked.max(1) as f64,
++            100.0 * s.os_committed as f64 / s.os_asked.max(1) as f64,
++            100.0 * s.known as f64 / s.unknown.max(1) as f64
+         );
+         self.stats.from = Some((now, self.frame));
+     }

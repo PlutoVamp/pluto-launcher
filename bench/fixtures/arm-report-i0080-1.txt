@@ -1,0 +1,9 @@
+== memory
+Kernel line: NVRM: GPU0 nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY] (0x00000051) returned from _memdescAllocInternal(pMemDesc) @ mem_desc.c:1196
+  card memory           1293 MB before -> 10965 of 12227 MB at most (89 %)
+  RAM free              18892 MB before -> 3200 MB at least; swap in use 21108 MB at most
+  driver errors         4
+bench.sh: !! FAULT: 6 driver/kernel fault line(s) during 'i0080-1'; this arm is not a row
+bench.sh: save fingerprint c365664ce8ed986c (15 files)
+== i0080-1: world at 53s
+bench.sh: !! FAULT: 6 driver/kernel fault line(s) during 'i0080-1'; this arm is not a row

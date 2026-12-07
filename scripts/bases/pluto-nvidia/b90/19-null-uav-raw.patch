@@ -1,0 +1,108 @@
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index 0ea0fce..1d861e4 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -6463,13 +6463,19 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
+ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     let Some(host) = host() else { return };
+     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+-    // Unordered views: whether a buffer, and the title's view dimension.
+-    let (buffer, dimension) = match view {
++    // Unordered views: whether a buffer, the title's view dimension, and
++    // the view words (its format, stride and raw flag say the null's kind).
++    let (buffer, dimension, words) = match view {
+         View::Unordered(r, _, desc) => (
+             is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
+             desc.map(|d| d[1]),
++            *desc,
++        ),
++        View::Placed(true, resource, desc) => (
++            resource[0] == 1,
++            Some(desc[1]),
++            Some(desc[..10].try_into().unwrap_or([0; 10])),
+         ),
+-        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+         // Shader views of buffers read nothing through a null buffer view:
+         // a null 2D view where the shader expects a buffer is a mismatch
+         // the hardware does not survive in general (GPU-based validation
+@@ -6491,11 +6497,30 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+         }
+         _ => return null_view(at),
+     };
++    // A structured or raw buffer view is made raw on the host, and translated
++    // shaders read untyped buffers through raw handles: the null must be raw
++    // too, or the pair is a mismatch (a typed R32_UINT null under a raw
++    // handle; larp `32c7a37`).
++    let raw = words.is_some_and(|w| {
++        // SAFETY: a buffer view's union member.
++        let b = unsafe { uav_desc(&w).Anonymous.Buffer };
++        crate::nullkind::raw_uav_null(
++            b.StructureByteStride,
++            b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
++            w[0],
++        )
++    });
+     let desc = if buffer {
+         D3D12_UNORDERED_ACCESS_VIEW_DESC {
+-            Format: DXGI_FORMAT_R32_UINT,
++            Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_R32_UINT },
+             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+-            ..Default::default()
++            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                Buffer: D3D12_BUFFER_UAV {
++                    NumElements: 1,
++                    Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { Default::default() },
++                    ..Default::default()
++                },
++            },
+         }
+     } else {
+         null_uav_desc(dimension)
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index b5f6ae3..180dbd7 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -88,6 +88,7 @@ mod sampler;
+ pub mod shader_cache;
+ #[cfg(windows)]
+ mod memory;
++mod nullkind;
+ #[cfg(windows)]
+ mod shadow;
+ #[cfg(windows)]
+diff --git a/crates/pluto-gpu/src/nullkind.rs b/crates/pluto-gpu/src/nullkind.rs
+new file mode 100644
+index 0000000..25b32d8
+--- /dev/null
++++ b/crates/pluto-gpu/src/nullkind.rs
+@@ -0,0 +1,30 @@
++//! The kind of a null unordered buffer view: typed, or raw when the title's
++//! view is unstructured bytes.
++//!
++//! A structured or raw buffer view is made raw on the host (a raw view of the
++//! same bytes), and translated shaders read untyped buffers through raw
++//! handles (byte loads, stores and atomics). A null written in its place must
++//! be raw too: a typed R32_UINT null under a raw handle is the mismatched pair
++//! GPU-based validation names (larp `32c7a37`).
++
++/// Whether a buffer's unordered access view, as the title described it, is
++/// unstructured bytes and so needs a raw null: a structured view (a stride),
++/// the raw flag, or an unknown format. A typed format (`R32_UINT`, say) keeps
++/// the typed null.
++pub(crate) fn raw_uav_null(stride: u32, raw_flag: bool, format: u32) -> bool {
++    stride > 0 || raw_flag || format == 0
++}
++
++#[cfg(test)]
++mod tests {
++    use super::raw_uav_null;
++
++    #[test]
++    fn follows_the_view_kind() {
++        assert!(raw_uav_null(16, false, 0), "structured (stride, unknown format)");
++        assert!(raw_uav_null(0, true, 39), "raw flag (R32_TYPELESS)");
++        assert!(raw_uav_null(0, false, 0), "unknown format, no stride");
++        assert!(!raw_uav_null(0, false, 41), "typed R32_UINT");
++        assert!(!raw_uav_null(0, false, 28), "typed R8G8B8A8_UNORM");
++    }
++}

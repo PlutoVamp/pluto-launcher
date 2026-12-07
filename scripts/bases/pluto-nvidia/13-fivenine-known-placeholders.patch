@@ -1,0 +1,85 @@
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index 4db8ee8..4f0ac86 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -143,5 +143,5 @@ pub use shadow::title_memory_write_combined;
+ pub use watch::{
+     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
++    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write,
+ };
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+index 151de09..45e3b48 100644
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -1372,7 +1372,46 @@ fn placeholder(block: usize) -> bool {
+             std::ptr::null_mut(),
+         )
+     };
+-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
++    if status >= 0 {
++        return region.region_type & PLACEHOLDER_RESERVATION != 0;
++    }
++    // Wine has no class 7 (and its class 6 says no kind): what the runtime
++    // reserved as placeholders for the title answers instead. Asked of Wine,
++    // no hole was ever known and every asking put a question to it for each
++    // of its holes, about 10,000 a frame while the world streamed in, each
++    // walking Wine's page table under its one lock. From FiveNine's
++    // pluto-proton 473d815.
++    let at = block * BLOCK;
++    PLACEHOLDERS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .range(..=at)
++        .next_back()
++        .is_some_and(|(_, end)| at < *end)
++}
++
++/// The placeholder reservations the runtime made for the title, start to end
++/// (for [`placeholder`] where the host cannot tell).
++static PLACEHOLDERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
++
++/// The runtime reserved `[at, at + len)` for the title as a placeholder,
++/// into which only views (or allocations) come.
++pub fn title_placeholder_reserved(at: usize, len: usize) {
++    if len != 0 {
++        PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
++    }
++}
++
++/// The title frees `[at, at + len)` (no length: the allocation at `at`):
++/// no placeholder reservation there is known any more, and one cut by that
++/// is only asked of the host again.
++fn placeholders_freed(at: usize, len: usize) {
++    let end = if len == 0 { at + 1 } else { at.saturating_add(len) };
++    let mut p = PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner());
++    let gone: Vec<usize> = p.range(..end).filter(|(_, e)| **e > at).map(|(s, _)| *s).collect();
++    for start in gone {
++        p.remove(&start);
++    }
+ }
+ 
+ /// The runtime gave the title memory at `[at, at + len)`, allocated or
+@@ -2852,6 +2891,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
+ /// was noted of its blocks (guarded, clean, absent) would be taken for true
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
++    placeholders_freed(at, len);
+     crate::shadow::write_combined_freed(at, len);
+     let mut g = guards();
+     let first = at / BLOCK;
+diff --git a/crates/pluto-hle/src/modules/xmem.rs b/crates/pluto-hle/src/modules/xmem.rs
+index 7a2c4a8..5db8fda 100644
+--- a/crates/pluto-hle/src/modules/xmem.rs
++++ b/crates/pluto-hle/src/modules/xmem.rs
+@@ -184,6 +184,9 @@ pub extern "system" fn XMemVirtualAlloc(
+     if !at.is_null() && !placeholder {
+         pluto_gpu::title_memory_allocated(at as usize, size);
+     }
++    if !at.is_null() && placeholder {
++        pluto_gpu::title_placeholder_reserved(at as usize, size);
++    }
+     // Write-combined: memory the title's CPU writes and does not read.
+     if !at.is_null() && asked & 0x400 != 0 {
+         pluto_gpu::title_memory_write_combined(at as usize, size);

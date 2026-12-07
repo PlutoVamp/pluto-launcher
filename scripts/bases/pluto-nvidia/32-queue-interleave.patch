@@ -1,0 +1,102 @@
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index 91c529a..28b4281 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -1330,6 +1330,9 @@ impl Due {
+         // By the number of the write, counted over the run.
+         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
++        if queue_interleave() {
++            return interleaved(&again, &fresh, max);
++        }
+         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
+         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+         let (mut new, mut old) = (0, fresh.len());
+@@ -1347,6 +1350,61 @@ impl Due {
+     }
+ }
+ 
++/// Whether the slots due are served in turns, one looked at before and one
++/// never looked at, each side newest and oldest write in turns
++/// (`PLUTO_QUEUE_INTERLEAVE=1`; off: every slot looked at before first, as
++/// before). With the card short of room the pass stops at its time before
++/// it reaches the slots never looked at (user run 2026-11-27 in the city:
++/// 45-108 of ~200 passes in 5 s stopped at their time, 9,000-19,000 slots
++/// looked at again and found unchanged in 5 s, the oldest due slot never
++/// uploaded written up to 1,350 frames before). From RAZDA4A-XEN f8bbae3
++/// (`TextureQueue::in_order`).
++fn queue_interleave() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_QUEUE_INTERLEAVE").is_some_and(|v| v == "1"))
++}
++
++/// [`Due::ordered`] with [`queue_interleave`]: `again` and `fresh` sorted
++/// newest write first.
++fn interleaved(
++    again: &[(u64, u32, u64, Option<Checked>)],
++    fresh: &[(u64, u32, u64)],
++    max: usize,
++) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
++    let cap = max.min(again.len() + fresh.len());
++    let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
++    let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
++    let (mut a_new, mut a_old, mut a_take_new) = (0, again.len(), true);
++    let (mut f_new, mut f_old, mut f_take_new) = (0, fresh.len(), true);
++    while order.len() < max && (a_new < a_old || f_new < f_old) {
++        if a_new < a_old {
++            let a = if a_take_new {
++                a_new += 1;
++                &again[a_new - 1]
++            } else {
++                a_old -= 1;
++                &again[a_old]
++            };
++            a_take_new = !a_take_new;
++            order.push((a.1, a.2));
++            known.push(a.3);
++        }
++        if order.len() < max && f_new < f_old {
++            let f = if f_take_new {
++                f_new += 1;
++                &fresh[f_new - 1]
++            } else {
++                f_old -= 1;
++                &fresh[f_old]
++            };
++            f_take_new = !f_take_new;
++            order.push((f.1, f.2));
++            known.push(None);
++        }
++    }
++    (order, known)
++}
++
+ impl TextureQueue {
+     /// The entry of `index` if it is still the write the pass was handed.
+     fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
+@@ -6700,6 +6758,25 @@ mod tests {
+         assert_eq!((order.len(), known.len()), (1, 1));
+     }
+ 
++    /// In turns ([`queue_interleave`]): a slot looked at before, then one
++    /// never looked at; each side newest, oldest, next newest; what is
++    /// known of each stays beside it; `max` cuts the order.
++    #[test]
++    fn interleaved_slots_alternate_looked_at_and_fresh() {
++        let k = |n: u64| Some((n, 0, 0, 0, 0));
++        // Newest write first, as `Due::ordered` sorts them.
++        let again = [(0, 10, 40, k(10)), (0, 11, 30, k(11)), (0, 12, 20, None)];
++        let fresh = [(0, 20, 9), (0, 21, 8), (0, 22, 7), (0, 23, 6)];
++        let (order, known) = super::interleaved(&again, &fresh, 100);
++        let slots: Vec<u32> = order.iter().map(|o| o.0).collect();
++        assert_eq!(slots, [10, 20, 12, 23, 11, 21, 22]);
++        assert_eq!(known, [k(10), None, None, None, k(11), None, None]);
++        let (order, known) = super::interleaved(&again, &fresh, 3);
++        assert_eq!((order.len(), known.len()), (3, 3));
++        let (order, _) = super::interleaved(&[], &fresh, 100);
++        assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [20, 23, 21, 22]);
++    }
++
+     /// What the pass tells of several slots under one take of the lock ends
+     /// as told slot by slot.
+     #[test]

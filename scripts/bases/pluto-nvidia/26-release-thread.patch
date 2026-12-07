@@ -1,0 +1,65 @@
+From 4285f50d2da65c34519adc7a655c10ba7f4de5e4 Mon Sep 17 00:00:00 2001
+From: CreepyTobi
+Date: Fri, 27 Nov 2026 20:34:18 +0100
+Subject: [PATCH] Port Marvisak's upstream 3e10052c: GPU: D3D12 objects freed
+ after a submission are released on a thread of their own
+
+bury() dropped retired resources and host copies on the thread that finished the submission (the submitting/relay thread). Under Wine each release is a vkd3d-proton/Vulkan free. They now go to a pluto-release thread; PLUTO_RELEASE_THREAD=0 drops them in place as before (on by default).
+
+Adapted to the fork's single RETIRED list.
+
+(pluto-linux-av 7bc9981)
+
+Co-Authored-By: Claude Opus 5.5
+Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
+---
+ crates/pluto-gpu/src/host.rs | 36 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 77e0e603..2163260b 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -526,7 +526,41 @@ fn bury(finished: u64) {
+         }
+         retired.drain(..n).collect()
+     };
+-    drop(done);
++    release_later(done);
++}
++
++/// Drops `done` on a thread of its own (`pluto-release`): releasing a
++/// D3D12 object is a call into the driver (under Wine and vkd3d-proton a
++/// Vulkan free each), and `bury` runs on the submitting thread
++/// (upstream 3e10052c: ~5 % of that thread in releases).
++/// `PLUTO_RELEASE_THREAD=0` drops them where they are buried, as before.
++fn release_later(done: Vec<(u64, Retired)>) {
++    static SEND: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
++    let send = SEND.get_or_init(|| {
++        if std::env::var_os("PLUTO_RELEASE_THREAD").is_some_and(|v| v == "0") {
++            return None;
++        }
++        let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
++        std::thread::Builder::new()
++            .name("pluto-release".into())
++            .spawn(move || {
++                for batch in rx {
++                    drop(batch);
++                }
++            })
++            .ok()
++            .map(|_| Mutex::new(tx))
++    });
++    match send {
++        Some(tx) => {
++            let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
++            if let Err(std::sync::mpsc::SendError(done)) = tx.send(done) {
++                drop(tx);
++                drop(done);
++            }
++        }
++        None => drop(done),
++    }
+ }
+ 
+ /// Objects [`retire`] dropped at once (no submission was running) and

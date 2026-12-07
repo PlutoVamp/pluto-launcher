@@ -1,0 +1,287 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 2dba201..b79280d 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -10893,6 +10893,9 @@ impl Meter {
+                     );
+                     census_line(budget, used, vm.map_or(0, |m| m[3] >> 20));
+                 }
++                // Beside the census, when asked for (PLUTO_MEM_ATTRIB=1):
++                // what the system says we hold, against what we count.
++                card_memory_attribution();
+                 let [looks, mapped, same, staged, all, made, views] =
+                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
+@@ -11278,6 +11281,7 @@ impl Host {
+                         p.composer = None;
+                     }
+                     (p.width, p.height, p.format) = (width, height, format);
++                    note_present_images(width, height, format);
+                     tracing::info!(
+                         width,
+                         height,
+@@ -11533,6 +11537,7 @@ impl Host {
+     pub(crate) fn drop_presenter(&self) {
+         settle_now(WHY_SYNC);
+         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        forget_present_images();
+     }
+ 
+     fn presenter(
+@@ -11598,6 +11603,7 @@ impl Host {
+             copy.close();
+             tracing::info!(width, height, format = format.0, "presenting to a window");
+             self.log_video_memory("right after the swap chain is made");
++            note_present_images(width, height, format);
+             Ok(Presenter {
+                 swap_chain,
+                 width,
+@@ -11630,17 +11636,54 @@ impl Host {
+ /// `PLUTO_VRAM_BUDGET_MB` cap), for [`census_line`].
+ pub(crate) static FIRST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+-fn census_line(budget: u64, used: u64, shared: u64) {
++/// The census's parts, in MB: the kinds [`census_line`] names, and their
++/// sum (`named`), so the attribution line ([`card_memory_attribution`])
++/// holds the same arithmetic as the census without a second copy of it.
++struct Census {
++    /// Host copies of textures the title fills, and other host textures
++    /// (render targets, depth twins, textures the host writes).
++    filled: u64,
++    others: u64,
++    /// Texture blocks and their free part; placed textures lie in blocks.
++    blocks: u64,
++    free: u64,
++    staging: u64,
++    buffers: u64,
++    before: u64,
++    windows: u64,
++    bar: u64,
++    /// The sum of the kinds above: what our census names.
++    named: u64,
++}
++
++/// Reads the counters the census is kept in (any build), once.
++fn census() -> Census {
+     use std::sync::atomic::Ordering::Relaxed;
+     let filled = crate::resource::KINDS[1].load(Relaxed) >> 20;
+     let others = (crate::resource::HOST_TEXTURES[1].load(Relaxed) >> 20).saturating_sub(filled);
+     let [blocks, staging] = crate::pool::block_bytes().map(|b| b >> 20);
+     let free = crate::pool::texture_room() >> 20;
+     let [buffers, before, windows, bar] = crate::shadow::card_parts().map(|b| b >> 20);
+-    let loose = crate::shadow::loose_bytes() >> 20;
+     // Placed textures lie in blocks and count there; the others are their own.
+     let held_in_blocks = blocks.saturating_sub(free);
+-    let named = blocks + (filled + others).saturating_sub(held_in_blocks) + buffers + before + windows + bar;
++    Census {
++        filled,
++        others,
++        blocks,
++        free,
++        staging,
++        buffers,
++        before,
++        windows,
++        bar,
++        named: blocks + (filled + others).saturating_sub(held_in_blocks) + buffers + before + windows + bar,
++    }
++}
++
++fn census_line(budget: u64, used: u64, shared: u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let Census { filled, others, blocks, free, staging, buffers, before, windows, bar, named } = census();
++    let loose = crate::shadow::loose_bytes() >> 20;
+     let first = FIRST_BUDGET.load(Relaxed) >> 20;
+     tracing::info!(
+         "the card's memory by kind: {filled} MB host copies of textures the title fills, {others} MB other host textures \
+@@ -11663,6 +11706,129 @@ fn census_line(budget: u64, used: u64, shared: u64) {
+     );
+ }
+ 
++/// `PLUTO_MEM_ATTRIB=1` (only that value; default off): the card's memory
++/// is attributed beside the census every 5 s ([`card_memory_attribution`]).
++fn mem_attrib() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("PLUTO_MEM_ATTRIB").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The adapter's memory for this process as the system accounts it, raw (no
++/// `PLUTO_VRAM_BUDGET_MB` cap), in bytes: the card's own budget and use,
++/// then the PC's memory shared with the card. `None` without the host.
++fn raw_video_memory() -> Option<[(u64, u64); 2]> {
++    let adapter = host()?.adapter.as_ref()?;
++    let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
++    let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
++    // SAFETY: plain queries that fill our structures.
++    unsafe {
++        adapter
++            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
++            .ok()?;
++        adapter
++            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
++            .ok()?;
++    }
++    Some([(own.Budget, own.CurrentUsage), (shared.Budget, shared.CurrentUsage)])
++}
++
++/// The present images as last made, for [`card_memory_attribution`]: their
++/// width and height, and the bytes `BUFFERS` of them take. Zeroed when no
++/// swap chain is kept any more ([`Host::drop_presenter`]).
++static PRESENT_IMAGES: ([AtomicU32; 2], std::sync::atomic::AtomicU64) = (
++    [const { AtomicU32::new(0) }; 2],
++    std::sync::atomic::AtomicU64::new(0),
++);
++
++/// Notes the swap chain's present images ([`Presenter`]): their size and
++/// the bytes `BUFFERS` of them take, for [`card_memory_attribution`].
++fn note_present_images(width: u32, height: u32, format: DXGI_FORMAT) {
++    let bytes = crate::resource::element(format.0 as u32).map_or(0, |(element, block)| {
++        u64::from(width).div_ceil(block) * u64::from(height).div_ceil(block) * element * u64::from(BUFFERS)
++    });
++    PRESENT_IMAGES.0[0].store(width, Ordering::Relaxed);
++    PRESENT_IMAGES.0[1].store(height, Ordering::Relaxed);
++    PRESENT_IMAGES.1.store(bytes, Ordering::Relaxed);
++}
++
++/// [`Host::drop_presenter`]: no present images are kept after it.
++fn forget_present_images() {
++    PRESENT_IMAGES.0[0].store(0, Ordering::Relaxed);
++    PRESENT_IMAGES.0[1].store(0, Ordering::Relaxed);
++    PRESENT_IMAGES.1.store(0, Ordering::Relaxed);
++}
++
++/// One line, every 5 s beside the census, that attributes the card's memory
++/// the system accounts to this process (`PLUTO_MEM_ATTRIB=1`, default off):
++/// the raw budget and use of the card's own memory and of the PC's shared
++/// with it, what our census names of the card's part, and the difference --
++/// what our layer does not count: vkd3d-proton's own allocations
++/// (descriptor heaps, its memory pool, the Vulkan swap chain's images),
++/// DLSS/Streamline's own resources, and the driver's per-context buffers.
++/// The sizes of two suspects our layer knows (the present images, the
++/// DLSS upscaling) are named with it. Off, this costs nothing; on, one pair
++/// of adapter queries every 5 s.
++fn card_memory_attribution() {
++    if !mem_attrib() {
++        return;
++    }
++    let Some([(own_budget, own_used), (shared_budget, shared_used)]) = raw_video_memory() else {
++        return;
++    };
++    let Census { named, .. } = census();
++    let mb = |bytes: u64| bytes >> 20;
++    // The difference can be negative in the first seconds, before our
++    // counters fill while the driver already accounts its own to us.
++    tracing::info!(
++        "card memory attribution (PLUTO_MEM_ATTRIB=1): this process holds {} MB of the card's own memory of a budget of \
++         {} MB, and {} MB of the PC's shared with the card (budget {} MB); our census names {} MB of the card's part, \
++         {} MB is outside it (vkd3d-proton's own, the present images, DLSS/Streamline's, the driver's per-context buffers)",
++        mb(own_used),
++        mb(own_budget),
++        mb(shared_used),
++        mb(shared_budget),
++        named,
++        mb(own_used) as i64 - named as i64
++    );
++    // The sizes our layer knows of the suspects named above. The present
++    // images are the driver's allocations for our swap chain (outside the
++    // census); the DLSS output texture is one of our host copies (inside
++    // the census), named for its size, while DLSS's own history and
++    // buffers are not ours to count.
++    let present_bytes = PRESENT_IMAGES.1.load(Ordering::Relaxed);
++    let dlss = crate::streamline::dlss_upscale();
++    if present_bytes == 0 && dlss.is_none() {
++        return;
++    }
++    let present = if present_bytes == 0 {
++        "no present images kept".to_string()
++    } else {
++        format!(
++            "the present images {} MB ({} buffers of {}x{}: the driver's for our swap chain, outside our census)",
++            present_bytes >> 20,
++            BUFFERS,
++            PRESENT_IMAGES.0[0].load(Ordering::Relaxed),
++            PRESENT_IMAGES.0[1].load(Ordering::Relaxed)
++        )
++    };
++    let dlss = dlss.map_or_else(
++        || "no DLSS upscaling recorded".to_string(),
++        |(mode, render, output, bytes)| {
++            format!(
++                "the DLSS upscaling (mode {}) renders {}x{} to {}x{}, its output texture {} MB (a host copy, inside \
++                 our census; DLSS's own history and buffers are not ours to count)",
++                crate::streamline::plan::sl_mode_name(mode),
++                render[0],
++                render[1],
++                output[0],
++                output[1],
++                bytes >> 20
++            )
++        },
++    );
++    tracing::info!("card memory attribution, the sizes we know: {present}; {dlss}");
++}
++
+ /// A visible top-level window of this process: the one the title made, if
+ /// it made one.
+ fn title_window() -> Option<HWND> {
+diff --git a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
+index 6955b86..d3d7df1 100644
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -275,6 +275,31 @@ fn calls() -> std::sync::MutexGuard<'static, Calls> {
+     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// The last DLSS upscaling recorded ([`record`]): its mode, its render and
++/// output sizes, and its output texture's bytes, for the card-memory
++/// attribution line (`crate::host::card_memory_attribution`). The mode is
++/// zero until the first is recorded.
++static DLSS_SIZES: ([AtomicU32; 5], AtomicU64) = (
++    [const { AtomicU32::new(0) }; 5],
++    AtomicU64::new(0),
++);
++
++/// The last DLSS upscaling recorded, for the attribution line
++/// ([`crate::host::card_memory_attribution`]): its mode
++/// ([`plan::sl_mode_name`] names it), its render and output sizes, and its
++/// output texture's bytes. `None` before the first ([`record`]).
++pub(crate) fn dlss_upscale() -> Option<(u32, [u32; 2], [u32; 2], u64)> {
++    let mode = DLSS_SIZES.0[0].load(Relaxed);
++    (mode != 0).then(|| {
++        (
++            mode,
++            [DLSS_SIZES.0[1].load(Relaxed), DLSS_SIZES.0[2].load(Relaxed)],
++            [DLSS_SIZES.0[3].load(Relaxed), DLSS_SIZES.0[4].load(Relaxed)],
++            DLSS_SIZES.1.load(Relaxed),
++        )
++    })
++}
++
+ /// Latency markers set where the title does what they name
+ /// (`PLUTO_FRAMEGEN_MARKERS`, on unless `0`), for frame generation's and
+ /// Reflex's pacing: the simulation begins when the title's frame does (its
+@@ -1182,6 +1207,24 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
+     }
+     let changed = calls.last != Some((mode, camera.render, output));
+     calls.last = Some((mode, camera.render, output));
++    // A new mode or size: note the sizes and the output texture's bytes for
++    // the attribution line (crate::host::card_memory_attribution).
++    if changed && let Some(bytes) = textures[OUTPUT].as_ref().and_then(|(texture, _)| {
++        // SAFETY: a live texture of the upscaling.
++        let desc = unsafe { texture.GetDesc() };
++        crate::resource::element(desc.Format.0 as u32).map(|(element, block)| {
++            desc.Width.div_ceil(block) * u64::from(desc.Height).div_ceil(block) * element
++        })
++    }) {
++        let [render_w, render_h] = camera.render;
++        let [output_w, output_h] = output;
++        DLSS_SIZES.0[0].store(mode, Relaxed);
++        DLSS_SIZES.0[1].store(render_w, Relaxed);
++        DLSS_SIZES.0[2].store(render_h, Relaxed);
++        DLSS_SIZES.0[3].store(output_w, Relaxed);
++        DLSS_SIZES.0[4].store(output_h, Relaxed);
++        DLSS_SIZES.1.store(bytes, Relaxed);
++    }
+     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+     // SAFETY: constants for this frame and viewport.

@@ -1,0 +1,17 @@
+== performance (14 frame reports over 66 s)
+  fps                   25.9 median, 21.6 low (p10), 21.6 worst 5 s
+  ms/frame              38.5   30 fps = 33.3
+  preparing (CPU)       26.1 ms
+    copies              14.3 ms, 40 MB
+    textures            1.6 ms, 24 MB
+  on the GPU            1.1 ms
+  copying back          6.8 ms, 11 MB
+  card queue busy       89 % of the time something of ours queued   submitting thread waited 1.5 ms/frame for the card
+== shaders and pipelines
+== memory
+  card memory           1332 MB before -> 11006 of 12227 MB at most (90 %)
+  RAM free              19353 MB before -> 2592 MB at least; swap in use 17959 MB at most
+  driver errors         0
+bundle_release2=0
+bench.sh: save fingerprint c365664ce8ed986c (15 files)
+== bundle-release2: world at 53s

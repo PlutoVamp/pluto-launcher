@@ -1,0 +1,66 @@
+--- a/crates/pluto-gpu/src/pipeline/make.rs
++++ b/crates/pluto-gpu/src/pipeline/make.rs
+@@ -169,7 +169,23 @@
+         self.made.get_or_init(|| {
+             let began = Instant::now();
+             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
++            let ms = began.elapsed().as_millis() as u64;
++            super::library::note_time(&self.key, ms);
++            if hitch_ms().is_some_and(|most| ms >= most) {
++                // `asked`: a draw or dispatch wanted it already (a wait or a
++                // drop in the frame); `listed`: drawn with in an earlier run
++                // (so in the driver's cache unless that was lost).
++                tracing::info!(
++                    ms,
++                    asked = self.asked_ms.load(Ordering::Relaxed) != 0,
++                    listed = super::library::wanted_early(&self.key),
++                    screen = self.screen,
++                    made = made.is_some(),
++                    key = %self.key,
++                    shaders = %hashes(self),
++                    "pipeline hitch: made slowly"
++                );
++            }
+             made
+         });
+         let (lock, done) = &DONE;
+@@ -213,6 +229,17 @@
+     hashes.join("+")
+ }
+ 
++/// `PLUTO_PIPELINE_HITCH_MS=<ms>` (unset or 0: off): every pipeline that
++/// takes that long to make, and every wait of a draw or dispatch for its
++/// pipeline that long, gets a line (`pipeline hitch:`), to tell in play
++/// whether a hitch was a pipeline, a cold one or one the driver's cache had.
++fn hitch_ms() -> Option<u64> {
++    static MS: OnceLock<Option<u64>> = OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("PLUTO_PIPELINE_HITCH_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0)
++    })
++}
++
+ /// Signalled whenever a worker has made a pipeline.
+ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+ 
+@@ -507,6 +534,20 @@
+     }
+     drop(held);
+     let waited = started.elapsed().min(left);
++    if hitch_ms().is_some_and(|most| waited.as_millis() as u64 >= most) {
++        tracing::info!(
++            ms = waited.as_millis() as u64,
++            budget_ms = left.as_millis() as u64,
++            made = p.made.get().is_some(),
++            first,
++            screen,
++            frame,
++            queued = WAITING.load(Ordering::Relaxed),
++            key = %p.key,
++            shaders = %hashes(p),
++            "pipeline hitch: a draw waited"
++        );
++    }
+     if counted {
+         WAITS[0].fetch_add(1, Ordering::Relaxed);
+         WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);

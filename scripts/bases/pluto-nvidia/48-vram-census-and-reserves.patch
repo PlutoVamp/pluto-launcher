@@ -1,0 +1,508 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 53e5f19..a0b7d70 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -9617,8 +9617,9 @@ impl Meter {
+                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                 );
+                 // What the queue's room test (`crate::resource::room`) weighs.
++                let vm = host().and_then(|h| h.video_memory());
+                 if let Some([budget, used, blocks, buffers, targets, line]) =
+-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
++                    crate::resource::room_terms(vm)
+                 {
+                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+                     tracing::info!(
+@@ -9628,6 +9629,7 @@ impl Meter {
+                         line as f64 * 100.0 / budget.max(1) as f64,
+                         if weighed < line { "room" } else { "no room, new textures wait" }
+                     );
++                    census_line(budget, used, vm.map_or(0, |m| m[3] >> 20));
+                 }
+                 let [looks, mapped, same, staged, all, made, views] =
+                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+@@ -10323,6 +10325,52 @@ impl Host {
+     }
+ }
+ 
++/// One line of where our part of the card's memory is, in MB (every 5 s,
++/// beside the queue's room line), from counters kept in any build: host
++/// copies of textures the title fills, other host textures (render targets,
++/// depth twins, textures the host writes), texture blocks and their free
++/// part, staging blocks (upload memory: card memory under vkd3d-proton with
++/// resizable BAR), card sides of title buffers and their "before" twins,
++/// windows on the card and in card memory the CPU maps, the rest of our use
++/// (what none of these names: views, heaps, scratch, vkd3d's own), and how
++/// far the budget fell since the start beyond our own use.
++/// The first budget of the card's memory the system gave (bytes, after any
++/// `PLUTO_VRAM_BUDGET_MB` cap), for [`census_line`].
++pub(crate) static FIRST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++fn census_line(budget: u64, used: u64, shared: u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let filled = crate::resource::KINDS[1].load(Relaxed) >> 20;
++    let others = (crate::resource::HOST_TEXTURES[1].load(Relaxed) >> 20).saturating_sub(filled);
++    let [blocks, staging] = crate::pool::block_bytes().map(|b| b >> 20);
++    let free = crate::pool::texture_room() >> 20;
++    let [buffers, before, windows, bar] = crate::shadow::card_parts().map(|b| b >> 20);
++    let loose = crate::shadow::loose_bytes() >> 20;
++    // Placed textures lie in blocks and count there; the others are their own.
++    let held_in_blocks = blocks.saturating_sub(free);
++    let named = blocks + (filled + others).saturating_sub(held_in_blocks) + buffers + before + windows + bar;
++    let first = FIRST_BUDGET.load(Relaxed) >> 20;
++    tracing::info!(
++        "the card's memory by kind: {filled} MB host copies of textures the title fills, {others} MB other host textures \
++         (render targets, twins), {blocks} MB texture blocks ({free} MB of them free), {staging} MB staging blocks, \
++         {buffers} MB card sides of title buffers + {before} MB their twins, {windows} MB windows on the card, {bar} MB \
++         windows in mapped card memory; {} MB of our use of {used} MB named by none of these (includes ReBAR upload \
++         staging/scratch on NVIDIA); budget {budget} MB, {} MB under the first ({first} MB)",
++        used as i64 - named as i64,
++        first.saturating_sub(budget)
++    );
++    // The PC's memory the driver holds for us (pinned: never swapped, so a
++    // PC of 16-32 GB pushes the rest to swap/zram), as far as we count it.
++    let staged = crate::texture::live_staging_bytes() >> 20;
++    let [chunks, spare, uploads] = [2, 4, 7].map(|i| ALIVE[i].load(Relaxed) >> 20);
++    let (free, commit) = crate::residency::memory_free_mb();
++    tracing::info!(
++        "the PC's memory the card uses: {shared} MB in use by the system's count; of ours: {loose} MB loose windows \
++         ({bar} MB of them in BAR VRAM), {staged} MB texture staging alive, {staging} MB staging blocks, {chunks} MB \
++         lists' scratch ({spare} MB spare), {uploads} MB other uploads; PC {free} MB free, {commit} MB commit left"
++    );
++}
++
+ /// A visible top-level window of this process: the one the title made, if
+ /// it made one.
+ fn title_window() -> Option<HWND> {
+@@ -10394,9 +10442,14 @@ impl Host {
+         // the first world frame in runs 179 to 185, and the memory line,
+         // seconds later, was the first to show it. We reserve nothing
+         // and make the swap chain once, at the start.)
+-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++        static LAST: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
++        let last = {
++            let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
++            let prev = *guard;
++            *guard = now;
++            prev
++        };
+         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
+             tracing::info!(
+                 "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
+@@ -10406,10 +10459,23 @@ impl Host {
+                 last[1] >> 20,
+                 last[2] >> 20
+             );
++            // On NVIDIA under Linux the budget is our use plus what is free
++            // on the card: a fall our use does not show is memory someone
++            // took that is not counted as ours (the driver's for us, or
++            // another program's).
++            let ours = own.CurrentUsage as i64 - last[1] as i64;
++            let fell = last[0] as i64 - own.Budget as i64;
++            tracing::info!(
++                "of that change, {:+} MB are not in our use ({:+} MB of our use came or went); the host pipelines made last: {}",
++                (fell - ours) / (1 << 20),
++                ours / (1 << 20),
++                crate::pipeline::host::recent_pipelines()
++            );
+             self.log_video_memory("right after that change");
+         }
+         // (`PLUTO_VRAM_BUDGET_MB`: no more than that is taken as the budget)
+         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
++        FIRST_BUDGET.compare_exchange(0, budget, Ordering::Relaxed, Ordering::Relaxed).ok();
+         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+     }
+ 
+diff --git a/crates/pluto-gpu/src/pipeline/host.rs b/crates/pluto-gpu/src/pipeline/host.rs
+index cb82e70..8e695f3 100644
+--- a/crates/pluto-gpu/src/pipeline/host.rs
++++ b/crates/pluto-gpu/src/pipeline/host.rs
+@@ -402,6 +402,57 @@ pub(crate) struct HostPipeline {
+ }
+ 
+ /// Logs a pipeline that gets no host pipeline, once per reason.
++/// The last host pipelines made, oldest first: when (ms since the start)
++/// and their shaders. For the line that says the system moved the card's
++/// budget (`crate::host::Host::video_memory`): a step of ~1.29 GB, which our
++/// own use does not show, comes in the first world frames of every run, a
++/// second one in 38 % of them (60 bench logs, 2026-11-27/28), during bursts
++/// of pipeline making.
++static RECENT: std::sync::Mutex<std::collections::VecDeque<(u64, String)>> =
++    std::sync::Mutex::new(std::collections::VecDeque::new());
++
++/// [`RECENT`] as one line, newest last.
++pub(crate) fn recent_pipelines() -> String {
++    let now = crate::host::now_ms();
++    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
++    recent.iter().map(|(at, s)| format!("{s} {} ms ago", now.saturating_sub(*at))).collect::<Vec<_>>().join("; ")
++}
++
++/// Whether the card's budget is asked before and after each host pipeline
++/// is made (`PLUTO_BUDGET_PROBE=1`; off by default): a pipeline whose
++/// making lowers it by 128 MB or more is named.
++fn budget_probe() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_BUDGET_PROBE").is_some_and(|v| v == "1"))
++}
++
++/// The card's budget and our use of it now, if [`budget_probe`].
++fn probe_before(host: &crate::host::Host) -> Option<[u64; 2]> {
++    budget_probe().then(|| host.video_memory().map(|[budget, used, ..]| [budget, used])).flatten()
++}
++
++/// A host pipeline of `shaders` was made: noted in [`RECENT`]; with
++/// `before` ([`probe_before`]), said if the budget fell by 128 MB or more.
++fn pipeline_made(host: &crate::host::Host, shaders: &[Arc<Shader>], before: Option<[u64; 2]>) {
++    let name = format!("{shaders:?}");
++    if let Some([budget, used]) = before
++        && let Some([now, now_used, ..]) = host.video_memory()
++        && budget >= now + (128 << 20)
++    {
++        tracing::info!(
++            "the card's budget fell by {} MB while a host pipeline was made ({} MB of that in our own use): {name}, frame {}",
++            (budget - now) >> 20,
++            now_used.saturating_sub(used) >> 20,
++            crate::frame::current()
++        );
++    }
++    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
++    if recent.len() >= 8 {
++        recent.pop_front();
++    }
++    recent.push_back((crate::host::now_ms(), name));
++}
++
+ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+@@ -621,6 +672,7 @@ impl HostPipeline {
+                 ..Default::default()
+             };
+             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
++            let before = probe_before(host);
+             let made = super::library::pipeline(
+                 &name,
+                 // SAFETY: the description points at live data.
+@@ -637,6 +689,7 @@ impl HostPipeline {
+                 }
+             };
+             tracing::info!(?shaders, "host pipeline");
++            pipeline_made(host, shaders, before);
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
+                 compute: true,
+@@ -681,6 +734,7 @@ impl HostPipeline {
+                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                 &state,
+             );
++            let before = probe_before(host);
+             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+                 Ok(pso) => pso,
+                 Err(e) => {
+@@ -690,6 +744,7 @@ impl HostPipeline {
+                 }
+             };
+             tracing::info!(?shaders, "host mesh pipeline");
++            pipeline_made(host, shaders, before);
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
+                 compute: false,
+@@ -778,6 +833,7 @@ impl HostPipeline {
+                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+             )
+         };
++        let before = probe_before(host);
+         let mut made = make(&desc, &name(rect_gs.as_ref()));
+         if made.is_err() && rect_gs.is_some() {
+             // The host refused the geometry stage: once more without it.
+@@ -796,6 +852,7 @@ impl HostPipeline {
+             }
+         };
+         tracing::info!(?shaders, "host pipeline");
++        pipeline_made(host, shaders, before);
+         crate::host::name(&pso, || format!("{shaders:?}"));
+         tracing::debug!(
+             ?shaders,
+diff --git a/crates/pluto-gpu/src/pool.rs b/crates/pluto-gpu/src/pool.rs
+index 90fc7f5..eff2f0d 100644
+--- a/crates/pluto-gpu/src/pool.rs
++++ b/crates/pluto-gpu/src/pool.rs
+@@ -369,6 +369,17 @@ pub(crate) fn texture_room() -> u64 {
+     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+ }
+ 
++/// Bytes of all blocks of textures, held or not, and of blocks of staging
++/// buffers (upload memory: under vkd3d-proton with resizable BAR that is the
++/// card's memory too), for the census line (`crate::host`), any build.
++pub(crate) fn block_bytes() -> [u64; 2] {
++    // One lock at a time (an array of both would hold the first guard
++    // while taking the second).
++    let textures = lock(&TEXTURES).blocks() as u64 * BLOCK;
++    let staging = lock(&STAGING).blocks() as u64 * BLOCK;
++    [textures, staging]
++}
++
+ /// Whether the texture queue puts textures into the free space of texture
+ /// blocks while the card has no room for new ones (`PLUTO_POOL_HOLES=0`:
+ /// no, as before; `draw.rs` `heap_textures`).
+diff --git a/crates/pluto-gpu/src/residency.rs b/crates/pluto-gpu/src/residency.rs
+index 0e701e5..2cb800a 100644
+--- a/crates/pluto-gpu/src/residency.rs
++++ b/crates/pluto-gpu/src/residency.rs
+@@ -130,6 +130,12 @@ pub(crate) fn refresh() {
+     }
+ }
+ 
++/// The PC's free physical memory and commit left, in MB, for the census
++/// line (`crate::host`); zeros if the system does not say.
++pub(crate) fn memory_free_mb() -> (u64, u64) {
++    memory_status().map_or((0, 0), |s| (s.ullAvailPhys >> 20, s.ullAvailPageFile >> 20))
++}
++
+ pub(crate) fn headroom() -> Option<u64> {
+     let bytes = HEADROOM.load(Ordering::Relaxed);
+     (bytes != u64::MAX).then_some(bytes)
+diff --git a/crates/pluto-gpu/src/resource.rs b/crates/pluto-gpu/src/resource.rs
+index fe8db56..8e0e7c3 100644
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -1918,7 +1918,42 @@ pub(crate) fn targets_room_kept() -> u64 {
+     let (last, since) = targets_seen(last, since, targets, now);
+     GREW[0].store(last, Relaxed);
+     GREW[1].store(since, Relaxed);
+-    targets_kept(most, targets, now.saturating_sub(since), settle)
++    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
++    // Once the reserve was given up, a growth of 64 MiB (a scene's new
++    // target, or one made again after a fall) brings back what the targets
++    // do not hold of `most`, not what the growth needs: 797 MB in bench
++    // p41-base at 8,294 MB in use, 228-465 MB six times in a 10-minute city
++    // run (user run 3, 2026-11-27), each for the 20 s settle time, while
++    // thousands of textures waited. `PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB`
++    // (unset: as before) bounds what comes back to that many MB.
++    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    // Require past menu/initial loading frames so an 8 GB card sitting on the
++    // title screen >=20 s does not latch SETTLED before the world loads.
++    if kept == 0 && settle > 0 && crate::frame::current() >= 120 {
++        SETTLED.store(true, Relaxed);
++    }
++    targets_rearmed(kept, SETTLED.load(Relaxed), rearm_most())
++}
++
++/// `PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB` in bytes (`None` when unset).
++#[cfg(windows)]
++fn rearm_most() -> Option<u64> {
++    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        let mb = std::env::var("PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB").ok()?.trim().parse::<u64>().ok()?;
++        tracing::info!(mb, "room kept for render targets after they settled, at most (PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB)");
++        Some(mb.min(8192) << 20)
++    })
++}
++
++/// What [`targets_room_kept`] keeps of `kept` ([`targets_kept`]): once the
++/// reserve was given up (`settled`), at most `rearm` bytes, if set.
++#[cfg(any(windows, test))]
++fn targets_rearmed(kept: u64, settled: bool, rearm: Option<u64>) -> u64 {
++    match rearm {
++        Some(most) if settled => kept.min(most),
++        _ => kept,
++    }
+ }
+ 
+ /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
+@@ -4948,6 +4983,20 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(line_for(0), 0);
+     }
+ 
++    /// Once given up, the room kept for render targets comes back bounded
++    /// by `PLUTO_CARD_ROOM_FOR_TARGETS_REARM_MB`.
++    #[test]
++    fn room_for_targets_comes_back_bounded_once_settled() {
++        const MB: u64 = 1 << 20;
++        // Before settling, and without the switch: all of it.
++        assert_eq!(targets_rearmed(797 * MB, false, Some(256 * MB)), 797 * MB);
++        assert_eq!(targets_rearmed(797 * MB, true, None), 797 * MB);
++        // After: at most the switch's MB; less if less is kept.
++        assert_eq!(targets_rearmed(797 * MB, true, Some(256 * MB)), 256 * MB);
++        assert_eq!(targets_rearmed(100 * MB, true, Some(256 * MB)), 100 * MB);
++        assert_eq!(targets_rearmed(0, true, Some(256 * MB)), 0);
++    }
++
+     /// The room kept for render targets goes once the world's targets are
+     /// made and have stopped growing, and comes back when they grow again.
+     #[test]
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index 0e53f0e..fbf1be0 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -399,7 +399,99 @@ pub(crate) fn card_room_kept() -> u64 {
+     // no texture was made any more with 5 GB of the card free (session
+     // play-1125-0127: 1,453 passes refused, the ground and people black).
+     const SEEN: u64 = 1 << 30;
+-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
++    let kept =
++        card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed));
++    // With `PLUTO_CARD_ROOM_FOR_BUFFERS_SETTLE_MS` (unset or 0: as above,
++    // for the run), once that long has passed since the first copy, no more
++    // than twice what copies took in the last such time: the porch bench kept
++    // 276-281 MB from its first world frame to its end while copies came and
++    // went by a few MB (2026-11-28 p41-base), the city run 3 kept 279 down to
++    // 42 MB over ten minutes (about 4 MB of copies per 10 s), while the
++    // texture queue had no room in 116 of 133 looks. A copy is still made up
++    // to 97 hundredths of the budget (`card_room_for`); only the texture
++    // queue stops holding room back for copies that do not come.
++    let settle = buffers_settle_ms();
++    if settle == 0 {
++        return kept;
++    }
++    let state = *CARD_MADE.lock().unwrap_or_else(|e| e.into_inner());
++    buffers_settled_kept(kept, state, crate::host::now_ms(), settle)
++}
++
++/// `[first_ms, window_start_ms, current_bytes, previous_bytes]` for
++/// [`buffers_settle_ms`], guarded by a leaf mutex so concurrent readers in
++/// `card_room_kept()` never observe a torn rotation.
++static CARD_MADE: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
++
++/// Pure state transition when a card copy of `size` bytes is made at `now` ms.
++#[cfg(any(windows, test))]
++fn card_made_step(state: &mut [u64; 4], size: u64, now: u64, settle: u64) {
++    if settle == 0 {
++        return;
++    }
++    let now = now.max(1);
++    if state[0] == 0 {
++        state[0] = now;
++        state[1] = now;
++        state[2] = size;
++        state[3] = 0;
++        return;
++    }
++    let start = state[1];
++    if now >= start.saturating_add(settle) {
++        let previous = if now < start.saturating_add(settle.saturating_mul(2)) { state[2] } else { 0 };
++        state[3] = previous;
++        state[2] = size;
++        state[1] = now;
++    } else {
++        state[2] = state[2].saturating_add(size);
++    }
++}
++
++/// Pure settled reserve clamp given `state = [first, start, current, previous]`.
++#[cfg(any(windows, test))]
++fn buffers_settled_kept(kept: u64, state: [u64; 4], now: u64, settle: u64) -> u64 {
++    let [first, start, current, previous] = state;
++    if settle == 0 || first == 0 || now.saturating_sub(first) < settle {
++        return kept;
++    }
++    let recent = if now >= start.saturating_add(settle.saturating_mul(2)) {
++        0
++    } else if now >= start.saturating_add(settle) {
++        current
++    } else {
++        current.saturating_add(previous)
++    };
++    kept.min(recent.saturating_mul(2))
++}
++
++/// A card copy of `size` bytes was made at `now` (ms): counted in its window.
++fn card_made(size: u64, now: u64, settle: u64) {
++    if settle == 0 {
++        return;
++    }
++    let mut state = CARD_MADE.lock().unwrap_or_else(|e| e.into_inner());
++    card_made_step(&mut state, size, now, settle);
++}
++
++/// `PLUTO_CARD_ROOM_FOR_BUFFERS_SETTLE_MS` (0 when unset: the room for
++/// copies not made yet is kept for the run, as before; clamped to 10 min).
++fn buffers_settle_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        let ms = std::env::var("PLUTO_CARD_ROOM_FOR_BUFFERS_SETTLE_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(0)
++            .min(600_000);
++        if ms > 0 {
++            tracing::info!(
++                ms,
++                "room kept for card copies of title buffers: after this long, at most twice what copies took in as long (PLUTO_CARD_ROOM_FOR_BUFFERS_SETTLE_MS)"
++            );
++        }
++        ms
++    })
+ }
+ 
+ /// The copies in the card's memory, and with [`find_copied`] the same
+@@ -493,6 +585,24 @@ fn carded(shadow: &Arc<Shadow>) {
+ /// bytes; the waits for the card the fetches added and their microseconds.
+ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+ 
++/// The card's memory held by copies of title memory, in bytes, for the
++/// census line: card sides of title buffers, their "before" twins, windows'
++/// card sides, and windows in card memory the CPU maps (`PLUTO_WINDOWS_BAR_MB`).
++/// Total bytes of loose title-memory windows currently alive (`LIVE[1]`),
++/// for the memory census line (`crate::host`).
++pub(crate) fn loose_bytes() -> u64 {
++    LIVE[1].load(Ordering::Relaxed)
++}
++
++pub(crate) fn card_parts() -> [u64; 4] {
++    [
++        CARD_BYTES[0].load(Ordering::Relaxed),
++        CARD_BYTES[1].load(Ordering::Relaxed),
++        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
++        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
++    ]
++}
++
+ pub(crate) fn live_span_bytes() -> u64 {
+     CARD_BYTES[0].load(Ordering::Relaxed)
+         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+@@ -619,6 +729,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+     let buffer = ahead.or_else(|| host.uav_buffer(size));
+     if buffer.is_none() {
+         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
++    } else {
++        card_made(size, crate::host::now_ms(), buffers_settle_ms());
+     }
+     buffer
+ }
+@@ -6647,3 +6759,33 @@ pub(crate) fn near(va: u64) -> String {
+     }
+     text
+ }
++
++#[cfg(test)]
++mod buffers_settle_tests {
++    use super::{buffers_settled_kept, card_made_step};
++
++    #[test]
++    fn settles_after_window_and_rotates_cleanly() {
++        const MB: u64 = 1 << 20;
++        let settle = 20_000;
++        let mut st = [0u64; 4];
++        // First copy at t=5000 initializes both first and window start to 5000.
++        card_made_step(&mut st, 10 * MB, 5_000, settle);
++        assert_eq!(st, [5_000, 5_000, 10 * MB, 0]);
++        // Before first + settle (t=24_999): full reserve kept.
++        assert_eq!(buffers_settled_kept(280 * MB, st, 24_999, settle), 280 * MB);
++        // At t=25_000 (first + settle): recent = 10 MB -> capped to 20 MB.
++        assert_eq!(buffers_settled_kept(280 * MB, st, 25_000, settle), 20 * MB);
++        // Another copy at t=26_000 rotates current->previous.
++        card_made_step(&mut st, 4 * MB, 26_000, settle);
++        assert_eq!(st, [5_000, 26_000, 4 * MB, 10 * MB]);
++        assert_eq!(buffers_settled_kept(280 * MB, st, 30_000, settle), 28 * MB);
++        // After 2*settle with no copies: drops to 0.
++        assert_eq!(buffers_settled_kept(280 * MB, st, 70_000, settle), 0);
++        // Disabled (settle == 0): keeps full reserve and leaves state untouched.
++        let before = st;
++        card_made_step(&mut st, 50 * MB, 80_000, 0);
++        assert_eq!(st, before);
++        assert_eq!(buffers_settled_kept(280 * MB, st, 80_000, 0), 280 * MB);
++    }
++}

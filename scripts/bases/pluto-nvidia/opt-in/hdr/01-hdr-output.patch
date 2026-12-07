@@ -1,0 +1,328 @@
+diff --git a/crates/pluto-gpu/src/hdr.rs b/crates/pluto-gpu/src/hdr.rs
+new file mode 100644
+index 0000000..b789153
+--- /dev/null
++++ b/crates/pluto-gpu/src/hdr.rs
+@@ -0,0 +1,231 @@
++//! HDR output, opt-in (`PLUTO_HDR=1`, default off): what the title is told
++//! about HDR mode and how the host swap chain presents its frames.
++//!
++//! Off (the default) nothing here runs: the title is told HDR is disabled
++//! and the swap chain stays SDR, as before. On, the title is told HDR is
++//! enabled only when a host output already reports an HDR10 colour space
++//! (`IDXGIOutput6::GetDesc1`; under Proton DXVK's dxgi does when
++//! `DXVK_HDR=1`), with the display's luminance (`PLUTO_HDR_INFO`, which the
++//! launcher fills from the compositor, else the output's own). Once told,
++//! the swap chain's colour space follows the presented format: 10-bit
++//! frames as HDR10 (ST 2084, BT.2020), half-float frames as scRGB, 8-bit
++//! frames as sRGB, with HDR10 metadata made from the same luminance. Any
++//! refusal leaves the swap chain in sRGB and logs one line.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// `PLUTO_HDR=1` (only that value): HDR output is wanted.
++pub fn wanted() -> bool {
++    static WANTED: OnceLock<bool> = OnceLock::new();
++    *WANTED.get_or_init(|| std::env::var("PLUTO_HDR").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The title was told HDR is enabled: its presented frames are HDR-encoded.
++static TOLD: AtomicBool = AtomicBool::new(false);
++
++/// Whether the title was told HDR is enabled (the swap chain then presents
++/// HDR when the format allows).
++pub fn told() -> bool {
++    TOLD.load(Ordering::Acquire)
++}
++
++/// What [`told`] was when the swap chain's colour space was last set.
++static APPLIED_TOLD: AtomicBool = AtomicBool::new(false);
++
++/// The title was told HDR after the swap chain's colour space was set (it
++/// asks once, maybe after the first present): set it again.
++pub(crate) fn stale() -> bool {
++    told() && !APPLIED_TOLD.load(Ordering::Acquire)
++}
++
++/// `<min>,<max>,<full>` nits, as `PLUTO_HDR_INFO` gives them; `1` is the
++/// documented defaults. `None` when malformed or not ordered min < max.
++pub fn parse_luminance(v: &str) -> Option<[f32; 3]> {
++    let l = if v.trim() == "1" {
++        [0.01, 1000.0, 1000.0]
++    } else {
++        let all: Vec<f32> = v.split(',').filter_map(|w| w.trim().parse().ok()).collect();
++        <[f32; 3]>::try_from(all).ok()?
++    };
++    let ok = l.iter().all(|x| x.is_finite() && *x >= 0.0) && l[0] < l[1] && l[2] > 0.0;
++    ok.then_some(l)
++}
++
++/// The answer to the title's HDR request, decided once: `Some` with the
++/// luminance (min, max, max full frame, nits) when HDR is wanted and a host
++/// output reports HDR10; `None` (stay SDR) otherwise, with one log line.
++/// The first `Some` marks the title as told.
++pub fn answer() -> Option<[f32; 3]> {
++    static ANSWER: OnceLock<Option<[f32; 3]>> = OnceLock::new();
++    let a = *ANSWER.get_or_init(|| {
++        if !wanted() {
++            return None;
++        }
++        let host = output_luminance();
++        let given = std::env::var("PLUTO_HDR_INFO").ok().and_then(|v| parse_luminance(&v));
++        match (host, given) {
++            (None, _) => {
++                tracing::warn!("PLUTO_HDR=1 but no host output reports HDR10 (DXVK_HDR=1 and an HDR monitor under Wine's Wayland driver?): staying SDR");
++                None
++            }
++            (Some(h), g) => {
++                let l = g.unwrap_or(h);
++                tracing::info!(min = l[0], max = l[1], full = l[2], from_env = g.is_some(), output = ?h, "HDR output: the title is told HDR is enabled");
++                Some(l)
++            }
++        }
++    });
++    if a.is_some() {
++        TOLD.store(true, Ordering::Release);
++    }
++    a
++}
++
++/// HDR10 static metadata's primaries: BT.2020 red, green, blue and the D65
++/// white point (x, y), in units of 0.00002, as DXGI_HDR_METADATA_HDR10
++/// orders them.
++pub const BT2020_D65: [u16; 8] = [35400, 14600, 8500, 39850, 6550, 2300, 15635, 16450];
++
++/// Mastering and content luminance for a display of `l` (min, max, max full
++/// frame, nits): max (nits), min (0.0001 nits), MaxCLL, MaxFALL (nits). The
++/// minimum is kept below the maximum (a Wayland compositor ends a client
++/// that sends min >= max); values that are not finite take safe defaults.
++pub fn hdr10_levels(l: [f32; 3]) -> (u32, u32, u16, u16) {
++    let fin = |x: f32, d: f32| if x.is_finite() { x } else { d };
++    let max = fin(l[1], 1000.0).clamp(1.0, 10_000.0);
++    let min = (fin(l[0], 0.01).clamp(0.0, max - 0.5) * 10_000.0) as u32;
++    let full = fin(l[2], max).clamp(1.0, max);
++    (max as u32, min, max as u16, full as u16)
++}
++
++#[cfg(windows)]
++mod win {
++    use windows::Win32::Graphics::Dxgi::Common::*;
++    use windows::Win32::Graphics::Dxgi::*;
++    use windows::core::Interface;
++
++    /// The first output (any adapter) whose desktop colour space is HDR10:
++    /// its luminance. `None` if none is (or DXGI cannot be asked).
++    pub(super) fn output_luminance() -> Option<[f32; 3]> {
++        // SAFETY: plain DXGI queries on objects we own.
++        unsafe {
++            let factory: IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
++            for a in 0..8 {
++                let Ok(adapter) = factory.EnumAdapters1(a) else { break };
++                for o in 0..8 {
++                    let Ok(output) = adapter.EnumOutputs(o) else { break };
++                    let Ok(d) = output.cast::<IDXGIOutput6>().and_then(|o6| o6.GetDesc1()) else { continue };
++                    if d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
++                        return Some([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance]);
++                    }
++                }
++            }
++            None
++        }
++    }
++
++    /// The colour space a swap chain of `format` presents in once the title
++    /// was told HDR: HDR10 for 10-bit, scRGB for half float, sRGB else.
++    pub(crate) fn color_space(format: DXGI_FORMAT, told: bool) -> DXGI_COLOR_SPACE_TYPE {
++        match format {
++            DXGI_FORMAT_R10G10B10A2_UNORM if told => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
++            DXGI_FORMAT_R16G16B16A16_FLOAT if told => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
++            _ => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
++        }
++    }
++
++    /// Sets `swap_chain`'s colour space for `format` (after it is made and
++    /// after every resize) and, for HDR, its HDR10 metadata. Does nothing
++    /// unless HDR was wanted. A refusal: sRGB, one warning a run.
++    pub(crate) fn apply(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
++        if !super::wanted() {
++            return;
++        }
++        let told = super::told();
++        super::APPLIED_TOLD.store(told, std::sync::atomic::Ordering::Release);
++        let space = color_space(format, told);
++        // SAFETY: our live swap chain; no back buffer is held by the caller.
++        let set = unsafe {
++            let flags = swap_chain.CheckColorSpaceSupport(space).unwrap_or(0);
++            if (flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) == 0 {
++                Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED))
++            } else {
++                swap_chain.SetColorSpace1(space)
++            }
++        };
++        match set {
++            Ok(()) => tracing::info!(format = format.0, color_space = space.0, "HDR output: swap chain colour space set"),
++            Err(e) => {
++                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                    tracing::warn!(error = %e, format = format.0, color_space = space.0, "HDR output: the host refused this colour space; presenting sRGB (colours are wrong if the title renders HDR: unset PLUTO_HDR)");
++                }
++                // SAFETY: as above; sRGB is always presentable.
++                let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
++                return;
++            }
++        }
++        if space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
++            return;
++        }
++        let Some(l) = super::answer() else { return };
++        let p = super::BT2020_D65;
++        let (max, min, cll, fall) = super::hdr10_levels(l);
++        let meta = DXGI_HDR_METADATA_HDR10 {
++            RedPrimary: [p[0], p[1]],
++            GreenPrimary: [p[2], p[3]],
++            BluePrimary: [p[4], p[5]],
++            WhitePoint: [p[6], p[7]],
++            MaxMasteringLuminance: max,
++            MinMasteringLuminance: min,
++            MaxContentLightLevel: cll,
++            MaxFrameAverageLightLevel: fall,
++        };
++        // SAFETY: a plain repr(C) struct viewed as its bytes for the call.
++        let bytes = unsafe {
++            std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<DXGI_HDR_METADATA_HDR10>())
++        };
++        let sent = swap_chain
++            .cast::<IDXGISwapChain4>()
++            // SAFETY: as above.
++            .and_then(|s4| unsafe { s4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
++        match sent {
++            Ok(()) => tracing::info!(max, min_e4 = min, cll, fall, "HDR output: HDR10 metadata sent"),
++            Err(e) => tracing::warn!(error = %e, "HDR output: HDR10 metadata not taken (the compositor may see none)"),
++        }
++    }
++}
++
++#[cfg(windows)]
++pub(crate) use win::apply;
++#[cfg(windows)]
++use win::output_luminance;
++
++#[cfg(not(windows))]
++fn output_luminance() -> Option<[f32; 3]> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn luminance_is_parsed_and_checked() {
++        assert_eq!(parse_luminance("0.25,320,351"), Some([0.25, 320.0, 351.0]));
++        assert_eq!(parse_luminance(" 1 "), Some([0.01, 1000.0, 1000.0]));
++        assert_eq!(parse_luminance("320,0.25,351"), None);
++        assert_eq!(parse_luminance("0,0,0"), None);
++        assert_eq!(parse_luminance("0.25,320"), None);
++        assert_eq!(parse_luminance("x"), None);
++    }
++
++    #[test]
++    fn metadata_keeps_min_below_max() {
++        assert_eq!(hdr10_levels([0.25, 320.0, 351.0]), (320, 2500, 320, 320));
++        let (max, min, _, _) = hdr10_levels([5.0, 1.0, 1.0]);
++        assert!((min as f32) / 10_000.0 < max as f32);
++        assert_eq!(hdr10_levels([f32::NAN, f32::NAN, f32::NAN]), (1000, 100, 1000, 1000));
++    }
++}
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index d282aa3..b0e9cb9 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -11226,8 +11226,14 @@ impl Host {
+                 crate::compose::view(&over_desc)?,
+             ))
+         });
+-        let format = if planes.is_some() {
+-            DXGI_FORMAT_R8G8B8A8_UNORM
++        let format = if let Some((_, _, base_fmt, _)) = planes {
++            // HDR output (`crate::hdr`, the title was told HDR): a 10-bit
++            // (HDR10) base plane is composited into a 10-bit swap chain, no
++            // 8-bit step between. Else, as before, 8-bit.
++            match swap_format(base_fmt) {
++                Some(DXGI_FORMAT_R10G10B10A2_UNORM) if crate::hdr::told() => DXGI_FORMAT_R10G10B10A2_UNORM,
++                _ => DXGI_FORMAT_R8G8B8A8_UNORM,
++            }
+         } else {
+             let Some(format) = swap_format(desc.Format) else {
+                 tracing::warn!(format = desc.Format.0, "cannot present this format");
+@@ -11278,6 +11284,7 @@ impl Host {
+                         p.composer = None;
+                     }
+                     (p.width, p.height, p.format) = (width, height, format);
++                    crate::hdr::apply(&p.swap_chain, format);
+                     tracing::info!(
+                         width,
+                         height,
+@@ -11307,6 +11314,10 @@ impl Host {
+                 }
+             }
+         }
++        // HDR output: the title was told HDR after the swap chain was made.
++        if crate::hdr::stale() {
++            crate::hdr::apply(&p.swap_chain, p.format);
++        }
+         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+         // SAFETY: our swap chain, list and live source texture(s).
+         unsafe {
+@@ -11594,6 +11605,8 @@ impl Host {
+                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                 ),
+             };
++            // HDR output (PLUTO_HDR=1 only): the colour space for this format.
++            crate::hdr::apply(&swap_chain, format);
+             let copy = self.new_list()?;
+             copy.close();
+             tracing::info!(width, height, format = format.0, "presenting to a window");
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index b5f6ae3..0e77158 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -44,6 +44,7 @@ pub mod dxgi;
+ mod external;
+ pub mod fence;
+ pub mod frame;
++pub mod hdr;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod book;
+ #[cfg(windows)]
+diff --git a/crates/pluto-hle/src/modules/display.rs b/crates/pluto-hle/src/modules/display.rs
+index c05abc6..9a0d1d5 100644
+--- a/crates/pluto-hle/src/modules/display.rs
++++ b/crates/pluto-hle/src/modules/display.rs
+@@ -68,11 +68,25 @@ type This = *const Object;
+ /// documented HDR defaults 0.01, 1000, 1000; or `<min>,<max>,<full>`).
+ /// `PLUTO_HDR_ENABLED=1` answers 1 (enabled) instead (tests only: we
+ /// still present SDR).
++///
++/// `PLUTO_HDR=1` (opt-in HDR output, `pluto_gpu::hdr`): 1 (enabled), with
++/// the display's luminance written to `info`, when a host output reports
++/// HDR10; the swap chain then presents HDR. Else the SDR answer above.
+ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+     let floats = info.cast::<f32>();
+     let before = (!floats.is_null())
+         // SAFETY: the title passes its struct of three floats or null.
+         .then(|| unsafe { [floats.read_unaligned(), floats.add(1).read_unaligned(), floats.add(2).read_unaligned()] });
++    if let Some(l) = pluto_gpu::hdr::answer() {
++        if !floats.is_null() {
++            for (k, x) in l.iter().enumerate() {
++                // SAFETY: as above.
++                unsafe { floats.add(k).write_unaligned(*x) };
++            }
++        }
++        tracing::info!(preference, ?before, written = ?l, "HDR mode asked for: enabled (PLUTO_HDR=1, HDR output)");
++        return 1;
++    }
+     let wanted = std::env::var("PLUTO_HDR_INFO").ok().and_then(|v| {
+         if v.trim() == "1" {
+             return Some([0.01, 1000.0, 1000.0]);

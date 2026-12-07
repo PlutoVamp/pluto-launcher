@@ -1,0 +1,469 @@
+--- /dev/null
++++ b/crates/pluto-gpu/src/alloc_trace.rs
+@@ -0,0 +1,145 @@
++//! Default-OFF, logging-only GPU/SYSMEM allocation tracer (`PLUTO_ALLOC_TRACE_KB`).
++//!
++//! Unset or `0`: completely off (zero allocations, no locks).
++//! Positive integer `K`: logs every tracked D3D12 allocation with `size >= K * 1024`
++//! (size, alignment, flags, heap kind, and local/shared free-room estimates) and
++//! keeps a ring buffer of the last `RING_LEN` allocations, dumping the ring on any
++//! allocation failure or device removal. Changes no allocation, eviction, or budget.
++
++use std::collections::VecDeque;
++use std::sync::{Mutex, OnceLock};
++
++const RING_LEN: usize = 64;
++
++#[derive(Clone, Copy)]
++struct Entry {
++    ms: u64,
++    frame: u64,
++    site: &'static str,
++    heap_kind: &'static str,
++    size: u64,
++    align: u64,
++    flags: u32,
++    ok: bool,
++    local_budget_mb: u64,
++    local_used_mb: u64,
++    local_free_mb: u64,
++    shared_budget_mb: u64,
++    shared_used_mb: u64,
++    shared_free_mb: u64,
++}
++
++static RING: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
++
++/// Threshold in bytes (`0` = disabled, default OFF).
++#[inline]
++pub(crate) fn threshold_bytes() -> u64 {
++    static BYTES: OnceLock<u64> = OnceLock::new();
++    *BYTES.get_or_init(|| {
++        let kb = std::env::var("PLUTO_ALLOC_TRACE_KB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(0);
++        if kb > 0 {
++            tracing::info!(
++                threshold_kb = kb,
++                ring_len = RING_LEN,
++                "alloc_trace enabled (PLUTO_ALLOC_TRACE_KB, logging-only)"
++            );
++        }
++        kb.saturating_mul(1024)
++    })
++}
++
++/// Records a D3D12 allocation attempt when `PLUTO_ALLOC_TRACE_KB` > 0.
++pub(crate) fn record(
++    site: &'static str,
++    heap_kind: &'static str,
++    size: u64,
++    align: u64,
++    flags: u32,
++    ok: bool,
++) {
++    let threshold = threshold_bytes();
++    if threshold == 0 {
++        return;
++    }
++    let host = crate::host::host();
++    let mem = host.and_then(|h| h.video_memory()).unwrap_or([0; 4]);
++    let removed = host.is_some_and(|h| {
++        // SAFETY: plain device status query on a live device.
++        unsafe { h.device.GetDeviceRemovedReason() }.is_err()
++    });
++    let entry = Entry {
++        ms: crate::host::now_ms(),
++        frame: crate::frame::current(),
++        site,
++        heap_kind,
++        size,
++        align,
++        flags,
++        ok,
++        local_budget_mb: mem[0] >> 20,
++        local_used_mb: mem[1] >> 20,
++        local_free_mb: mem[0].saturating_sub(mem[1]) >> 20,
++        shared_budget_mb: mem[2] >> 20,
++        shared_used_mb: mem[3] >> 20,
++        shared_free_mb: mem[2].saturating_sub(mem[3]) >> 20,
++    };
++    if !ok || removed || size >= threshold {
++        tracing::info!(
++            ms = entry.ms,
++            frame = entry.frame,
++            site = entry.site,
++            heap_kind = entry.heap_kind,
++            size = entry.size,
++            align = entry.align,
++            flags = format_args!("{:#x}", entry.flags),
++            ok = entry.ok,
++            local_free_mb = entry.local_free_mb,
++            local_used_mb = entry.local_used_mb,
++            local_budget_mb = entry.local_budget_mb,
++            shared_free_mb = entry.shared_free_mb,
++            shared_used_mb = entry.shared_used_mb,
++            shared_budget_mb = entry.shared_budget_mb,
++            "alloc_trace"
++        );
++    }
++    let snapshot = {
++        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
++        if ring.len() >= RING_LEN {
++            ring.pop_front();
++        }
++        ring.push_back(entry);
++        (!ok || removed).then(|| ring.iter().copied().collect::<Vec<_>>())
++    };
++    if let Some(last) = snapshot {
++        tracing::warn!(
++            count = last.len(),
++            failed_site = site,
++            device_removed = removed,
++            "alloc_trace: dumping last {} allocations before fault",
++            last.len()
++        );
++        for (idx, e) in last.iter().enumerate() {
++            tracing::warn!(
++                idx,
++                ms = e.ms,
++                frame = e.frame,
++                site = e.site,
++                heap_kind = e.heap_kind,
++                size = e.size,
++                align = e.align,
++                flags = format_args!("{:#x}", e.flags),
++                ok = e.ok,
++                local_free_mb = e.local_free_mb,
++                shared_free_mb = e.shared_free_mb,
++                "alloc_trace_ring"
++            );
++        }
++    }
++}
++
++// Wire in crates/pluto-gpu/src/lib.rs:
++//   #[cfg(windows)]
++//   pub(crate) mod alloc_trace;
+--- a/crates/pluto-gpu/src/ahead.rs
++++ b/crates/pluto-gpu/src/ahead.rs
+@@ -151,15 +151,19 @@
+             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+             continue;
+         }
+-        if more_shared
+-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
+-        {
+-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
++        if more_shared {
++            let made = host.shared_buffer_now(SIZE);
++            crate::alloc_trace::record("ahead::shared", "custom_l0_sysmem", SIZE, 65536, 0x4, made.is_some());
++            if let Some((buffer, data)) = made {
++                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
++            }
+         }
+-        if more_card
+-            && let Some(buffer) = host.uav_buffer(SIZE)
+-        {
+-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
++        if more_card {
++            let made = host.uav_buffer(SIZE);
++            crate::alloc_trace::record("ahead::card", "default_vram", SIZE, 65536, 0x4, made.is_some());
++            if let Some(buffer) = made {
++                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
++            }
+         }
+     }
+ }
+--- a/crates/pluto-gpu/src/host/card_steps.rs
++++ b/crates/pluto-gpu/src/host/card_steps.rs
+@@ -1176,7 +1176,9 @@
+             own.list.reset();
+             return Some(own);
+         }
+-        let between = self.uav_buffer(BETWEEN)?;
++        let made = self.uav_buffer(BETWEEN);
++        crate::alloc_trace::record("card_steps::between", "default_vram", BETWEEN, 65536, 0x4, made.is_some());
++        let between = made?;
+         name(&between, || "copies of title memory on the card".into());
+         let list = self.new_list().ok()?;
+         Some(Own { list, between })
+--- a/crates/pluto-gpu/src/host/place.rs
++++ b/crates/pluto-gpu/src/host/place.rs
+@@ -465,7 +465,10 @@
+ 
+     /// A buffer on the card for this recording alone.
+     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
++        let size = len.next_multiple_of(1 << 16);
++        let made = host.uav_buffer(size);
++        crate::alloc_trace::record("place::between", "default_vram", size, 65536, 0x4, made.is_some());
++        let buffer = made?;
+         name(&buffer, || "bytes between copies".into());
+         self.keep(&buffer);
+         Some(buffer)
+--- a/crates/pluto-gpu/src/host/send.rs
++++ b/crates/pluto-gpu/src/host/send.rs
+@@ -156,11 +156,25 @@
+     // By doubles, so that the next of about this size finds it: what
+     // submissions send differs from frame to frame.
+     let size = size.max(8 << 20).next_power_of_two();
+-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
++    let mapped = if on_card() {
++        let m = host.mapped_card_buffer(size, false);
++        crate::alloc_trace::record("host::send_memory", "gpu_upload_bar", size, 65536, 0, m.is_some());
++        m
++    } else {
++        None
++    };
+     let (buffer, data) = match mapped {
+         Some(made) => made,
+-        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
+-        None => host.upload_buffer(size)?,
++        None if writeback() => {
++            let m = host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size));
++            crate::alloc_trace::record("host::send_memory", "upload_wb_sysmem", size, 65536, 0, m.is_some());
++            m?
++        }
++        None => {
++            let m = host.upload_buffer(size);
++            crate::alloc_trace::record("host::send_memory", "upload_sysmem", size, 65536, 0, m.is_some());
++            m?
++        }
+     };
+     name(&buffer, || "bytes a submission sends up".into());
+     // SAFETY: a live upload/card buffer.
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -17,6 +17,8 @@
+ 
+ #[cfg(windows)]
+ mod ahead;
++#[cfg(windows)]
++mod alloc_trace;
+ mod ambient;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod capture;
+--- a/crates/pluto-gpu/src/pool.rs
++++ b/crates/pluto-gpu/src/pool.rs
+@@ -583,7 +583,9 @@
+         if speculative && !crate::residency::allow_staging_growth(false) {
+             return None;
+         }
+-        let (buffer, data) = host.upload_buffer(BLOCK)?;
++        let made = host.upload_buffer(BLOCK);
++        crate::alloc_trace::record("pool::staging_block", "upload_sysmem", BLOCK, 65536, 0, made.is_some());
++        let (buffer, data) = made?;
+         crate::host::name(&buffer, || "staging of textures (a block)".into());
+         Some(Upload(buffer, data))
+     })?;
+@@ -1158,7 +1160,16 @@
+         };
+         let mut heap: Option<ID3D12Heap> = None;
+         // SAFETY: plain creation.
+-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
++        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
++        crate::alloc_trace::record(
++            if pc { "pool::pc_tex_block" } else { "pool::vram_tex_block" },
++            if pc { "custom_l0_sysmem" } else { "default_vram" },
++            desc.SizeInBytes,
++            desc.Alignment,
++            desc.Flags.0 as u32,
++            made.is_ok() && heap.is_some(),
++        );
++        if let Err(e) = made {
+             crate::residency::allocation_error(&e);
+             tracing::warn!(error = %e, pc, "no block of texture memory");
+         }
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -502,6 +502,18 @@
+             &mut texture,
+         )
+     };
++    let twin_bytes = texture.as_ref().map_or_else(
++        || footprint(&d).map_or(0, |f| f.size),
++        host_bytes,
++    );
++    crate::alloc_trace::record(
++        "resource::twin_colour",
++        "default_vram",
++        twin_bytes,
++        d.alignment,
++        d.flags,
++        made.is_ok() && texture.is_some(),
++    );
+     if let Err(e) = made {
+         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+     }
+@@ -534,7 +546,9 @@
+                 Some(&mut bytes),
+             );
+         }
+-        let Some(buffer) = host.uav_buffer(bytes) else {
++        let made_buf = host.uav_buffer(bytes);
++        crate::alloc_trace::record("resource::twin_through", "default_vram", bytes, 65536, 0x4, made_buf.is_some());
++        let Some(buffer) = made_buf else {
+             TWINS[1].fetch_add(1, Relaxed);
+             return None;
+         };
+@@ -566,6 +580,18 @@
+                 &mut texture,
+             )
+         };
++        let plane_bytes = texture.as_ref().map_or_else(
++            || footprint(&d).map_or(0, |f| f.size),
++            host_bytes,
++        );
++        crate::alloc_trace::record(
++            "resource::twin_plane",
++            "default_vram",
++            plane_bytes,
++            d.alignment,
++            d.flags,
++            made.is_ok() && texture.is_some(),
++        );
+         if let Err(e) = made {
+             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+         }
+@@ -1796,10 +1822,20 @@
+             Some(texture) => Some(MadeResource::Plain(texture)),
+             None => host_texture_made(&r.desc.from_level(base), r.host.state, clear, false),
+         };
+-        if MADE_IN_PC.replace(false) {
++        let in_pc = MADE_IN_PC.replace(false);
++        if in_pc {
+             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+         }
+         let Some(made_res) = made_res else {
++            let est = footprint(&r.desc.from_level(base));
++            crate::alloc_trace::record(
++                "resource::hosted_tex",
++                if IN_PC.get() { "custom_l0_sysmem" } else { "default_vram" },
++                est.map_or(0, |f| f.size),
++                est.map_or(0, |f| f.alignment),
++                r.desc.flags,
++                false,
++            );
+             r.host.refused.store(true, Relaxed);
+             return None;
+         };
+@@ -1834,6 +1870,19 @@
+                 HostTexture::new(texture, state)
+             }
+         };
++        if crate::alloc_trace::threshold_bytes() > 0 {
++            // SAFETY: live D3D12 texture just created above.
++            let align = unsafe { host.texture.GetDesc() }.Alignment;
++            let heap_kind = if host.tiled.is_some() {
++                "reserved"
++            } else if in_pc {
++                "custom_l0_sysmem"
++            } else {
++                "default_vram"
++            };
++            let site = if fills(&r.desc) { "resource::hosted_filled" } else { "resource::hosted_target" };
++            crate::alloc_trace::record(site, heap_kind, host.bytes, align, host.flags, true);
++        }
+         host.base = base;
+         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+         if base > 0 {
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -656,7 +656,9 @@
+     if !cards() || !host.card_ready() {
+         return None;
+     }
+-    let (buffer, _) = host.shared_buffer(size)?;
++    let made = host.shared_buffer(size);
++    crate::alloc_trace::record("shadow::card_fallback", "custom_l0_sysmem", size, 65536, 0x4, made.is_some());
++    let (buffer, _) = made?;
+     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+     Some(buffer)
+ }
+@@ -734,7 +736,11 @@
+     }
+     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
+     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+-    let buffer = ahead.or_else(|| host.uav_buffer(size));
++    let buffer = ahead.or_else(|| {
++        let made = host.uav_buffer(size);
++        crate::alloc_trace::record("shadow::card_room", "default_vram", size, 65536, 0x4, made.is_some());
++        made
++    });
+     if buffer.is_none() {
+         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+     } else {
+@@ -802,7 +808,9 @@
+     if !host.card_ready() {
+         return None;
+     }
+-    let (buffer, _) = host.shared_buffer(size)?;
++    let made = host.shared_buffer(size);
++    crate::alloc_trace::record("shadow::window_fallback", "custom_l0_sysmem", size, 65536, 0x4, made.is_some());
++    let (buffer, _) = made?;
+     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+     Some(buffer)
+ }
+@@ -846,6 +854,7 @@
+         return None;
+     }
+     let made = host.mapped_card_buffer(size, true);
++    crate::alloc_trace::record("shadow::window_bar", "gpu_upload_bar", size, 65536, 0, made.is_some());
+     if made.is_none() {
+         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+     }
+@@ -882,6 +891,7 @@
+         return None;
+     }
+     let buffer = host.uav_buffer(size);
++    crate::alloc_trace::record("shadow::window_card", "default_vram", size, 65536, 0x4, buffer.is_some());
+     if buffer.is_none() {
+         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+     }
+@@ -3185,6 +3195,7 @@
+         return None;
+     }
+     let made = host.mapped_card_buffer(size, true);
++    crate::alloc_trace::record("shadow::wc_bar", "gpu_upload_bar", size, 65536, 0, made.is_some());
+     if made.is_none() {
+         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+     }
+--- a/crates/pluto-gpu/src/texback.rs
++++ b/crates/pluto-gpu/src/texback.rs
+@@ -177,7 +177,9 @@
+             .checked_mul(u64::from(format.Depth))?;
+         total = total.max(footprint.Offset.checked_add(pitched)?);
+     }
+-    let buffer = host.read_back_buffer(total)?;
++    let made = host.read_back_buffer(total);
++    crate::alloc_trace::record("texback::readback", "readback_sysmem", total, 65536, 0, made.is_some());
++    let buffer = made?;
+     for (i, footprint) in footprints.iter().enumerate() {
+         let to = D3D12_TEXTURE_COPY_LOCATION {
+             // SAFETY: a borrowed pointer the location never releases.
+--- a/crates/pluto-gpu/src/texture.rs
++++ b/crates/pluto-gpu/src/texture.rs
+@@ -325,7 +325,9 @@
+                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                     return false;
+                 }
+-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
++                let made = host.uav_buffer(bytes[0]);
++                crate::alloc_trace::record("texture::alias", "default_vram", bytes[0], 65536, 0x4, made.is_some());
++                let Some(buffer) = made else {
+                     return false;
+                 };
+                 crate::host::name(&buffer, || {
+@@ -2458,7 +2460,9 @@
+                 crate::residency::note_staging_deferred();
+                 return None;
+             }
+-            let (buffer, data) = host.upload_buffer(total)?;
++            let made = host.upload_buffer(total);
++            crate::alloc_trace::record("texture::staging", "upload_sysmem", total, 65536, 0, made.is_some());
++            let (buffer, data) = made?;
+             crate::host::name(&buffer, || {
+                 format!(
+                     "staging of {resource:?} {}x{}x{} f{}",

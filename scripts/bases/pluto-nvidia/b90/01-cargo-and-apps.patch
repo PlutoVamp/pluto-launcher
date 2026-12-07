@@ -1,0 +1,976 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1e2bd67049bf99b8baedd5114cbd90023ab54865..95a888521287b0d5223c1199461bedb02b0f2b4b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,6 +12,8 @@ license = "GPL-3.0-or-later"
+ publish = false
+ 
+ [workspace.dependencies]
++rdna2 = { path = "third_party/rdna2" }
++bcpack-rs = { path = "third_party/bcpack-rs" }
+ # Internal crates
+ pluto-core = { path = "crates/pluto-core" }
+ pluto-pe = { path = "crates/pluto-pe" }
+diff --git a/apps/pluto/Cargo.toml b/apps/pluto/Cargo.toml
+index efaa1091eeb778ae37642d08aab5b112c3e3f74e..0f564291d9b52fefdc3de92c461e5c1412cc12af 100644
+--- a/apps/pluto/Cargo.toml
++++ b/apps/pluto/Cargo.toml
+@@ -8,6 +8,9 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++rdna2.workspace = true
++pluto-gpu.workspace = true
++bcpack-rs.workspace = true
+ pluto-core.workspace = true
+ pluto-pe.workspace = true
+ pluto-loader.workspace = true
+@@ -30,6 +33,8 @@ diagnostics = [
+     "pluto-loader/diagnostics",
+     "pluto-shader/diagnostics",
+ ]
++# Rust allocations through mimalloc instead of the shared process heap.
++mimalloc = ["pluto-hle/mimalloc"]
+ 
+ [lints]
+ workspace = true
+diff --git a/apps/pluto/src/bin/test_shader.rs b/apps/pluto/src/bin/test_shader.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f98d77c02a677b0f4e89fc3103a4166399dbcbb
+--- /dev/null
++++ b/apps/pluto/src/bin/test_shader.rs
+@@ -0,0 +1,227 @@
++//! Test-only CLI: inspect native RDNA2 containers and validate translated
++//! shaders. Nothing in the runtime calls this binary; it is a default-off
++//! diagnostic, not a change to title behaviour.
++
++use anyhow::{Context, Result, anyhow, bail};
++use clap::{Parser, ValueEnum};
++use std::io::Write;
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++
++#[derive(Clone, Copy, Debug, ValueEnum)]
++enum Profile {
++    /// Series S / Lockhart: device type 0x60.
++    Lockhart,
++    /// Series X / Anaconda: device type 0x64.
++    Anaconda,
++}
++
++#[derive(Clone, Copy, Debug, ValueEnum)]
++enum BcMode {
++    Bc1,
++    Bc3,
++    Bc4,
++    Bc5,
++    Bc6h,
++    Bc7,
++}
++
++impl From<BcMode> for bcpack::format::Mode {
++    fn from(mode: BcMode) -> Self {
++        match mode {
++            BcMode::Bc1 => bcpack::format::Mode::Bc1,
++            BcMode::Bc3 => bcpack::format::Mode::Bc3,
++            BcMode::Bc4 => bcpack::format::Mode::Bc4,
++            BcMode::Bc5 => bcpack::format::Mode::Bc5,
++            BcMode::Bc6h => bcpack::format::Mode::Bc6h,
++            BcMode::Bc7 => bcpack::format::Mode::Bc7,
++        }
++    }
++}
++
++#[derive(Parser, Debug)]
++#[command(name = "test_shader", about = "Validate open-world shaders: Lockhart first, then Anaconda")]
++struct Args {
++    #[arg(long, value_enum, default_value_t = Profile::Lockhart)]
++    profile: Profile,
++    /// SGD5 file (or a file holding SGD5 records) to inspect.
++    #[arg(long, value_name = "SGD5", required = true)]
++    sgd5: Vec<PathBuf>,
++    /// Optional .ttpf database to report (never written to).
++    #[arg(long, value_name = "TTPF")]
++    ttpf: Option<PathBuf>,
++    /// Raw BCPack chunk to decode with the vendored decoder.
++    #[arg(long, value_name = "BIN")]
++    bcpack: Option<PathBuf>,
++    #[arg(long, value_enum, default_value_t = BcMode::Bc1)]
++    bc_mode: BcMode,
++    /// Block count for the raw BCPack chunk.
++    #[arg(long, default_value_t = 0)]
++    blocks: usize,
++    /// Select only SGD5 records whose name contains this substring.
++    /// Applied before --limit, so --limit 1 picks the intended record.
++    #[arg(long, value_name = "SUBSTRING")]
++    name_contains: Option<String>,
++    /// Number of containers to translate in this invocation.
++    #[arg(long, default_value_t = 2)]
++    limit: usize,
++    /// Run spirv-val on the emitted module (needs spirv-val in this process's PATH).
++    #[arg(long)]
++    validate: bool,
++    /// Also write each emitted SPIR-V module here for host-side spirv-val.
++    #[arg(long, value_name = "DIR")]
++    spirv_out: Option<PathBuf>,
++    /// Compute workgroup X size used when emitting a compute SPIR-V shell.
++    #[arg(long, default_value_t = 64)]
++    workgroup: u32,
++}
++
++fn words_from_code(bytes: &[u8]) -> Vec<u32> {
++    bytes
++        .chunks_exact(4)
++        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++        .collect()
++}
++
++fn main() -> Result<()> {
++    let args = Args::parse();
++    let console = match args.profile {
++        Profile::Lockhart => {
++            pluto_gpu::console::set(pluto_gpu::console::Console::SeriesS);
++            "Lockhart / Series S (device type 0x60)"
++        }
++        Profile::Anaconda => {
++            pluto_gpu::console::set(pluto_gpu::console::Console::SeriesX);
++            "Anaconda / Series X (device type 0x64)"
++        }
++    };
++    println!("profile: {console}");
++
++    let mut checked = 0usize;
++    for path in &args.sgd5 {
++        if checked >= args.limit {
++            break;
++        }
++        let bytes = std::fs::read(path)
++            .with_context(|| format!("reading {}", path.display()))?;
++        if !pluto_game::sgd5::is_sgd5(&bytes) {
++            println!("not SGD5: {}", path.display());
++            continue;
++        }
++        for record in pluto_game::sgd5::records(&bytes) {
++            if let Some(substring) = &args.name_contains {
++                if !record.name.is_some_and(|name| name.contains(substring)) {
++                    continue;
++                }
++            }
++            if checked >= args.limit {
++                break;
++            }
++            let Some(container) = record.unpack() else {
++                println!("  record at {} did not unpack", record.offset);
++                continue;
++            };
++            checked += 1;
++            println!(
++                "container {} name={} kind={:#04x}: {} bytes",
++                record.offset,
++                record.name.unwrap_or("?"),
++                record.kind,
++                container.len()
++            );
++
++            // Native GFX10 microcode -> RDNA2 instruction stream.
++            let natives = pluto_shader::native_programs(&container)
++                .map_err(|e| anyhow!("native_programs: {e:?}"))?;
++            for native in &natives {
++                let words = words_from_code(&native.patched_code());
++                let decoded = rdna2::rdna2::decode_program(&words)
++                    .map_err(|e| anyhow!("rdna2 decode: {e:?}"))?;
++                println!(
++                    "  native {:?} wave64={} words={} decoded={}",
++                    native.stage,
++                    native.wave64,
++                    words.len(),
++                    decoded.len()
++                );
++            }
++
++            // Title container -> host DXIL, then a stage-correct SPIR-V shell.
++            let host = pluto_shader::emit::translate(&container)
++                .map_err(|e| anyhow!("translate: {e:?}"))?;
++            println!(
++                "  translated {:?}: dxil {} bytes, user-data {} dwords",
++                host.stage,
++                host.dxil.len(),
++                host.user_data_dwords()
++            );
++
++            if args.validate || args.spirv_out.is_some() {
++                let (stage, spirv) = rdna2::dxil::compile_dxil_to_spirv(
++                    &host.dxil,
++                    [args.workgroup, 1, 1],
++                )
++                .map_err(|e| anyhow!("dxil-to-spirv: {e:?}"))?;
++                let mut words = Vec::with_capacity(spirv.len() * 4);
++                for word in &spirv {
++                    words.extend_from_slice(&word.to_le_bytes());
++                }
++                if let Some(dir) = &args.spirv_out {
++                    std::fs::create_dir_all(dir)?;
++                    let path = dir.join(format!("container-{checked}-{stage:?}.spv"));
++                    std::fs::write(&path, &words)
++                        .with_context(|| format!("writing {}", path.display()))?;
++                    println!("  wrote {}", path.display());
++                }
++                if args.validate {
++                    let mut child = Command::new("spirv-val")
++                        .stdin(Stdio::piped())
++                        .spawn()
++                        .map_err(|e| anyhow!("spirv-val: {e}"))?;
++                    child
++                        .stdin
++                        .take()
++                        .ok_or_else(|| anyhow!("spirv-val stdin"))?
++                        .write_all(&words)?;
++                    let status = child.wait()?;
++                    if !status.success() {
++                        bail!("spirv-val failed for {stage:?}");
++                    }
++                    println!("  spirv-val OK: {stage:?}, {} words", spirv.len());
++                }
++            }
++        }
++    }
++    if checked == 0 {
++        bail!("no SGD5 containers were translated");
++    }
++
++    if let Some(path) = &args.ttpf {
++        let meta = std::fs::metadata(path)
++            .with_context(|| format!("reading {}", path.display()))?;
++        println!("ttpf: {} ({} bytes, read-only)", path.display(), meta.len());
++    }
++
++    if let Some(path) = &args.bcpack {
++        let chunk = std::fs::read(path)
++            .with_context(|| format!("reading {}", path.display()))?;
++        let decoded = bcpack::decode_chunk(
++            args.bc_mode.into(),
++            &chunk,
++            args.blocks,
++            &bcpack::bc1::Window::default_table(),
++            &bcpack::bc1::QuadTable::default_table(),
++        )
++        .map_err(|e| anyhow!("bcpack decode: {e:?}"))?;
++        println!(
++            "bcpack: {} bytes -> {} blocks, consumed={}, dictionary_refs={}",
++            chunk.len(),
++            decoded.blocks.len() / 16,
++            decoded.consumed,
++            decoded.dictionary_refs
++        );
++    }
++
++    println!("checked {checked} container(s) for {console}");
++    Ok(())
++}
+diff --git a/apps/pluto/src/main.rs b/apps/pluto/src/main.rs
+index 00c791d622f7c0823a7f613367d6cb8b18af02eb..20d9f0d54706d55be09e89494233755d23388033 100644
+--- a/apps/pluto/src/main.rs
++++ b/apps/pluto/src/main.rs
+@@ -5,6 +5,7 @@
+ 
+ mod census;
+ mod inspect;
++mod memcmp;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod replay;
+ mod run;
+diff --git a/apps/pluto/src/memcmp.rs b/apps/pluto/src/memcmp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..36ca1280c55871ce0be27113657825b88262a294
+--- /dev/null
++++ b/apps/pluto/src/memcmp.rs
+@@ -0,0 +1,161 @@
++//! `memcmp` of our own, in place of the C runtime's, for every comparison of
++//! bytes in this program (slices compared with `==` among them).
++//!
++//! Under Wine the C runtime's `memcmp` compares eight bytes at a step (its
++//! `ucrtbase.dll`), where Windows' compares 32: the threads that compare host
++//! copies of title memory with what the title wrote spent 6.7 % of the
++//! process's processor time in that loop (RTX 5060 prologue, run prof3).
++//! Defined here, in the executable, the linker takes it before the import
++//! library's; other modules keep their own. Sixteen bytes at a step with
++//! SSE2, which every x86-64 processor has, four steps at a time.
++//!
++//! On Windows itself the C runtime's own (`vcruntime140.dll`, 32 bytes a
++//! step with AVX2) is called instead, found once: what runs there is what
++//! ran before this file. Ours is used under Wine, or if that one is not found.
++
++#[cfg(all(windows, target_arch = "x86_64"))]
++type Compare = unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void, usize) -> i32;
++
++/// The `memcmp` to call: 0 not decided yet, 1 ours ([`sse2`]), else the
++/// address of the C runtime's.
++#[cfg(all(windows, target_arch = "x86_64"))]
++static CHOSEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
++
++#[cfg(all(windows, target_arch = "x86_64"))]
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
++    fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
++    fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> usize;
++}
++
++/// Under Wine (its ntdll exports `wine_get_version`) ours; on Windows the C
++/// runtime's. Neither lookup compares bytes with this program's `memcmp`.
++#[cfg(all(windows, target_arch = "x86_64"))]
++#[cold]
++fn choose() -> usize {
++    // SAFETY: plain module and export lookups with NUL-terminated names.
++    let runtime = unsafe {
++        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
++        if !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) != 0 {
++            0
++        } else {
++            let mut module = GetModuleHandleA(c"vcruntime140.dll".as_ptr().cast());
++            if module.is_null() {
++                module = LoadLibraryA(c"vcruntime140.dll".as_ptr().cast());
++            }
++            if module.is_null() { 0 } else { GetProcAddress(module, c"memcmp".as_ptr().cast()) }
++        }
++    };
++    let chosen = if runtime > 1 { runtime } else { 1 };
++    CHOSEN.store(chosen, core::sync::atomic::Ordering::Relaxed);
++    chosen
++}
++
++#[cfg(all(windows, target_arch = "x86_64"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
++    let chosen = match CHOSEN.load(core::sync::atomic::Ordering::Relaxed) {
++        0 => choose(),
++        c => c,
++    };
++    if chosen == 1 {
++        // SAFETY: as the caller promised.
++        return unsafe { sse2(a, b, n) };
++    }
++    // SAFETY: the C runtime's `memcmp`, with what the caller passed.
++    unsafe { core::mem::transmute::<usize, Compare>(chosen)(a, b, n) }
++}
++
++/// Ours: sixteen bytes a step with SSE2.
++#[cfg(all(windows, target_arch = "x86_64"))]
++unsafe fn sse2(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
++    let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
++    use core::arch::x86_64::{__m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
++    // SAFETY: the caller passes `n` readable bytes at `a` and at `b`, as for
++    // the C function; unaligned loads read only inside them.
++    unsafe {
++        let mut i = 0usize;
++        // The first differing byte of a 16-byte step whose mask is not full.
++        let first = |at: usize, mask: i32| -> i32 {
++            let k = at + (!(mask as u32) & 0xFFFF).trailing_zeros() as usize;
++            i32::from(*a.add(k)) - i32::from(*b.add(k))
++        };
++        while i + 64 <= n {
++            let eq = |k: usize| {
++                _mm_cmpeq_epi8(
++                    _mm_loadu_si128(a.add(i + k).cast::<__m128i>()),
++                    _mm_loadu_si128(b.add(i + k).cast::<__m128i>()),
++                )
++            };
++            let (e0, e1, e2, e3) = (eq(0), eq(16), eq(32), eq(48));
++            let all = _mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3));
++            if _mm_movemask_epi8(all) != 0xFFFF {
++                for (k, e) in [(0, e0), (16, e1), (32, e2), (48, e3)] {
++                    let mask = _mm_movemask_epi8(e);
++                    if mask != 0xFFFF {
++                        return first(i + k, mask);
++                    }
++                }
++            }
++            i += 64;
++        }
++        while i + 16 <= n {
++            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
++                _mm_loadu_si128(a.add(i).cast::<__m128i>()),
++                _mm_loadu_si128(b.add(i).cast::<__m128i>()),
++            ));
++            if mask != 0xFFFF {
++                return first(i, mask);
++            }
++            i += 16;
++        }
++        // The last bytes one at a time, read so that the compiler does not
++        // make the loop a call of `memcmp` (this one).
++        while i < n {
++            let (x, y) = (core::ptr::read_volatile(a.add(i)), core::ptr::read_volatile(b.add(i)));
++            if x != y {
++                return i32::from(x) - i32::from(y);
++            }
++            i += 1;
++        }
++        0
++    }
++}
++
++#[cfg(all(test, windows, target_arch = "x86_64"))]
++mod tests {
++    /// The sign the C function gives, by the first differing byte (unsigned).
++    fn reference(a: &[u8], b: &[u8]) -> i32 {
++        for (x, y) in a.iter().zip(b) {
++            if x != y {
++                return i32::from(*x) - i32::from(*y);
++            }
++        }
++        0
++    }
++
++    #[test]
++    fn agrees_with_a_byte_at_a_time_at_every_length_and_place() {
++        let base: Vec<u8> = (0..300u32).map(|i| (i * 37 % 251) as u8).collect();
++        for len in 0..200 {
++            for offset in 0..3 {
++                let a = &base[offset..offset + len];
++                // SAFETY: both slices hold `len` bytes.
++                assert_eq!(unsafe { super::sse2(a.as_ptr().cast(), a.as_ptr().cast(), len) }, 0);
++                for at in 0..len {
++                    for delta in [1u8, 0x80, 0xFF] {
++                        let mut b = a.to_vec();
++                        b[at] = b[at].wrapping_add(delta);
++                        // SAFETY: as above.
++                        let got = unsafe { super::sse2(a.as_ptr().cast(), b.as_ptr().cast(), len) };
++                        assert_eq!(got.signum(), reference(a, &b).signum(), "len {len} at {at}");
++                        // SAFETY: as above.
++                        let chosen = unsafe { super::memcmp(a.as_ptr().cast(), b.as_ptr().cast(), len) };
++                        assert_eq!(chosen.signum(), reference(a, &b).signum(), "chosen, len {len} at {at}");
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/apps/pluto/src/warm.rs b/apps/pluto/src/warm.rs
+index 42faad49b0f52203575d197d94f05aade1a2d6f4..8155069e0c511d6eb3f29765f3d06b7c4121a835 100644
+--- a/apps/pluto/src/warm.rs
++++ b/apps/pluto/src/warm.rs
+@@ -21,19 +21,177 @@ const LONGEST: Duration = Duration::from_secs(180);
+ /// As the runs count one that takes long.
+ const SLOW_MS: f64 = 1000.0;
+ 
++/// Pipelines probed from `warm-done.txt` to confirm the driver's on-disk
++/// cache still holds them (`PLUTO_WARM_CANARY`; 0 disables).
++const CANARY_DEFAULT: usize = 20;
++/// Per-pipeline time (ms) above which a canary probe counts as a cache miss
++/// (`PLUTO_WARM_CANARY_MS`).
++const CANARY_MS_DEFAULT: f64 = 15.0;
++/// Brief pause after a Wine child exits so the OS and NVIDIA driver finish
++/// releasing the file lock on `pluto1.bin` before the next child opens
++/// its Vulkan device (avoiding a spill into `pluto2.bin`).
++const CHILD_SETTLE: Duration = Duration::from_millis(500);
++
++/// Threads that make pipelines inside each `--these` process
++/// (`PLUTO_WARM_THREADS`, 1 to 16; default 1: one at a time, as before).
++/// NVIDIA's on-disk cache gives each process that holds a device a file
++/// (`<app><N>.bin`) of its own and a run reads the one it gets (slot 1),
++/// so `--jobs 1` keeps every pipeline where the run looks; threads make
++/// them in parallel on that one process's device (the run's own workers do
++/// the same), instead of in several processes that land in other files.
++fn warm_threads() -> usize {
++    std::env::var("PLUTO_WARM_THREADS")
++        .ok()
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .unwrap_or(1)
++        .clamp(1, 16)
++}
++
+ fn folder() -> Result<PathBuf> {
+     let cfg = pluto_core::Config::load()?;
+     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+ }
+ 
++/// Picks up to `count` evenly spaced "done" pipelines to probe the driver's
++/// cache, those NOT in `early` first: a run makes the early ones itself at
++/// every start (in the cache file it reads), so they are found even when what
++/// `warm` made went to a file no run reads or was lost; only the others tell.
++/// Early ones fill up when there are too few others.
++fn pick_canary(
++    keys: &[String],
++    done: &HashSet<&str>,
++    bad: &HashSet<&str>,
++    early: &HashSet<&str>,
++    count: usize,
++) -> Vec<usize> {
++    if count == 0 {
++        return Vec::new();
++    }
++    let mut candidates: Vec<usize> = (0..keys.len())
++        .filter(|&n| {
++            let key = keys[n].as_str();
++            done.contains(key) && !bad.contains(key)
++        })
++        .collect();
++    if candidates.is_empty() {
++        return Vec::new();
++    }
++    candidates.sort_by_key(|&n| (early.contains(keys[n].as_str()), &keys[n]));
++    let others = candidates.iter().take_while(|&&n| !early.contains(keys[n].as_str())).count();
++    let pool = if others >= count { others } else { candidates.len() };
++    if pool <= count {
++        candidates.truncate(pool);
++        return candidates;
++    }
++    (0..count).map(|i| candidates[i * pool / count]).collect()
++}
++
++/// Times `sample` in one process: the times of those that have a host
++/// pipeline.
++fn probe(sample: &[usize]) -> Vec<f64> {
++    let mut times = Vec::with_capacity(sample.len());
++    // One at a time: parallel compiles would slow each and trip it.
++    let _ = child(sample, 1, |_n, ms, there| {
++        if there {
++            times.push(ms);
++        }
++    });
++    times
++}
++
++/// Evaluates canary timings: `(slow_count, median_ms, tripped)`. Trips when
++/// at least half of valid probes take `>= threshold_ms`.
++fn canary_verdict(times_ms: &[f64], threshold_ms: f64) -> (usize, f64, bool) {
++    if times_ms.is_empty() {
++        return (0, 0.0, false);
++    }
++    let mut sorted = times_ms.to_vec();
++    sorted.sort_by(f64::total_cmp);
++    let med = sorted[sorted.len() / 2];
++    let slow = times_ms.iter().filter(|&&ms| ms >= threshold_ms).count();
++    (slow, med, slow * 2 >= times_ms.len())
++}
++
++/// Removes entries for `fingerprint` from `warm-done.txt`, keeping other
++/// fingerprints intact. Returns the number of dropped lines.
++fn drop_fingerprint(path: &Path, fingerprint: &str) -> std::io::Result<usize> {
++    let text = match std::fs::read_to_string(path) {
++        Ok(t) => t,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
++        Err(e) => return Err(e),
++    };
++    let mut kept = String::with_capacity(text.len());
++    let mut dropped = 0usize;
++    for line in text.lines() {
++        if line.split_once(' ').is_some_and(|(of, _)| of == fingerprint) {
++            dropped += 1;
++        } else {
++            kept.push_str(line);
++            kept.push('\n');
++        }
++    }
++    let tmp = path.with_extension("txt.tmp");
++    std::fs::write(&tmp, &kept)?;
++    if std::fs::rename(&tmp, path).is_err() {
++        // Windows rename can fail if target exists; fall back to direct write.
++        let _ = std::fs::remove_file(&tmp);
++        std::fs::write(path, &kept)?;
++    }
++    Ok(dropped)
++}
++
++/// Parses the `fp <hex>` line emitted by `warm --these fingerprint`.
++fn parse_fingerprint_output(stdout: &str) -> Option<String> {
++    stdout
++        .lines()
++        .find_map(|line| line.strip_prefix("fp "))
++        .map(str::trim)
++        .filter(|fp| !fp.is_empty())
++        .map(ToOwned::to_owned)
++}
++
++/// Computes `known::fingerprint()` in a short-lived child process so the
++/// parent `warm` process never opens a Vulkan/D3D12 device. On NVIDIA, keeping
++/// a device open in the parent locks GLCache slots 0 and 1 and forces worker
++/// children into separate `.bin` files that `pluto run` never reads.
++fn probe_fingerprint() -> Result<String> {
++    let exe = std::env::current_exe().context("current_exe")?;
++    let out = Command::new(exe)
++        .args(["warm", "--these", "fingerprint"])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .output()
++        .context("warm --these fingerprint")?;
++    std::thread::sleep(CHILD_SETTLE);
++    if out.status.success()
++        && let Some(fp) = parse_fingerprint_output(&String::from_utf8_lossy(&out.stdout))
++    {
++        return Ok(fp);
++    }
++    // Not `known::fingerprint()` here: it opens the device in this process,
++    // which then holds it for the whole warm, and every child's pipelines go
++    // to a cache file of the driver's that no run reads (and are noted done).
++    anyhow::bail!("warm: the fingerprint child failed ({}); nothing made", out.status)
++}
++
+ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+     let dir = folder()?;
+     if let Some(these) = these {
++        if these == "fingerprint" {
++            pluto_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
++            let mut out = std::io::stdout();
++            writeln!(out, "fp {}", known::fingerprint())?;
++            let _ = out.flush();
++            std::process::exit(0);
++        }
+         return make(&dir, &these);
+     }
+     let began = Instant::now();
+     pluto_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+-    let fingerprint = known::fingerprint();
++    desktop_first();
++    let slots_before = slot_sizes();
++    let fingerprint = probe_fingerprint()?;
+     let done_file = dir.join("warm-done.txt");
+     let bad_file = dir.join("warm-bad.txt");
+     let keys = known::keys(&dir);
+@@ -50,6 +208,54 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
++    // Canary: time a small sample of "done" pipelines so a wiped or invalid
++    // driver cache is detected directly rather than reporting "0 to make".
++    let canary_n = std::env::var("PLUTO_WARM_CANARY")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .unwrap_or(CANARY_DEFAULT);
++    let canary_ms = std::env::var("PLUTO_WARM_CANARY_MS")
++        .ok()
++        .and_then(|v| v.parse::<f64>().ok())
++        .filter(|v| v.is_finite() && *v > 0.0)
++        .unwrap_or(CANARY_MS_DEFAULT);
++    if !again && !done.is_empty() && canary_n > 0 {
++        // Two samples, apart: the second (another process, after a pause)
++        // confirms a miss before every pipeline is made again: a process that
++        // started while the one before still held the cache's file was given
++        // another, empty one. (Not the same sample again: the first probe
++        // made those, so they would be found.)
++        let both = pick_canary(&keys, &done, &bad, &early, canary_n * 2);
++        let (first, second): (Vec<usize>, Vec<usize>) =
++            both.iter().enumerate().fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &n)| {
++                if i % 2 == 0 { a.push(n) } else { b.push(n) }
++                (a, b)
++            });
++        if !first.is_empty() {
++            let mut times = probe(&first);
++            let (_, med, mut tripped) = canary_verdict(&times, canary_ms);
++            if tripped && !second.is_empty() {
++                println!("warm canary: first sample missed (median {med:.1} ms); checking a second one");
++                std::thread::sleep(Duration::from_secs(3));
++                times = probe(&second);
++                tripped = canary_verdict(&times, canary_ms).2;
++            }
++            let (slow, med, _) = canary_verdict(&times, canary_ms);
++            if tripped {
++                println!(
++                    "warm canary: {} checked, {slow} slow (>={canary_ms:.0} ms), median {med:.1} ms; driver cache missed, dropping {fingerprint} from warm-done.txt",
++                    times.len()
++                );
++                let _ = drop_fingerprint(&done_file, &fingerprint);
++                done.clear();
++            } else if !times.is_empty() {
++                println!(
++                    "warm canary: {} checked, {slow} slow (>={canary_ms:.0} ms), median {med:.1} ms (cache warm)",
++                    times.len()
++                );
++            }
++        }
++    }
+     // Those earlier runs drew with first, the others in no order (by key).
+     let mut all: Vec<usize> = (0..keys.len())
+         .filter(|&n| {
+@@ -61,14 +267,16 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     all.truncate(limit.unwrap_or(usize::MAX));
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
++    let threads = warm_threads();
+     println!(
+-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
++        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes, {threads} threads each",
+         keys.len(),
+         done.len(),
+         bad.len(),
+         all.len()
+     );
+-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
++    // As many per thread as one process made before (fewer process starts).
++    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE * threads).collect();
+     let next = AtomicUsize::new(0);
+     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+@@ -79,9 +287,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+         for _ in 0..jobs.min(chunks.len()) {
+             s.spawn(|| {
+                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+-                    let mut rest = chunk;
++                    let mut rest: Vec<usize> = chunk.to_vec();
++                    let mut threads = threads;
+                     while !rest.is_empty() {
+-                        let (made, ended) = child(rest, |n, ms, there| {
++                        let (made, ended) = child(&rest, threads, |n, ms, there| {
+                             if ms >= SLOW_MS {
+                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                             }
+@@ -95,17 +304,22 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+                             drop(state);
+                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                         });
+-                        rest = &rest[made.min(rest.len())..];
+-                        match (ended, rest.split_first()) {
+-                            (Some(why), Some((&n, after))) => {
+-                                // The one it was at.
+-                                println!("pipeline {n} {}: {why}", keys[n]);
+-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+-                                lock(&state).2 += 1;
+-                                rest = after;
+-                            }
+-                            _ => break,
++                        let Some(why) = ended else { break };
++                        // Those it made are done, in whatever order its
++                        // threads finished them.
++                        rest.retain(|n| !made.contains(n));
++                        if threads > 1 {
++                            // Which one ended it is not known with several
++                            // at once: the rest again, one at a time.
++                            threads = 1;
++                            continue;
+                         }
++                        let Some((&n, after)) = rest.split_first() else { break };
++                        // The one it was at.
++                        println!("pipeline {n} {}: {why}", keys[n]);
++                        let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
++                        lock(&state).2 += 1;
++                        rest = after.to_vec();
+                     }
+                 }
+             });
+@@ -124,33 +338,108 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+         times.last().copied().unwrap_or(0.0),
+         times.iter().sum::<f64>() / 1e3
+     );
++    // Where the driver put them: a run reads `<app>1` (see `desktop_first`).
++    let grew: Vec<(u32, u64)> = slot_sizes()
++        .into_iter()
++        .filter_map(|(n, now)| {
++            let was = slots_before.iter().find(|&&(m, _)| m == n).map_or(0, |&(_, b)| b);
++            (now > was + (1 << 20)).then(|| (n, now - was))
++        })
++        .collect();
++    if !grew.is_empty() {
++        let list: Vec<String> = grew.iter().map(|(n, b)| format!("{n}: +{} MB", b >> 20)).collect();
++        println!("warm slots: the driver's cache files grew: {}", list.join(", "));
++        if grew.iter().any(|&(n, _)| n != 1) {
++            println!(
++                "warm slots: some went to a file other than 1, which the game does not read (another Wine program \
++                 held it?); those are made again by the game or with --again"
++            );
++        }
++    }
+     Ok(())
+ }
+ 
++/// NVIDIA's on-disk cache gives each process that makes a device the first of
++/// `<app>0`, `<app>1`, ... (`.bin`/`.toc`) no other process holds, and that
++/// process reads only that file. Wine's desktop process (explorer.exe) makes
++/// a context of its own (no pipelines) and holds `<app>0` once it is up, so
++/// the title gets `<app>1`. Whoever is first wins: measured (2026-11-28,
++/// temporary cache), a `--these` process alone with explorer up got file 1,
++/// and the same 40 pipelines again took 0.4 ms each (median) against 17.8
++/// cold; two processes that made their device before explorer held 0 got 0,
++/// and found nothing of what 1 and 2 held (median 17-21 ms, as cold). So the
++/// desktop is started here, before any child makes a device (this process
++/// makes none), and given a moment to take its file.
++fn desktop_first() {
++    #[link(name = "user32")]
++    unsafe extern "system" {
++        fn GetDesktopWindow() -> *mut std::ffi::c_void;
++    }
++    // SAFETY: no arguments; under Wine it starts the desktop process if none runs.
++    let _ = unsafe { GetDesktopWindow() };
++    std::thread::sleep(Duration::from_millis(1500));
++}
++
++/// The sizes of the driver cache's files for this app, by number (`<app><N>.bin`,
++/// summed over the driver's subfolders), in the folder run.sh names (a Unix path,
++/// so through Wine's Z: drive). Empty where it is not set.
++fn slot_sizes() -> Vec<(u32, u64)> {
++    let (Ok(path), Ok(app)) =
++        (std::env::var("__GL_SHADER_DISK_CACHE_PATH"), std::env::var("__GL_SHADER_DISK_CACHE_APP_NAME"))
++    else {
++        return Vec::new();
++    };
++    let root = PathBuf::from(format!("Z:{}", path.replace('/', "\\"))).join("GLCache");
++    let mut sizes: Vec<(u32, u64)> = Vec::new();
++    let dirs = |p: &Path| -> Vec<PathBuf> {
++        std::fs::read_dir(p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
++    };
++    for app_dir in dirs(&root) {
++        for driver_dir in dirs(&app_dir) {
++            for entry in std::fs::read_dir(&driver_dir).into_iter().flatten().flatten() {
++                let name = entry.file_name().to_string_lossy().into_owned();
++                let Some(n) = name.strip_prefix(app.as_str()).and_then(|r| r.strip_suffix(".bin")).and_then(|r| r.parse().ok())
++                else {
++                    continue;
++                };
++                let len = entry.metadata().map_or(0, |m| m.len());
++                match sizes.iter_mut().find(|(m, _)| *m == n) {
++                    Some((_, total)) => *total += len,
++                    None => sizes.push((n, len)),
++                }
++            }
++        }
++    }
++    sizes
++}
++
+ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+     m.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-/// Has a process make `these`; how many it made, and how it ended if not well.
+-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
++/// Has a process make `these` on `threads` threads; which it made, and how it
++/// ended if not well (all of them count as made when it ended well).
++fn child(these: &[usize], threads: usize, mut each: impl FnMut(usize, f64, bool)) -> (HashSet<usize>, Option<String>) {
+     let list: Vec<String> = these.iter().map(usize::to_string).collect();
+     let spawned = std::env::current_exe().and_then(|exe| {
+         use std::os::windows::process::CommandExt;
+         const IDLE_PRIORITY_CLASS: u32 = 0x40;
+         Command::new(exe)
+             .args(["warm", "--these", &list.join(",")])
++            .env("PLUTO_WARM_THREADS", threads.to_string())
+             .stdin(Stdio::null())
+             .stdout(Stdio::piped())
+             .stderr(Stdio::null())
+             .creation_flags(IDLE_PRIORITY_CLASS)
+             .spawn()
+     });
+-    let Ok(mut process) = spawned else { return (these.len(), None) };
+-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
++    let all = || these.iter().copied().collect::<HashSet<usize>>();
++    let Ok(mut process) = spawned else { return (all(), None) };
++    let Some(out) = process.stdout.take() else { return (all(), None) };
+     let process = Mutex::new(process);
+     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+     let hung = AtomicBool::new(false);
+-    let mut made = 0;
++    let mut made = HashSet::new();
+     std::thread::scope(|s| {
+         s.spawn(|| {
+             while !over.load(Ordering::Relaxed) {
+@@ -169,16 +458,17 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
+                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+             {
+-                made += 1;
++                made.insert(n);
+                 each(n, ms, there == "1");
+             }
+         }
+         over.store(true, Ordering::Relaxed);
+     });
+     let status = lock(&process).wait();
++    std::thread::sleep(CHILD_SETTLE);
+     let well = status.as_ref().is_ok_and(|s| s.success());
+     if well {
+-        return (these.len(), None);
++        return (all(), None);
+     }
+     let why = if hung.load(Ordering::Relaxed) {
+         format!("hung for {} s", LONGEST.as_secs())
+@@ -193,8 +483,9 @@ fn make(dir: &Path, these: &str) -> Result<()> {
+     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+     let cfg = pluto_core::Config::load()?;
+     pluto_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+-    let mut out = std::io::stdout();
+-    known::make(dir, &these, |n, came| {
++    let out = Mutex::new(std::io::stdout());
++    let tell = |n: usize, came: Option<(f64, bool)>| {
++        let mut out = lock(&out);
+         let told = match came {
+             None => writeln!(out, "at {n}"),
+             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+@@ -203,8 +494,76 @@ fn make(dir: &Path, these: &str) -> Result<()> {
+             // Whoever asked is gone.
+             std::process::exit(1);
+         }
+-    });
++    };
++    let threads = warm_threads().min(these.len()).max(1);
++    if threads == 1 {
++        known::make(dir, &these, tell);
++    } else {
++        // Interleaved, so that each thread has early and late ones alike;
++        // one device, so one file of the driver's cache (see `warm_threads`).
++        let parts: Vec<Vec<usize>> =
++            (0..threads).map(|t| these.iter().copied().skip(t).step_by(threads).collect()).collect();
++        std::thread::scope(|s| {
++            for part in &parts {
++                s.spawn(|| known::make(dir, part, tell));
++            }
++        });
++    }
+     // Without what a run's end does (nothing to save, the host's threads).
+-    let _ = out.flush();
++    let _ = lock(&out).flush();
+     std::process::exit(0)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn canary_verdict_detects_cold_and_warm_caches() {
++        assert_eq!(canary_verdict(&[], 15.0), (0, 0.0, false));
++        let warm = [0.4, 0.7, 1.1, 0.8, 22.0, 0.9, 1.2, 0.6];
++        let (slow, med, tripped) = canary_verdict(&warm, 15.0);
++        assert_eq!(slow, 1);
++        assert!(med < 2.0);
++        assert!(!tripped);
++
++        let cold = [45.0, 62.0, 1.2, 80.0, 55.0, 30.0];
++        let (slow, med, tripped) = canary_verdict(&cold, 15.0);
++        assert_eq!(slow, 5);
++        assert!(med >= 45.0);
++        assert!(tripped);
++    }
++
++    #[test]
++    fn pick_canary_prefers_warm_made_and_skips_bad() {
++        let keys: Vec<String> = (0..10).map(|i| format!("{i:032x}")).collect();
++        let done: HashSet<&str> = keys.iter().map(String::as_str).collect();
++        let bad: HashSet<&str> = [keys[1].as_str(), keys[5].as_str()].into_iter().collect();
++        let early: HashSet<&str> = [keys[0].as_str(), keys[1].as_str(), keys[2].as_str(), keys[3].as_str()]
++            .into_iter()
++            .collect();
++        // Others: 4, 6, 7, 8, 9 (5 is bad); three evenly spaced.
++        assert_eq!(pick_canary(&keys, &done, &bad, &early, 3), vec![4, 6, 8]);
++        // Too few others: early ones fill up (1 is bad).
++        assert_eq!(pick_canary(&keys, &done, &bad, &early, 8), vec![4, 6, 7, 8, 9, 0, 2, 3]);
++        assert!(pick_canary(&keys, &done, &bad, &early, 0).is_empty());
++    }
++
++    #[test]
++    fn drop_fingerprint_removes_only_matching_entries() {
++        let dir = std::env::temp_dir().join(format!("pluto-warm-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let file = dir.join("warm-done.txt");
++        std::fs::write(&file, "aaaa k1\nbbbb k2\naaaa k3\n").unwrap();
++        assert_eq!(drop_fingerprint(&file, "aaaa").unwrap(), 2);
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbbb k2\n");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn parse_fingerprint_output_extracts_tag() {
++        assert_eq!(parse_fingerprint_output("noise\nfp ae7701c77cb2e5c2\n"), Some("ae7701c77cb2e5c2".into()));
++        assert_eq!(parse_fingerprint_output("fp   \n"), None);
++        assert_eq!(parse_fingerprint_output("no match"), None);
++    }
++}

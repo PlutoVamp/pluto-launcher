@@ -1,0 +1,1735 @@
+diff --git a/crates/pluto-gpu/src/host_as.rs b/b/crates/pluto-gpu/src/host_as.rs
+new file mode 100644
+index 0000000..77938a1
+--- /dev/null
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -0,0 +1,1457 @@
++//! Host acceleration structures built from the title's geometry (`PLUTO_RT_HOST_AS=3`,
++//! off by default; I-0057 stage S1b).
++//!
++//! The title's structure builder is watched at its exports by
++//! `pluto_hle::modules::host_as` (patch 11): with `=3` the same call that is logged
++//! there also hands its build descriptions here. Each build is made again on our own
++//! host device as D3D12 ray-tracing work — a bottom level from the call's geometry
++//! descriptions, a top level from its instance descriptions with every bottom level's
++//! title address replaced by ours — into buffers of ours, keyed by the title address
++//! the title builds at. Nothing is served or bound: the title's own builder still runs
++//! unchanged, so the picture cannot move and the only new cost is the host build.
++//!
++//! The build is recorded **into the title's own command list at the call**, in the
++//! order the title submits it (`crate::list::host_list`): the vertices it reads are the
++//! host copies the title's own draws read, brought up to date at submission
++//! (`Shadow::refresh`), so a build sees the skinned data the earlier dispatches write,
++//! as the console builder does; a synchronous CPU read would see the bytes before the
++//! skinning ran. Indices, transforms and instances are read from title memory (the
++//! title writes them on the CPU) and copied into upload memory; a geometry whose copy
++//! the runtime does not hold, or that takes a shape D3D12 does not, is refused with a
++//! counted reason. The call itself is never refused or altered.
++//!
++//! Every build is made in full, including the title's update calls (their update bit
++//! is dropped): a D3D12 update may not change a structure's shape, the console's may,
++//! and the call's descriptions carry all the data anyway. The index stream is decoded
++//! (the console's packed format 53) or read as an ordinary list, and every index is
++//! clamped into the vertices copied, so a build cannot read past its input buffers.
++//!
++//! Memory: structures live in the pool the gate watches (`POOL_CAP`), one committed
++//! buffer per title address that is built at; a copy names the source's structure until
++//! a build at the copy's address detaches it. Each call's scratch is one buffer of ours
++//! for that call, held by the title's list until it has run (a build must not share
++//! scratch with another build still in flight, and the recording does not wait).
++//!
++//! The approach (which descriptions carry a build, the D3D12 shapes, the pc-build
++//! translation) is rewritten from the GPL-3 sibling fork's `rt.rs`, credited in
++//! `CREDITS.md`; no code, name or constant of theirs is carried over.
++
++use std::collections::BTreeMap;
++use std::sync::Mutex;
++use std::sync::OnceLock;
++use std::time::Instant;
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::Interface;
++
++use crate::host::{Host, HostList, host};
++
++/// The live host-structure pool the S1b gate holds at or under 512 MB.
++pub const POOL_CAP: u64 = 512 << 20;
++/// The scratch one call may ask for (beyond the structures, not part of the pool).
++const SCRATCH_CAP: u64 = 256 << 20;
++/// The longest single input range read from title memory (a wild count is not walked).
++const MAX_INPUT: u64 = 256 << 20;
++/// The most geometries or instances one build decodes (the same cap the hook uses).
++const MOST: u32 = 1 << 16;
++
++/// `PLUTO_RT_HOST_AS_FIRST_CALLS=<n>`: a diagnostic: only the first `n` wrapped calls
++/// build, in real shapes; the rest build nothing.
++fn first_calls() -> u32 {
++    static N: OnceLock<u32> = OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("PLUTO_RT_HOST_AS_FIRST_CALLS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .filter(|&n: &u32| n > 0 && n <= 100_000)
++            .unwrap_or(0)
++    })
++}
++
++/// `PLUTO_RT_HOST_AS_SYNTH_CALLS=<n>`: a diagnostic: the first call records `n`
++/// synthetic one-triangle BLASes at distinct addresses, all in the one list.
++fn synth_calls() -> u32 {
++    static N: OnceLock<u32> = OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("PLUTO_RT_HOST_AS_SYNTH_CALLS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .filter(|&n: &u32| n > 0 && n <= 4096)
++            .unwrap_or(0)
++    })
++}
++
++/// `PLUTO_RT_HOST_AS_MANY=<triangles>`: the diagnostic triangle becomes that many
++/// triangles of a grid, so a size effect can be told from a data one.
++fn many() -> u32 {
++    static MANY: OnceLock<u32> = OnceLock::new();
++    *MANY.get_or_init(|| {
++        std::env::var("PLUTO_RT_HOST_AS_MANY")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .filter(|&n: &u32| n > 0 && n <= 21845)
++            .unwrap_or(0)
++    })
++}
++
++/// `PLUTO_RT_HOST_AS_ONE_GEOM=1`: a diagnostic: each bottom level keeps only its first
++/// geometry, to tell a multi-geometry build's fault from a single one's.
++fn one_geom() -> bool {
++    static ONE: OnceLock<bool> = OnceLock::new();
++    *ONE.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_ONE_GEOM").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_ROOM=<n>`: a diagnostic: result and scratch buffers `n` times the
++/// size the prebuild named, to test a size the driver takes larger than D3D12's.
++fn room() -> u64 {
++    static ROOM: OnceLock<u64> = OnceLock::new();
++    *ROOM.get_or_init(|| {
++        std::env::var("PLUTO_RT_HOST_AS_ROOM").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n >= 1 && n <= 8).unwrap_or(1)
++    })
++}
++
++/// `PLUTO_RT_HOST_AS_CPUCOPY=1`: a diagnostic: vertices are copied through the kernel's
++/// read into upload memory instead of naming the host copy's GPU address (an in-place
++/// copy's address is title memory itself, whose reserved pages a build cannot read).
++fn cpu_copy() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_CPUCOPY").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_NO_XFORM=1`: a diagnostic: every geometry is built without its
++/// 3x4 transform, to tell a transform-data fault from a multi-geometry one.
++fn no_xform() -> bool {
++    static NO: OnceLock<bool> = OnceLock::new();
++    *NO.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_NO_XFORM").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_ONCE=1`: a diagnostic: the first wrapped call builds one BLAS from
++/// one synthetic triangle at the first job's address, and every later call builds
++/// nothing. It tells a fault of our build set-up from one of the title's shapes.
++fn once() -> bool {
++    static ONCE: OnceLock<bool> = OnceLock::new();
++    *ONCE.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_ONCE").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_ZERO=1`: a diagnostic build with the same counts, strides and
++/// formats but zeroed vertex and index bytes, to tell a data fault from a shape one.
++fn zeroed() -> bool {
++    static ZERO: OnceLock<bool> = OnceLock::new();
++    *ZERO.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_ZERO").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_PARTS=bottom|top`: a diagnostic split of the host builds
++/// (default `both`). It exists so one arm can tell the bottom-level path from the
++/// top-level one when a build faults; it changes nothing else.
++fn wants(top: bool) -> bool {
++    static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
++    let (bottom, top_wanted) = *PARTS.get_or_init(|| match std::env::var("PLUTO_RT_HOST_AS_PARTS") {
++        Ok(v) if v.eq_ignore_ascii_case("bottom") => (true, false),
++        Ok(v) if v.eq_ignore_ascii_case("top") => (false, true),
++        _ => (true, true),
++    });
++    if top { top_wanted } else { bottom }
++}
++
++/// `PLUTO_RT_HOST_AS=3`: the host builds are made. `1` and `2` are the hook's logging
++/// arms and build nothing here.
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "3"))
++}
++
++/// One triangle geometry, as the title's 56-byte description decoded it (the hook in
++/// `pluto_hle::modules::host_as`). Addresses are title addresses; the bytes there are
++/// read here.
++#[derive(Clone, Copy, Debug)]
++pub struct Triangles {
++    pub flags: u32,
++    /// The 3x4 transform's title address (0: none).
++    pub transform: u64,
++    pub index_format: u32,
++    pub vertex_format: u32,
++    pub index_count: u32,
++    pub vertex_count: u32,
++    pub index_at: u64,
++    pub vertex_at: u64,
++    pub stride: u64,
++}
++
++/// One axis-aligned-box geometry: how many, the first box's title address, the stride.
++#[derive(Clone, Copy, Debug)]
++pub struct Boxes {
++    pub flags: u32,
++    pub count: u64,
++    pub at: u64,
++    pub stride: u64,
++}
++
++/// One geometry of a bottom-level build.
++#[derive(Clone, Copy, Debug)]
++pub enum Geometry {
++    Triangles(Triangles),
++    Boxes(Boxes),
++    /// A diagnostic's one triangle: (0,0,0), (1,0,0), (0,1,0), indices 0,1,2.
++    OneTriangle,
++}
++
++/// One build the title's call named: a bottom level from its geometries, a top level
++/// from its 64-byte instance descriptions at `instances_at`, or a structure copy.
++#[derive(Clone, Debug)]
++pub enum Job {
++    Bottom { dest: u64, flags: u32, geometries: Vec<Geometry> },
++    Top { dest: u64, flags: u32, instances_at: u64, count: u32 },
++    Copy { dest: u64, source: u64, mode: u32 },
++}
++
++/// Why a build was not made (counted, never retried by the title).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Refusal {
++    NoDevice,
++    NoList,
++    NoRoom,
++    NoMemory,
++    PoolFull,
++    ScratchFull,
++    Unreadable,
++    Kind,
++    Layout,
++    Count,
++    Empty,
++    UpdateWithout,
++    VertexFormat,
++    IndexFormat,
++    Alignment,
++    NoStructure,
++    NoCopy,
++}
++
++impl Refusal {
++    pub const ALL: [Refusal; 17] = [
++        Refusal::NoDevice,
++        Refusal::NoList,
++        Refusal::NoRoom,
++        Refusal::NoMemory,
++        Refusal::PoolFull,
++        Refusal::ScratchFull,
++        Refusal::Unreadable,
++        Refusal::Kind,
++        Refusal::Layout,
++        Refusal::Count,
++        Refusal::Empty,
++        Refusal::UpdateWithout,
++        Refusal::VertexFormat,
++        Refusal::IndexFormat,
++        Refusal::Alignment,
++        Refusal::NoStructure,
++        Refusal::NoCopy,
++    ];
++
++    /// This reason's index in [`Refusal::ALL`].
++    pub fn index(self) -> usize {
++        Refusal::ALL.iter().position(|r| *r == self).unwrap_or(0)
++    }
++
++    /// The reason's name, for the `host structures built:` line.
++    pub fn name(self) -> &'static str {
++        match self {
++            Refusal::NoDevice => "no device",
++            Refusal::NoList => "no list",
++            Refusal::NoRoom => "no room",
++            Refusal::NoMemory => "no memory",
++            Refusal::PoolFull => "pool full",
++            Refusal::ScratchFull => "scratch full",
++            Refusal::Unreadable => "unreadable",
++            Refusal::Kind => "kind",
++            Refusal::Layout => "layout",
++            Refusal::Count => "count",
++            Refusal::Empty => "empty",
++            Refusal::UpdateWithout => "update without",
++            Refusal::VertexFormat => "vertex format",
++            Refusal::IndexFormat => "index format",
++            Refusal::Alignment => "alignment",
++            Refusal::NoStructure => "no structure",
++            Refusal::NoCopy => "no copy",
++        }
++    }
++}
++
++/// The counts of one wrapped call's host builds.
++#[derive(Clone, Default)]
++pub struct Outcome {
++    pub bottom: u64,
++    pub top: u64,
++    pub updates: u64,
++    pub copies: u64,
++    pub refused: [u64; 17],
++    pub micros: u64,
++}
++
++impl Outcome {
++    fn refuse(&mut self, r: Refusal) {
++        self.refused[r.index()] += 1;
++    }
++
++    pub fn refused_total(&self) -> u64 {
++        self.refused.iter().sum()
++    }
++
++    pub fn refused_named(&self) -> Vec<(&'static str, u64)> {
++        Refusal::ALL
++            .iter()
++            .copied()
++            .filter_map(|r| {
++                let n = self.refused[r.index()];
++                (n != 0).then_some((r.name(), n))
++            })
++            .collect()
++    }
++}
++
++/// The live size of the host-structure pool, for the gate's line.
++pub fn pool_bytes() -> u64 {
++    pool().lock().unwrap_or_else(|e| e.into_inner()).bytes
++}
++
++/// The replaced structures held for the process's life.
++fn retired_bytes() -> u64 {
++    pool().lock().unwrap_or_else(|e| e.into_inner()).retired_bytes
++}
++
++/// How many structures a later build replaced, since the start.
++fn replacements() -> u64 {
++    pool().lock().unwrap_or_else(|e| e.into_inner()).replacements
++}
++
++/// The scratch buffers kept, one per host list, for the gate's line.
++pub fn scratch_bytes() -> u64 {
++    KEPT.lock().unwrap_or_else(|e| e.into_inner()).values().map(|k| k.len).sum()
++}
++
++/// A scratch buffer kept for one host list. A list's calls reuse it across frames: a
++/// buffer per call filled the card during a load burst (161 calls in one list, and the
++/// build scratch of each), and a build must not share scratch with another list's.
++struct Kept {
++    resource: ID3D12Resource,
++    gpu: u64,
++    len: u64,
++}
++
++static KEPT: Mutex<BTreeMap<usize, Kept>> = Mutex::new(BTreeMap::new());
++
++/// `size` bytes of scratch for `list`, from the buffer kept for it (grown when the
++/// call needs more).
++fn list_scratch(host: &Host, list: &HostList, size: u64) -> Option<(u64, ID3D12Resource)> {
++    let size = size.max(256).next_multiple_of(256);
++    let key = list as *const HostList as usize;
++    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(k) = kept.get(&key)
++        && k.len >= size
++    {
++        return Some((k.gpu, k.resource.clone()));
++    }
++    let resource = host.uav_buffer(size)?;
++    // SAFETY: a live buffer.
++    let gpu = unsafe { resource.GetGPUVirtualAddress() };
++    kept.insert(key, Kept { resource: resource.clone(), gpu, len: size });
++    Some((gpu, resource))
++}
++
++#[derive(Clone)]
++struct Built {
++    resource: ID3D12Resource,
++    gpu: u64,
++    size: u64,
++    top: bool,
++    /// Whether this entry put its bytes in the pool (a copy's alias does not).
++    own: bool,
++}
++
++struct Pool {
++    map: BTreeMap<u64, Built>,
++    bytes: u64,
++    /// Structures a later build replaced (a structure that grew): held for the
++    /// process's life, because a list submitted before the replacement may still be
++    /// in flight against them and nothing here knows when it lands.
++    retired: Vec<ID3D12Resource>,
++    retired_bytes: u64,
++    replacements: u64,
++}
++
++fn pool() -> &'static Mutex<Pool> {
++    static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
++    POOL.get_or_init(|| {
++        Mutex::new(Pool {
++            map: BTreeMap::new(),
++            bytes: 0,
++            retired: Vec::new(),
++            retired_bytes: 0,
++            replacements: 0,
++        })
++    })
++}
++
++struct Ready {
++    device: ID3D12Device5,
++}
++
++/// The host device's ray-tracing interface, made at the first host build: `None` below
++/// tier 1.0 or without a host device (said once).
++fn ready() -> Option<&'static Ready> {
++    static READY: OnceLock<Option<Ready>> = OnceLock::new();
++    READY
++        .get_or_init(|| {
++            let host = host()?;
++            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++            // SAFETY: a plain query into a struct of its size.
++            let asked = unsafe {
++                host.device.CheckFeatureSupport(
++                    D3D12_FEATURE_D3D12_OPTIONS5,
++                    (&raw mut options).cast(),
++                    std::mem::size_of_val(&options) as u32,
++                )
++            };
++            let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
++            tracing::info!(tier, "host structures (PLUTO_RT_HOST_AS=3): the device's ray-tracing tier");
++            if tier < D3D12_RAYTRACING_TIER_1_0.0 {
++                tracing::warn!("host structures: off, the device's ray-tracing tier is below 1.0");
++                return None;
++            }
++            let device = match host.device.cast::<ID3D12Device5>() {
++                Ok(device) => device,
++                Err(e) => {
++                    tracing::warn!(error = %e, "host structures: no ID3D12Device5");
++                    return None;
++                }
++            };
++            Some(Ready { device })
++        })
++        .as_ref()
++}
++
++/// Records the host builds of one wrapped call at the call's place in the title's
++/// command list (`list`, the `ID3D12GraphicsCommandList` the builder was handed), so
++/// they run after the dispatches whose data they read. With `PLUTO_THIN=1` the list
++/// records nothing itself — its calls are translated later on a worker thread — so the
++/// work goes through the same queue ([`crate::list::external`]) and runs when the list's
++/// calls are translated, in order. Never panics and never refuses the title's call.
++pub fn record(list: usize, mut jobs: Vec<Job>) {
++    if jobs.is_empty() || !enabled() {
++        return;
++    }
++    if first_calls() != 0 {
++        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= first_calls() {
++            return;
++        }
++    }
++    if synth_calls() != 0 {
++        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            return;
++        }
++        jobs = (0..synth_calls())
++            .map(|i| Job::Bottom {
++                dest: 0x1000_0000 + u64::from(i) * 0x10_0000,
++                flags: 0,
++                geometries: vec![Geometry::OneTriangle],
++            })
++            .collect();
++    }
++    if once() {
++        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            return;
++        }
++        let dest = jobs.iter().find_map(|j| match j {
++            Job::Bottom { dest, .. } => Some(*dest),
++            _ => None,
++        });
++        jobs = vec![Job::Bottom {
++            dest: dest.unwrap_or(0x1000_0000),
++            flags: 0,
++            geometries: vec![Geometry::OneTriangle],
++        }];
++    }
++    let started = Instant::now();
++    let queued = crate::list::external(
++        list as crate::object::This,
++        Box::new(move |hl| {
++            let out = build(hl, jobs);
++            window(out);
++            true
++        }),
++    );
++    if !queued {
++        // The list records nowhere (null, or neither a host list nor a queue):
++        // counted, and the line says so.
++        let mut out = Outcome::default();
++        out.refuse(Refusal::NoList);
++        out.micros = started.elapsed().as_micros() as u64;
++        window(out);
++    }
++}
++
++/// The host builds of one call on `hl`, the list that records them.
++fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
++    let started = Instant::now();
++    let mut out = Outcome::default();
++    let Some(ready) = ready() else {
++        out.refuse(Refusal::NoDevice);
++        return out;
++    };
++    let Some(host) = host() else {
++        out.refuse(Refusal::NoDevice);
++        return out;
++    };
++
++    // What a call is planned as, before its resources are known.
++    enum Prepared {
++        Bottom(Vec<D3D12_RAYTRACING_GEOMETRY_DESC>),
++        Top { instances: Vec<u8>, count: u32 },
++        Empty,
++    }
++    struct Plan {
++        dest: u64,
++        top: bool,
++        flags: u32,
++        prepared: Prepared,
++        updating: bool,
++        asked_update: bool,
++        resource: Option<ID3D12Resource>,
++        gpu: u64,
++        size: u64,
++        own: bool,
++        scratch_at: u64,
++    }
++
++    // The copies wait until the builds of the same call are mapped.
++    let mut copies: Vec<(u64, u64)> = Vec::new();
++    let mut plans: Vec<Plan> = Vec::new();
++
++    for job in jobs {
++        match job {
++            Job::Copy { dest, source, .. } => copies.push((dest, source)),
++            Job::Bottom { dest, flags, geometries } => {
++                if !wants(false) {
++                    continue;
++                }
++                match bottom(hl, geometries) {
++                    Ok(descs) => plans.push(Plan {
++                        dest,
++                        top: false,
++                        flags,
++                        prepared: Prepared::Bottom(descs),
++                        updating: false,
++                        asked_update: false,
++                        resource: None,
++                        gpu: 0,
++                        size: 0,
++                        own: true,
++                        scratch_at: 0,
++                    }),
++                    Err(r) => out.refuse(r),
++                }
++            }
++            Job::Top { dest, flags, instances_at, count } => {
++                if !wants(true) {
++                    continue;
++                }
++                if count > MOST {
++                    out.refuse(Refusal::Count);
++                    continue;
++                }
++                if count == 0 {
++                    // An empty top level is the title's own no-structure: nothing to build.
++                    out.refuse(Refusal::Empty);
++                    continue;
++                }
++                let len = u64::from(count) * 64;
++                let mut instances = vec![0u8; len as usize];
++                if !crate::host::read_into(instances_at as *const u8, &mut instances) {
++                    out.refuse(Refusal::Unreadable);
++                    continue;
++                }
++                plans.push(Plan {
++                    dest,
++                    top: true,
++                    flags,
++                    prepared: Prepared::Top { instances, count },
++                    updating: false,
++                    asked_update: false,
++                    resource: None,
++                    gpu: 0,
++                    size: 0,
++                    own: true,
++                    scratch_at: 0,
++                });
++            }
++        }
++    }
++
++    // The first calls' shapes, so a faulting arm says what it was asked to build.
++    static SHAPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = SHAPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    if n < 512 {
++        for plan in &plans {
++            let Prepared::Bottom(descs) = &plan.prepared else { continue };
++            let shapes: Vec<String> = descs
++                .iter()
++                .take(12)
++                .map(|d| {
++                    if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
++                        // SAFETY: triangle descriptions only, by the type test.
++                        let t = unsafe { d.Anonymous.Triangles };
++                        format!(
++                            "tri ifmt {} ic {} vc {} stride {}",
++                            t.IndexFormat.0, t.IndexCount, t.VertexCount, t.VertexBuffer.StrideInBytes
++                        )
++                    } else {
++                        // SAFETY: AABB descriptions only.
++                        let b = unsafe { d.Anonymous.AABBs };
++                        format!("box n {} stride {}", b.AABBCount, b.AABBs.StrideInBytes)
++                    }
++                })
++                .collect();
++            tracing::info!(
++                "host structures shapes {n}: dest {:#x} {} geometries [{}]",
++                plan.dest,
++                descs.len(),
++                shapes.join("; ")
++            );
++        }
++    }
++    // Phase 2: the host's sizes, and the structure each build goes into.
++    let mut scratch_total = 0u64;
++    for plan in &mut plans {
++        // Sized as a full build: D3D12's prebuild of an update names no result
++        // size (only its scratch), so the full build's size is what is asked,
++        // and its update scratch is beside it.
++        let inputs = match &plan.prepared {
++            Prepared::Bottom(descs) => inputs(false, plan.flags & !0x20, 0, descs, 0),
++            Prepared::Top { count, .. } => inputs(true, plan.flags & !0x20, *count, &[], 0x1000),
++            Prepared::Empty => continue,
++        };
++        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++        // SAFETY: inputs whose descriptions live through the call; D3D12 reads none.
++        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
++        let full = info.ResultDataMaxSizeInBytes;
++        if full == 0 {
++            out.refuse(Refusal::Empty);
++            plan.prepared = Prepared::Empty;
++            continue;
++        }
++        // Every build is made in full. A D3D12 update is only valid when the
++        // new description has the original's geometry count and no geometry
++        // grows; the console's update tolerates changes a host update may not,
++        // and an update sized for one shape built over another writes past
++        // its scratch. The call's descriptions carry all the data (they are
++        // re-read and re-copied each time), so a full build is the same
++        // structure without that hazard; the title's update bit is dropped.
++        let asked_update = plan.flags & 0x20 != 0;
++        plan.flags &= !0x20;
++        plan.updating = false;
++        plan.asked_update = asked_update;
++        let existing = {
++            let pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++            pool.map.get(&plan.dest).map(|b| (b.resource.clone(), b.gpu, b.size, b.top))
++        };
++        let need = info.ScratchDataSizeInBytes * room();
++        // The resource: an update's, the one already at the address when it is large
++        // enough, else a new one — and the pool's cap decides.
++        if let Some((resource, gpu, size, _)) =
++            existing.filter(|(_, _, size, top)| *top == plan.top && *size >= full)
++        {
++            plan.resource = Some(resource);
++            plan.gpu = gpu;
++            plan.size = size;
++            plan.own = false;
++        } else {
++            let size = (full * room()).max(256).next_multiple_of(256);
++            let bytes = pool().lock().unwrap_or_else(|e| e.into_inner()).bytes;
++            if bytes + size > POOL_CAP {
++                out.refuse(Refusal::PoolFull);
++                plan.prepared = Prepared::Empty;
++                continue;
++            }
++            match structure(host, size) {
++                Some((resource, gpu)) => {
++                    plan.resource = Some(resource);
++                    plan.gpu = gpu;
++                    plan.size = size;
++                    plan.own = true;
++                }
++                None => {
++                    out.refuse(Refusal::NoMemory);
++                    plan.prepared = Prepared::Empty;
++                    continue;
++                }
++            }
++        }
++        plan.scratch_at = scratch_total;
++        scratch_total += need.max(1).next_multiple_of(256);
++    }
++
++    let mut plans: Vec<Plan> = plans.into_iter().filter(|p| !matches!(p.prepared, Prepared::Empty)).collect();
++    if plans.is_empty() {
++        // The copies are all this call had (or every build was refused).
++        commit_copies(&mut copies, &mut out);
++        return out;
++    }
++    if scratch_total > SCRATCH_CAP {
++        for _ in &plans {
++            out.refuse(Refusal::ScratchFull);
++        }
++        return out;
++    }
++    // The scratch kept for this list, reused across its calls and frames (grown when
++    // a call needs more). Nothing here waits: the buffer is only rewritten by builds
++    // the same list records, in order.
++    let (scratch_gpu, scratch) = match list_scratch(host, hl, scratch_total) {
++        Some(scratch) => scratch,
++        None => {
++            for _ in &plans {
++                out.refuse(Refusal::NoMemory);
++            }
++            return out;
++        }
++    };
++    hl.keep(&scratch);
++
++    // Phase 3: top levels' instances with our bottom levels' addresses, and their
++    // buffers. (The bottom levels' inputs are in the list's upload memory already.)
++    let local: BTreeMap<u64, u64> = plans.iter().filter(|p| !p.top).map(|p| (p.dest, p.gpu)).collect();
++    let mut instance_gpu = Vec::with_capacity(plans.len());
++    for plan in &mut plans {
++        let Prepared::Top { instances, .. } = &mut plan.prepared else {
++            instance_gpu.push(0u64);
++            continue;
++        };
++        rewrite_instances(instances, &local);
++        let len = instances.len() as u64;
++        let Some((gpu, data)) = hl.scratch(len) else {
++            out.refuse(Refusal::NoRoom);
++            instance_gpu.push(0u64);
++            plan.prepared = Prepared::Empty;
++            continue;
++        };
++        // SAFETY: `len` bytes of upload memory the list holds; `data` is its start.
++        unsafe { std::ptr::copy_nonoverlapping(instances.as_ptr(), data, instances.len()) };
++        instance_gpu.push(gpu);
++    }
++    // (A top level whose buffer could not be made is dropped from the recording.)
++    let mut keep: Vec<bool> = plans.iter().map(|p| !matches!(p.prepared, Prepared::Empty)).collect();
++
++    // Phase 4: record the builds into the title's list.
++    let l4 = match hl.list.cast::<ID3D12GraphicsCommandList4>() {
++        Ok(l4) => l4,
++        Err(_) => {
++            out.refuse(Refusal::NoDevice);
++            return out;
++        }
++    };
++    // The inputs may be what earlier dispatches on this list wrote (skinned
++    // vertices); the result and scratch are UAVs.
++    let barrier = D3D12_RESOURCE_BARRIER {
++        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++        ..Default::default()
++    };
++    // SAFETY: an open list; the barrier names no resource.
++    unsafe { hl.list.ResourceBarrier(&[barrier.clone()]) };
++    for (k, plan) in plans.iter().enumerate() {
++        if !keep[k] {
++            continue;
++        }
++        let (inputs, built) = match &plan.prepared {
++            Prepared::Bottom(descs) => (inputs(false, plan.flags, 0, descs, 0), true),
++            Prepared::Top { count, .. } => (inputs(true, plan.flags, *count, &[], instance_gpu[k]), *count > 0),
++            Prepared::Empty => continue,
++        };
++        if !built {
++            keep[k] = false;
++            out.refuse(Refusal::Empty);
++            continue;
++        }
++        // The list holds the structure its build writes until the list has run: a
++        // later call may replace our map entry (a structure that grew) and drop the
++        // only other handle while this list is still in flight.
++        if let Some(resource) = &plan.resource {
++            hl.keep(resource);
++        }
++        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++            DestAccelerationStructureData: plan.gpu,
++            Inputs: inputs,
++            SourceAccelerationStructureData: if plan.updating { plan.gpu } else { 0 },
++            ScratchAccelerationStructureData: scratch_gpu + plan.scratch_at,
++        };
++        // SAFETY: an open list; the destination, scratch and the descriptions the
++        // inputs name are alive while the list holds them, and the records live on the
++        // stack through the call.
++        unsafe { l4.BuildRaytracingAccelerationStructure(&desc, None) };
++    }
++    if !keep.iter().any(|k| *k) {
++        return out;
++    }
++    // SAFETY: an open list; the barrier names no resource.
++    unsafe { hl.list.ResourceBarrier(&[barrier]) };
++
++    // Phase 5: the structures are recorded now. Map them, count them, and let the
++    // copies name them (their buffers are held by the list until it has run).
++    {
++        let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++        for (k, plan) in plans.iter().enumerate() {
++            if !keep[k] {
++                continue;
++            }
++            if plan.top {
++                out.top += 1;
++            } else {
++                out.bottom += 1;
++            }
++            if plan.asked_update {
++                out.updates += 1;
++            }
++            let old = pool.map.get(&plan.dest).map(|b| (b.gpu, b.size, b.own));
++            if plan.own && !old.is_some_and(|(gpu, _, _)| gpu == plan.gpu) {
++                pool.bytes += plan.size;
++            }
++            if !plan.updating
++                && let Some((gpu, size, own)) = old
++                && own
++                && gpu != plan.gpu
++            {
++                pool.bytes = pool.bytes.saturating_sub(size);
++            }
++            if let Some(resource) = &plan.resource {
++                if !plan.updating {
++                    let replaced = pool.map.get(&plan.dest).filter(|old| old.gpu != plan.gpu).map(|old| (old.size, old.resource.clone()));
++                    if let Some((size, resource)) = replaced {
++                        pool.replacements += 1;
++                        pool.retired_bytes += size;
++                        pool.retired.push(resource);
++                    }
++                }
++                pool.map.insert(
++                    plan.dest,
++                    Built { resource: resource.clone(), gpu: plan.gpu, size: plan.size, top: plan.top, own: plan.own },
++                );
++            }
++        }
++    }
++    commit_copies(&mut copies, &mut out);
++    out.micros = started.elapsed().as_micros() as u64;
++    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    if n < 20 {
++        tracing::info!(
++            "host structures build {n}: bottom {}, top {}, copies {}, refused {} ({}), {} us, pool {} MB \
++             (parts {}{}{}{}{}{}{})",
++            out.bottom,
++            out.top,
++            out.copies,
++            out.refused_total(),
++            out.refused_named()
++                .iter()
++                .map(|(r, c)| format!("{} {}", r, c))
++                .collect::<Vec<_>>()
++                .join(", "),
++            out.micros,
++            pool_bytes() >> 20,
++            if wants(false) { "bottom" } else { "" },
++            if wants(true) { " top" } else { "" },
++            if zeroed() { " zero" } else { "" },
++            if no_xform() { " no-xform" } else { "" },
++            if one_geom() { " one-geom" } else { "" },
++            if many() != 0 { " many" } else { "" },
++            if cpu_copy() { " cpu-copy" } else { "" },
++        );
++    }
++    out
++}
++
++/// The `host structures built:` window, filled by the calls that run (synchronously
++/// here, or at translation with `PLUTO_THIN=1`). The line goes out every 10 s, the
++/// style of the hook's own `host structures:` line.
++#[derive(Default)]
++struct Window {
++    since: Option<Instant>,
++    bottom: u64,
++    top: u64,
++    updates: u64,
++    copies: u64,
++    refused: [u64; 17],
++    micros: u64,
++}
++
++static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
++
++/// Adds one call's outcome, and logs the window when 10 s have passed.
++fn window(out: Outcome) {
++    let (logged, secs) = {
++        let mut guard = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
++        let w = guard.get_or_insert_with(Window::default);
++        let now = Instant::now();
++        let since = *w.since.get_or_insert(now);
++        w.bottom += out.bottom;
++        w.top += out.top;
++        w.updates += out.updates;
++        w.copies += out.copies;
++        w.micros += out.micros;
++        for (n, c) in out.refused.iter().enumerate() {
++            w.refused[n] += c;
++        }
++        let elapsed = now.duration_since(since).as_secs_f64();
++        if elapsed < 5.0 {
++            return;
++        }
++        let taken = std::mem::take(w);
++        (taken, elapsed)
++    };
++    let per = |n: u64| n as f64 / secs;
++    let refused: u64 = logged.refused.iter().sum();
++    let named = Refusal::ALL
++        .iter()
++        .copied()
++        .filter_map(|r| {
++            let n = logged.refused[r.index()];
++            (n != 0).then(|| format!("{} {}", r.name(), n))
++        })
++        .collect::<Vec<_>>()
++        .join(", ");
++    static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let total = TOTAL.fetch_add(logged.bottom + logged.top, std::sync::atomic::Ordering::Relaxed);
++    let replacements = replacements();
++    tracing::info!(
++        "host structures built: per second {:.1} bottom-level, {:.1} top-level ({:.1} updates, \
++         {:.1} copies), {} built in all ({} replaced); {} refused ({}); live pool {} MB \
++         ({} MB retired), scratch {} MB; \
++         build time {:.1} ms/s ({:.2} ms a call)",
++        per(logged.bottom),
++        per(logged.top),
++        per(logged.updates),
++        per(logged.copies),
++        total + logged.bottom + logged.top,
++        replacements,
++        refused,
++        if named.is_empty() { "none".to_owned() } else { named },
++        pool_bytes() >> 20,
++        retired_bytes() >> 20,
++        scratch_bytes() >> 20,
++        logged.micros as f64 / 1000.0 / secs,
++        logged.micros as f64 / 1000.0 / (logged.bottom + logged.top + logged.copies + refused).max(1) as f64,
++    );
++}
++
++/// Maps each copy's destination onto the source's host structure; a copy whose source
++/// has none yet is counted and dropped (the title's own copy still runs).
++fn commit_copies(copies: &mut Vec<(u64, u64)>, out: &mut Outcome) {
++    if copies.is_empty() {
++        return;
++    }
++    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++    for (dest, source) in copies.drain(..) {
++        let Some(found) = pool.map.get(&source).cloned() else {
++            out.refuse(Refusal::NoStructure);
++            continue;
++        };
++        pool.map.insert(
++            dest,
++            Built { resource: found.resource, gpu: found.gpu, size: found.size, top: found.top, own: false },
++        );
++        out.copies += 1;
++    }
++}
++
++/// A bottom level's geometries as D3D12 takes them, each input's bytes copied into the
++/// list's upload memory. The descriptions stay on the caller's stack through the record.
++fn bottom(list: &HostList, geometries: Vec<Geometry>) -> Result<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>, Refusal> {
++    if geometries.len() as u32 > MOST {
++        return Err(Refusal::Count);
++    }
++    let mut descs = Vec::with_capacity(geometries.len());
++    for geometry in geometries.into_iter().take(if one_geom() { 1 } else { usize::MAX }) {
++        match geometry {
++            Geometry::Triangles(t) => descs.push(triangles(list, t)?),
++            Geometry::Boxes(b) => descs.push(boxes(list, b)?),
++            Geometry::OneTriangle => descs.push(one_triangle(list)?),
++        }
++    }
++    Ok(descs)
++}
++
++/// The host copy of `len` bytes at title address `at`, brought up to date when `list`
++/// is submitted and kept alive until it has run; its address, which the build reads.
++fn shadow_input(list: &HostList, at: u64, len: u64, align: u64) -> Result<u64, Refusal> {
++    if len == 0 {
++        return Ok(0);
++    }
++    if at % align != 0 {
++        return Err(Refusal::Alignment);
++    }
++    let Some(copy) = crate::shadow::find(at, len) else { return Err(Refusal::NoCopy) };
++    if copy.left(at) < len {
++        return Err(Refusal::NoCopy);
++    }
++    let gpu = copy.gpu(at);
++    if gpu % align != 0 {
++        return Err(Refusal::Alignment);
++    }
++    copy.refresh(list, at, len);
++    list.keep(&copy.buffer);
++    Ok(gpu)
++}
++
++/// One triangle geometry's host description: its vertices from the title's host copy,
++/// its indices and 3x4 transform in the list's upload memory, names D3D12 takes.
++fn triangles(list: &HostList, t: Triangles) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
++    if t.vertex_format != 6 && t.vertex_count > 0 {
++        // The only vertex format the descriptions name (F-0120): three 32-bit floats.
++        return Err(Refusal::VertexFormat);
++    }
++    let stride = t.stride;
++    if t.vertex_count > 1 && (stride == 0 || stride % 4 != 0) {
++        return Err(Refusal::Alignment);
++    }
++    if t.vertex_count == 0 && t.index_count != 0 {
++        // Indices with no vertices to name: nothing a build could read.
++        return Err(Refusal::Empty);
++    }
++    let vertex_len = match t.vertex_count {
++        0 => 0,
++        1 => 12,
++        n => u64::from(n - 1) * stride + 12,
++    };
++    // The vertex bytes are the host copy the title's own draws read, refreshed when
++    // this list is submitted: the skinning dispatches earlier in the list write them.
++    let vertex_gpu = if zeroed() {
++        zero_input(list, vertex_len, 4)?
++    } else if cpu_copy() {
++        copy_title(list, t.vertex_at, vertex_len)?
++    } else {
++        shadow_input(list, t.vertex_at, vertex_len, 4)?
++    };
++    // Every index is clamped into the vertices copied above: the console
++    // tolerates indices past the vertex count, and a host build that read
++    // one would read past the vertex buffer (an MMU fault, not a wrong
++    // triangle). Format 53 is the console's packed index stream (a 12-byte
++    // header, 16-byte block records, a dword per triangle, then 16-bit
++    // indices); it is decoded when its header agrees with the geometry's
++    // triangle count, else the same bytes are read as an ordinary list and
++    // clamped like any other.
++    let max_vertex = t.vertex_count.saturating_sub(1);
++    let index_gpu = if zeroed() {
++        let count = (t.index_count / 3 * 3) as u64;
++        let size = if matches!(t.index_format, 39 | 42) { 4 } else { 2 };
++        zero_input(list, count * size, size)?
++    } else {
++        0
++    };
++    let (index_format, index_gpu) = if zeroed() && t.index_format != 0 {
++        (if matches!(t.index_format, 39 | 42) { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT }, index_gpu)
++    } else { match t.index_format {
++        0 => (DXGI_FORMAT_UNKNOWN, 0u64),
++        53 => match packed_indices(list, t.index_at, t.index_count, max_vertex) {
++            Some(gpu) => (DXGI_FORMAT_R16_UINT, gpu),
++            None => (DXGI_FORMAT_R16_UINT, clamped_indices(list, t.index_at, t.index_count, 2, max_vertex)?),
++        },
++        56 | 57 => (DXGI_FORMAT_R16_UINT, clamped_indices(list, t.index_at, t.index_count, 2, max_vertex)?),
++        39 | 42 => (DXGI_FORMAT_R32_UINT, clamped_indices(list, t.index_at, t.index_count, 4, max_vertex)?),
++        _ => return Err(Refusal::IndexFormat),
++    }};
++    let index_count = if index_format == DXGI_FORMAT_UNKNOWN { 0 } else { t.index_count / 3 * 3 };
++    let transform_gpu = if t.transform != 0 && !no_xform() {
++        let Some((gpu, data)) = list.scratch(48) else { return Err(Refusal::NoRoom) };
++        // SAFETY: 48 bytes of upload memory the list holds.
++        let at = unsafe { std::slice::from_raw_parts_mut(data, 48) };
++        if !crate::host::read_into(t.transform as *const u8, at) {
++            return Err(Refusal::Unreadable);
++        }
++        gpu
++    } else {
++        0
++    };
++    let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
++        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((t.flags & 3) as i32),
++        ..Default::default()
++    };
++    desc.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++        Transform3x4: transform_gpu,
++        IndexFormat: index_format,
++        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++        IndexCount: index_count,
++        VertexCount: t.vertex_count,
++        IndexBuffer: index_gpu,
++        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
++            StartAddress: if t.vertex_count > 0 { vertex_gpu } else { 0 },
++            // A stride below a 12-byte vertex is not a legal vertex format; with
++            // one vertex it still must be a legal stride.
++            StrideInBytes: if t.vertex_count > 0 { stride.max(12) } else { 0 },
++        },
++    };
++    Ok(desc)
++}
++
++/// The console's packed index stream as 16-bit indices: the title's bytes decoded by the
++/// shape the sibling fork's decode pass describes in words — a 12-byte header (block
++/// records in its first dword's low 17 bits, the triangle dwords in its second), one
++/// 16-byte record a block holding the block's base index, one dword a triangle (three
++/// 7-bit corners and a 21-bit block), then the 16-bit index values. Every index is
++/// clamped into `max_vertex`. `None` when the header does not agree with the geometry's
++/// triangle count (the bytes are then read as an ordinary list).
++fn packed_indices(list: &HostList, at: u64, index_count: u32, max_vertex: u32) -> Option<u64> {
++    let triangles = index_count / 3;
++    if at == 0 || triangles == 0 {
++        return None;
++    }
++    let mut header = [0u8; 8];
++    if !crate::host::read_into(at as *const u8, &mut header) {
++        return None;
++    }
++    let blocks = (u32::from_le_bytes(header[0..4].try_into().ok()?) & 0x1FFFF) as u64;
++    let words = u32::from_le_bytes(header[4..8].try_into().ok()?);
++    // The strongest check available without trusting the stream: the header's
++    // triangle count must be the geometry's own.
++    if words != triangles || blocks > MOST as u64 {
++        return None;
++    }
++    let first = 12 + 16 * blocks;
++    let dwords = u64::from(triangles) * 4;
++    if first + dwords > MAX_INPUT {
++        return None;
++    }
++    let mut records = vec![0u8; (blocks * 16) as usize];
++    if !records.is_empty() && !crate::host::read_into((at + 12) as *const u8, &mut records) {
++        return None;
++    }
++    let mut furthest = 0u32;
++    for record in records.chunks_exact(16) {
++        let x = u32::from_le_bytes(record[0..4].try_into().ok()?);
++        let y = u32::from_le_bytes(record[4..8].try_into().ok()?);
++        let base = (((x >> 14) & 1) << 16) | (y & 0xFFFF);
++        furthest = furthest.max(base);
++    }
++    let mut dword_bytes = vec![0u8; dwords as usize];
++    if !crate::host::read_into((at + first) as *const u8, &mut dword_bytes) {
++        return None;
++    }
++    let values_at = first + dwords;
++    let need = u64::from(furthest) * 2 + 256;
++    if values_at + need > MAX_INPUT {
++        return None;
++    }
++    let mut values = vec![0u8; need as usize];
++    if !crate::host::read_into((at + values_at) as *const u8, &mut values) {
++        return None;
++    }
++    let out = decode_packed(&records, &dword_bytes, &values, triangles, max_vertex)?;
++    upload_indices(list, &out)
++}
++
++/// [`packed_indices`]'s decode of the stream's three parts (the block records, the
++/// triangle dwords, the index values), every index clamped into `max_vertex`.
++fn decode_packed(records: &[u8], dwords: &[u8], values: &[u8], triangles: u32, max_vertex: u32) -> Option<Vec<u16>> {
++    let blocks = records.len() / 16;
++    let mut out = Vec::with_capacity(triangles as usize * 3);
++    for t in 0..triangles as usize {
++        let tri = u32::from_le_bytes(dwords.get(t * 4..t * 4 + 4)?.try_into().ok()?);
++        let block = (tri >> 21) as usize;
++        if block >= blocks {
++            return None;
++        }
++        let record = records.get(block * 16..block * 16 + 8)?;
++        let x = u32::from_le_bytes(record[0..4].try_into().ok()?);
++        let y = u32::from_le_bytes(record[4..8].try_into().ok()?);
++        let base = (((x >> 14) & 1) << 16) | (y & 0xFFFF);
++        for corner in [tri & 0x7F, (tri >> 7) & 0x7F, (tri >> 14) & 0x7F] {
++            let at = 2 * (base + corner) as usize;
++            let index = u16::from_le_bytes(values.get(at..at + 2)?.try_into().ok()?);
++            out.push(index.min(max_vertex as u16));
++        }
++    }
++    Some(out)
++}
++
++/// An ordinary 16- or 32-bit index list, every index clamped into `max_vertex`.
++fn clamped_indices(list: &HostList, at: u64, index_count: u32, size: u64, max_vertex: u32) -> Result<u64, Refusal> {
++    let count = (index_count / 3 * 3) as u64;
++    let len = count * size;
++    if len == 0 {
++        return Ok(0);
++    }
++    if len > MAX_INPUT {
++        return Err(Refusal::Count);
++    }
++    let mut bytes = vec![0u8; len as usize];
++    if !crate::host::read_into(at as *const u8, &mut bytes) {
++        return Err(Refusal::Unreadable);
++    }
++    if size == 2 {
++        for chunk in bytes.chunks_exact_mut(2) {
++            let index = u16::from_le_bytes([chunk[0], chunk[1]]);
++            chunk.copy_from_slice(&index.min(max_vertex as u16).to_le_bytes());
++        }
++    } else {
++        for chunk in bytes.chunks_exact_mut(4) {
++            let index = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
++            chunk.copy_from_slice(&index.min(max_vertex).to_le_bytes());
++        }
++    }
++    let len = bytes.len() as u64;
++    let Some((gpu, data)) = list.scratch(len) else { return Err(Refusal::NoRoom) };
++    // SAFETY: `len` bytes of upload memory the list holds; `data` is its start.
++    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
++    Ok(gpu)
++}
++
++/// `len` zero bytes in the list's upload memory (the diagnostic build).
++fn zero_input(list: &HostList, len: u64, align: u64) -> Result<u64, Refusal> {
++    if len == 0 {
++        return Ok(0);
++    }
++    if len % align != 0 {
++        return Err(Refusal::Alignment);
++    }
++    let Some((gpu, data)) = list.scratch(len) else { return Err(Refusal::NoRoom) };
++    // SAFETY: `len` bytes of upload memory the list holds.
++    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
++    Ok(gpu)
++}
++
++/// `indices` (16-bit) in the list's upload memory; its address.
++fn upload_indices(list: &HostList, indices: &[u16]) -> Option<u64> {
++    let len = indices.len() as u64 * 2;
++    let (gpu, data) = list.scratch(len)?;
++    // SAFETY: `len` bytes of upload memory the list holds; `data` is its start.
++    unsafe {
++        std::ptr::copy_nonoverlapping(indices.as_ptr().cast::<u8>(), data, len as usize);
++    }
++    Some(gpu)
++}
++
++/// The diagnostic's one triangle: three float vertices and three indices in the
++/// list's upload memory, no transform.
++fn one_triangle(list: &HostList) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
++    let triangles = many().max(1);
++    let vertices: Vec<f32> = (0..triangles as usize * 3)
++        .flat_map(|i| {
++            let x = (i % 128) as f32;
++            let y = (i / 128) as f32;
++            [x, y, 0.0]
++        })
++        .collect();
++    let indices: Vec<u16> = (0..triangles as usize * 3).map(|i| i as u16).collect();
++    let Some((vertex_gpu, data)) = list.scratch(vertices.len() as u64 * 4) else { return Err(Refusal::NoRoom) };
++    // SAFETY: the vertices' bytes of upload memory the list holds.
++    unsafe {
++        std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), data, vertices.len() * 4);
++    }
++    let Some((index_gpu, data)) = list.scratch(indices.len() as u64 * 2) else { return Err(Refusal::NoRoom) };
++    // SAFETY: the indices' bytes of upload memory the list holds.
++    unsafe {
++        std::ptr::copy_nonoverlapping(indices.as_ptr().cast::<u8>(), data, indices.len() * 2);
++    }
++    let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
++        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(1),
++        ..Default::default()
++    };
++    desc.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++        Transform3x4: 0,
++        IndexFormat: DXGI_FORMAT_R16_UINT,
++        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++        IndexCount: triangles * 3,
++        VertexCount: triangles * 3,
++        IndexBuffer: index_gpu,
++        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertex_gpu, StrideInBytes: 12 },
++    };
++    Ok(desc)
++}
++
++/// One box geometry's host description: the title's box bytes copied into the list's
++/// upload memory.
++fn boxes(list: &HostList, b: Boxes) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
++    if b.count == 0 || b.count > u64::from(MOST) {
++        return Err(Refusal::Count);
++    }
++    if b.stride < 24 {
++        return Err(Refusal::Alignment);
++    }
++    let len = b.count * b.stride;
++    let gpu = copy_title(list, b.at, len)?;
++    let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
++        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
++        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((b.flags & 3) as i32),
++        ..Default::default()
++    };
++    desc.Anonymous.AABBs = D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
++        AABBCount: b.count,
++        AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: gpu, StrideInBytes: b.stride },
++    };
++    Ok(desc)
++}
++
++/// `len` bytes at title address `at`, in the list's upload memory; the address of that
++/// copy (0 for none).
++fn copy_title(list: &HostList, at: u64, len: u64) -> Result<u64, Refusal> {
++    if len == 0 {
++        return Ok(0);
++    }
++    if len > MAX_INPUT {
++        return Err(Refusal::Count);
++    }
++    let Some((gpu, data)) = list.scratch(len) else { return Err(Refusal::NoRoom) };
++    // SAFETY: `len` bytes of upload memory the list holds, written by the kernel's read.
++    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
++    if !crate::host::read_into(at as *const u8, into) {
++        return Err(Refusal::Unreadable);
++    }
++    Ok(gpu)
++}
++
++/// D3D12 build inputs: `descs` for a bottom level, the instance array at `instances`
++/// for a top level.
++fn inputs(
++    top: bool,
++    flags: u32,
++    count: u32,
++    descs: &[D3D12_RAYTRACING_GEOMETRY_DESC],
++    instances: u64,
++) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++        Type: if top {
++            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
++        } else {
++            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
++        },
++        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags & 0x3F) as i32),
++        NumDescs: if top { count } else { descs.len() as u32 },
++        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++        Anonymous: if top {
++            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instances }
++        } else {
++            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: descs.as_ptr() }
++        },
++    }
++}
++
++/// The 64-byte instance descriptions with each bottom level's title address replaced by
++/// ours; an instance whose structure we have not built is a null instance (mask 0, no
++/// structure), as D3D12 takes an absent one.
++fn rewrite_instances(instances: &mut [u8], local: &BTreeMap<u64, u64>) {
++    let beyond: BTreeMap<u64, u64> = {
++        let pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++        pool.map.iter().filter(|(_, b)| !b.top).map(|(&at, b)| (at, b.gpu)).collect()
++    };
++    for desc in instances.chunks_exact_mut(64) {
++        // The flags byte (the high byte of the word at 52) holds the title's own
++        // 0xC0 bits beside D3D12's four; Vulkan defines four, so the rest goes.
++        let flags = u32::from_le_bytes(desc[52..56].try_into().unwrap_or([0; 4]));
++        desc[52..56].copy_from_slice(&(flags & 0x0FFF_FFFF).to_le_bytes());
++        let title = u64::from_le_bytes(desc[56..64].try_into().unwrap_or([0; 8]));
++        let found = local.get(&title).copied().or_else(|| beyond.get(&title).copied());
++        match found {
++            Some(gpu) => desc[56..64].copy_from_slice(&gpu.to_le_bytes()),
++            None => {
++                // InstanceMask occupies the top byte of the word at 48 (InstanceID:24).
++                desc[51] = 0;
++                desc[56..64].fill(0);
++            }
++        }
++    }
++}
++
++/// A committed device-local buffer in the structures' state, for a result.
++fn structure(host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
++    let size = size.max(256).next_multiple_of(256);
++    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: size,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++        ..Default::default()
++    };
++    let mut made: Option<ID3D12Resource> = None;
++    // SAFETY: plain creation of a device-local buffer.
++    let ok = unsafe {
++        host.device.CreateCommittedResource(
++            &heap,
++            D3D12_HEAP_FLAG_NONE,
++            &desc,
++            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++            None,
++            &mut made,
++        )
++    };
++    if ok.is_err() {
++        return None;
++    }
++    let resource = made?;
++    crate::host::resident(&host.device, &resource).ok()?;
++    crate::host::mapped(&host.device).ok()?;
++    // SAFETY: a live buffer.
++    let gpu = unsafe { resource.GetGPUVirtualAddress() };
++    Some((resource, gpu))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_instance_naming_no_host_structure_becomes_a_null_instance() {
++        let mut instances = vec![0u8; 64];
++        instances[51] = 7;
++        instances[56..64].copy_from_slice(&0x1234u64.to_le_bytes());
++        rewrite_instances(&mut instances, &BTreeMap::new());
++        assert_eq!(instances[51], 0, "the instance mask is cleared");
++        assert_eq!(&instances[56..64], &[0u8; 8], "and no structure is named");
++    }
++
++    #[test]
++    fn an_instance_naming_a_built_bottom_level_gets_ours() {
++        let mut local = BTreeMap::new();
++        local.insert(0x1234u64, 0xfeed_0000u64);
++        let mut instances = vec![0u8; 64];
++        instances[51] = 7;
++        instances[56..64].copy_from_slice(&0x1234u64.to_le_bytes());
++        rewrite_instances(&mut instances, &local);
++        assert_eq!(instances[51], 7, "the instance mask is kept");
++        assert_eq!(&instances[56..64], &0xfeed_0000u64.to_le_bytes());
++    }
++
++    #[test]
++    fn a_packed_triangle_decodes_and_its_indices_are_clamped() {
++        // One block, one triangle: the record's base index is 0, the dword's
++        // corners are 0, 1 and 2, and the values are 5, 300 and 2 (the middle
++        // one past the eleven vertices, so it clamps to 10).
++        let mut records = [0u8; 16];
++        records[..4].copy_from_slice(&0u32.to_le_bytes());
++        records[4..8].copy_from_slice(&0u32.to_le_bytes());
++        let corners = 0u32 | (1 << 7) | (2 << 14);
++        let dwords = corners.to_le_bytes();
++        let mut values = [0u8; 8];
++        values[0..2].copy_from_slice(&5u16.to_le_bytes());
++        values[2..4].copy_from_slice(&300u16.to_le_bytes());
++        values[4..6].copy_from_slice(&2u16.to_le_bytes());
++        let decoded = decode_packed(&records, &dwords, &values, 1, 10).expect("the stream decodes");
++        assert_eq!(decoded, vec![5, 10, 2]);
++        // A corner naming an index past the values is not guessed at.
++        assert_eq!(decode_packed(&records, &dwords, &values[..2], 1, 10), None);
++    }
++
++    #[test]
++    fn the_pool_line_names_every_refusal_reason() {
++        let mut out = Outcome::default();
++        out.refuse(Refusal::PoolFull);
++        out.refuse(Refusal::Unreadable);
++        assert_eq!(out.refused_total(), 2);
++        assert_eq!(out.refused_named(), vec![("pool full", 1), ("unreadable", 1)]);
++    }
++}
+diff --git a/crates/pluto-gpu/src/lib.rs b/b/crates/pluto-gpu/src/lib.rs
+index 9b68e07..0fdbc51 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -53,6 +53,10 @@ mod heap;
+ mod heap_marks;
+ #[cfg(windows)]
+ mod host;
++/// Host acceleration structures built from the title's geometry
++/// (`PLUTO_RT_HOST_AS=3`, I-0057 S1b).
++#[cfg(windows)]
++pub mod host_as;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/pluto-hle/src/modules/host_as.rs b/b/crates/pluto-hle/src/modules/host_as.rs
+index fedb2cf..05da3b2 100644
+--- a/crates/pluto-hle/src/modules/host_as.rs
++++ b/crates/pluto-hle/src/modules/host_as.rs
+@@ -52,9 +52,23 @@ pub const BUILDER_DLL: &str = "xboxbvhbuilder.dll";
+ 
+ /// `PLUTO_RT_HOST_AS=1`: the hook is on. `=2` is the hook and the
+ /// one-shot dump ([`dumping`]): the same pass-through, one look more.
++/// `=3` is the hook, the counting and a host build of every description
++/// the call names (`pluto_gpu::host_as`, I-0057 S1b): the title's own
++/// call still runs unchanged beside it.
+ fn on() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "1" || v == "2"))
++    *ON.get_or_init(|| {
++        std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "1" || v == "2" || v == "3")
++    })
++}
++
++/// `PLUTO_RT_HOST_AS=3`: every build description the wrapped call names is
++/// also built on the host (`pluto_gpu::host_as`), read-only against the
++/// title's memory and never bound; with `1` and `2` no host structure is
++/// made.
++fn building() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "3"))
+ }
+ 
+ /// `PLUTO_RT_HOST_AS=2`: the hook is on and the first three batched
+@@ -282,6 +296,7 @@ fn note_build(
+     desc: &BuildDesc,
+     in_window: Option<&dyn Fn(u64) -> bool>,
+     mut geometry: impl FnMut(u64) -> Option<GeometryDesc>,
++    mut jobs: Option<&mut Vec<pluto_gpu::host_as::Job>>,
+ ) {
+     if desc.flags & UPDATE != 0 {
+         sums.updates += 1;
+@@ -290,6 +305,19 @@ fn note_build(
+         TOP => {
+             sums.top += 1;
+             sums.instances += u64::from(desc.count);
++            if let Some(out) = jobs.as_mut()
++                && desc.count > 0
++                && desc.count <= DECODE_CAP
++                && desc.list != 0
++                && matches!(desc.layout, ARRAY | POINTERS)
++            {
++                out.push(pluto_gpu::host_as::Job::Top {
++                    dest: desc.dest,
++                    flags: desc.flags,
++                    instances_at: desc.list,
++                    count: desc.count,
++                });
++            }
+         }
+         BOTTOM => {
+             sums.bottom += 1;
+@@ -309,17 +337,58 @@ fn note_build(
+                 sums.doubt_layout += 1;
+                 return;
+             }
++            let mut geoms: Vec<pluto_gpu::host_as::Geometry> = Vec::new();
+             for k in 0..u64::from(desc.count) {
+                 match geometry(k) {
+-                    Some(g) => note_geometry(sums, &g, in_window),
++                    Some(g) => {
++                        note_geometry(sums, &g, in_window);
++                        if jobs.is_some() {
++                            geoms.push(host_geometry(&g));
++                        }
++                    }
+                     None => sums.doubt_null += 1,
+                 }
+             }
++            if let Some(out) = jobs.as_mut() {
++                out.push(pluto_gpu::host_as::Job::Bottom {
++                    dest: desc.dest,
++                    flags: desc.flags,
++                    geometries: geoms,
++                });
++            }
+         }
+         _ => sums.doubt_kind += 1,
+     }
+ }
+ 
++/// One geometry description as the host build takes it: the title's
++/// decoded fields, unchanged (the host module validates and refuses what
++/// D3D12 does not take).
++fn host_geometry(g: &GeometryDesc) -> pluto_gpu::host_as::Geometry {
++    match g.kind {
++        BOXES => {
++            let (count, at, stride) = g.boxes();
++            pluto_gpu::host_as::Geometry::Boxes(pluto_gpu::host_as::Boxes {
++                flags: g.flags,
++                count,
++                at,
++                stride,
++            })
++        }
++        _ => pluto_gpu::host_as::Geometry::Triangles(pluto_gpu::host_as::Triangles {
++            flags: g.flags,
++            transform: g.transform_at,
++            index_format: g.index_format,
++            vertex_format: g.vertex_format,
++            index_count: g.index_count,
++            vertex_count: g.vertex_count,
++            index_at: g.index_at,
++            vertex_at: g.vertex_at,
++            stride: g.vertex_stride,
++        }),
++    }
++}
++
+ /// Counts one geometry description into `sums`, read-only: its triangles
+ /// or its boxes, the bytes its buffers imply, and — where `in_window` is
+ /// known — whether the title's windows hold the addresses it names.
+@@ -725,7 +794,9 @@ mod hook {
+     /// description first, then the call's own words), the rehydrate
+     /// calls' descriptions alone — then logs a line if 10 s of calls
+     /// have passed. Nothing is written, refused or altered.
+-    fn note_call(i: usize, count: u32, at: *const u8, stride: usize) {
++    fn note_call(i: usize, list: *mut c_void, count: u32, at: *const u8, stride: usize) {
++        let building = super::building();
++        let mut jobs: Vec<pluto_gpu::host_as::Job> = Vec::new();
+         let logged = super::sums(|s| {
+             s.calls[i] += 1;
+             if at.is_null() {
+@@ -742,26 +813,56 @@ mod hook {
+                 // (`pluto_gpu::title_range_holds`, read-only).
+                 let judge = move |address: u64| pluto_gpu::title_range_holds(address as usize);
+                 let judge: Option<&dyn Fn(u64) -> bool> = Some(&judge);
++                let mut sink: Option<&mut Vec<pluto_gpu::host_as::Job>> =
++                    building.then_some(&mut jobs);
+                 for k in 0..count as usize {
+                     // SAFETY: the call's own callee reads the same
+                     // elements; the first 48 bytes of each are the build
+                     // description.
+                     let desc = unsafe { read::<super::BuildDesc>(at.add(stride * k)) };
+-                    super::note_build(s, &desc, judge, |k| unsafe {
+-                        read_geometry(desc.list, desc.layout, k)
+-                    });
++                    super::note_build(
++                        s,
++                        &desc,
++                        judge,
++                        |k| unsafe { read_geometry(desc.list, desc.layout, k) },
++                        sink.as_mut().map(|v| &mut **v),
++                    );
+                 }
+             } else {
+                 // A count past the cap: named, not walked.
+                 s.doubt_batch += 1;
+             }
+-            super::due(s)
++            if building {
++                // The host builds run after the lock is let go (they submit
++                // and wait on a list of their own).
++                None
++            } else {
++                super::due(s)
++            }
+         });
+-        if let Some((taken, secs)) = logged {
++        if building {
++            // The host builds are recorded in place (or queued for a thin list's
++            // translation) and count into their own line inside pluto-gpu.
++            pluto_gpu::host_as::record(list as usize, jobs);
++            let logged = super::sums(super::due);
++            if let Some((taken, secs)) = logged {
++                super::line(&taken, secs);
++            }
++        } else if let Some((taken, secs)) = logged {
+             super::line(&taken, secs);
+         }
+     }
+ 
++    /// The structure copy's host side (`PLUTO_RT_HOST_AS=3`): the copy
++    /// names the source's host structure at the destination's title
++    /// address (a compaction or a clone moves the name, not the bytes).
++    fn note_copy(list: *mut c_void, dest: u64, source: u64, mode: u32) {
++        if !super::building() {
++            return;
++        }
++        pluto_gpu::host_as::record(list as usize, vec![pluto_gpu::host_as::Job::Copy { dest, source, mode }]);
++    }
++
+     extern "system" fn build(
+         this: *mut c_void,
+         list: *mut c_void,
+@@ -771,7 +872,7 @@ mod hook {
+     ) {
+         // One description, or none where the title passed none: the call
+         // counts either way.
+-        note_call(0, u32::from(!desc.is_null()), desc, 48);
++        note_call(0, list, u32::from(!desc.is_null()), desc, 48);
+         let f: extern "system" fn(*mut c_void, *mut c_void, *const u8, u32, *const c_void) =
+             // SAFETY: the title's export of this call's shape, as bound.
+             unsafe { std::mem::transmute(original(0)) };
+@@ -786,7 +887,7 @@ mod hook {
+         // settle the geometry entry's layout, before the counting reads
+         // them its own way.
+         dump_batched(count, elements);
+-        note_call(1, count, elements, 80);
++        note_call(1, list, count, elements, 80);
+         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8) =
+             // SAFETY: as above.
+             unsafe { std::mem::transmute(original(1)) };
+@@ -794,8 +895,10 @@ mod hook {
+     }
+ 
+     extern "system" fn copy(this: *mut c_void, list: *mut c_void, dest: u64, source: u64, mode: u32) {
+-        // A copy carries no descriptions to decode; the call counts.
+-        note_call(2, 0, std::ptr::null(), 0);
++        // A copy carries no descriptions to decode; the call counts, and
++        // with `PLUTO_RT_HOST_AS=3` the host names its structure too.
++        note_call(2, list, 0, std::ptr::null(), 0);
++        note_copy(list, dest, source, mode);
+         let f: extern "system" fn(*mut c_void, *mut c_void, u64, u64, u32) =
+             // SAFETY: as above.
+             unsafe { std::mem::transmute(original(2)) };
+@@ -809,7 +912,7 @@ mod hook {
+         descs: *const u8,
+         sizes: *const u64,
+     ) -> i32 {
+-        note_call(3, count, descs, 48);
++        note_call(3, list, count, descs, 48);
+         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8, *const u64) -> i32 =
+             // SAFETY: as above.
+             unsafe { std::mem::transmute(original(3)) };
+@@ -822,7 +925,7 @@ mod hook {
+         count: u32,
+         descs: *const u8,
+     ) -> i32 {
+-        note_call(4, count, descs, 48);
++        note_call(4, list, count, descs, 48);
+         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8) -> i32 =
+             // SAFETY: as above.
+             unsafe { std::mem::transmute(original(4)) };
+@@ -977,14 +1080,14 @@ mod hook {
+             elements[80..128].copy_from_slice(unsafe {
+                 std::slice::from_raw_parts(std::ptr::from_ref(&two).cast(), 48)
+             });
+-            note_call(1, 2, elements.as_ptr(), 80);
++            note_call(1, std::ptr::null_mut(), 2, elements.as_ptr(), 80);
+             let s = sums(std::mem::take);
+             assert_eq!(s.calls[1], 1);
+             assert_eq!((s.bottom, s.top, s.instances), (1, 1, 3));
+             // A count past the cap is named a doubt, not walked; so is a
+             // list that is null where elements were named.
+-            note_call(1, u32::MAX, elements.as_ptr(), 80);
+-            note_call(1, 2, std::ptr::null(), 80);
++            note_call(1, std::ptr::null_mut(), u32::MAX, elements.as_ptr(), 80);
++            note_call(1, std::ptr::null_mut(), 2, std::ptr::null(), 80);
+             let s = sums(std::mem::take);
+             assert_eq!(s.doubt_batch, 2);
+         }

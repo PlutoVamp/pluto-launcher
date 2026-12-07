@@ -1,0 +1,318 @@
+diff --git a/apps/pluto/src/warm.rs b/apps/pluto/src/warm.rs
+index 42faad4..3f3e6b5 100644
+--- a/apps/pluto/src/warm.rs
++++ b/apps/pluto/src/warm.rs
+@@ -21,19 +21,141 @@ const LONGEST: Duration = Duration::from_secs(180);
+ /// As the runs count one that takes long.
+ const SLOW_MS: f64 = 1000.0;
+ 
++/// Pipelines probed from `warm-done.txt` to confirm the driver's on-disk
++/// cache still holds them (`PLUTO_WARM_CANARY`; 0 disables).
++const CANARY_DEFAULT: usize = 20;
++/// Per-pipeline time (ms) above which a canary probe counts as a cache miss
++/// (`PLUTO_WARM_CANARY_MS`).
++const CANARY_MS_DEFAULT: f64 = 15.0;
++/// Brief pause after a Wine child exits so the OS and NVIDIA driver finish
++/// releasing the file lock on `pluto1.bin` before the next child opens
++/// its Vulkan device (avoiding a spill into `pluto2.bin`).
++const CHILD_SETTLE: Duration = Duration::from_millis(500);
++
+ fn folder() -> Result<PathBuf> {
+     let cfg = pluto_core::Config::load()?;
+     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+ }
+ 
++/// Picks up to `count` evenly spaced "done" pipelines (preferring those in
++/// `early`, which earlier runs drew with) to probe the driver's cache.
++fn pick_canary(
++    keys: &[String],
++    done: &HashSet<&str>,
++    bad: &HashSet<&str>,
++    early: &HashSet<&str>,
++    count: usize,
++) -> Vec<usize> {
++    if count == 0 {
++        return Vec::new();
++    }
++    let mut candidates: Vec<usize> = (0..keys.len())
++        .filter(|&n| {
++            let key = keys[n].as_str();
++            done.contains(key) && !bad.contains(key)
++        })
++        .collect();
++    if candidates.is_empty() {
++        return Vec::new();
++    }
++    candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
++    let early_count = candidates.iter().take_while(|&&n| early.contains(keys[n].as_str())).count();
++    let pool = if early_count >= count { early_count } else { candidates.len() };
++    if pool <= count {
++        candidates.truncate(pool);
++        return candidates;
++    }
++    (0..count).map(|i| candidates[i * pool / count]).collect()
++}
++
++/// Evaluates canary timings: `(slow_count, median_ms, tripped)`. Trips when
++/// at least half of valid probes take `>= threshold_ms`.
++fn canary_verdict(times_ms: &[f64], threshold_ms: f64) -> (usize, f64, bool) {
++    if times_ms.is_empty() {
++        return (0, 0.0, false);
++    }
++    let mut sorted = times_ms.to_vec();
++    sorted.sort_by(f64::total_cmp);
++    let med = sorted[sorted.len() / 2];
++    let slow = times_ms.iter().filter(|&&ms| ms >= threshold_ms).count();
++    (slow, med, slow * 2 >= times_ms.len())
++}
++
++/// Removes entries for `fingerprint` from `warm-done.txt`, keeping other
++/// fingerprints intact. Returns the number of dropped lines.
++fn drop_fingerprint(path: &Path, fingerprint: &str) -> std::io::Result<usize> {
++    let text = match std::fs::read_to_string(path) {
++        Ok(t) => t,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
++        Err(e) => return Err(e),
++    };
++    let mut kept = String::with_capacity(text.len());
++    let mut dropped = 0usize;
++    for line in text.lines() {
++        if line.split_once(' ').is_some_and(|(of, _)| of == fingerprint) {
++            dropped += 1;
++        } else {
++            kept.push_str(line);
++            kept.push('\n');
++        }
++    }
++    let tmp = path.with_extension("txt.tmp");
++    std::fs::write(&tmp, &kept)?;
++    if std::fs::rename(&tmp, path).is_err() {
++        // Windows rename can fail if target exists; fall back to direct write.
++        let _ = std::fs::remove_file(&tmp);
++        std::fs::write(path, &kept)?;
++    }
++    Ok(dropped)
++}
++
++/// Parses the `fp <hex>` line emitted by `warm --these fingerprint`.
++fn parse_fingerprint_output(stdout: &str) -> Option<String> {
++    stdout
++        .lines()
++        .find_map(|line| line.strip_prefix("fp "))
++        .map(str::trim)
++        .filter(|fp| !fp.is_empty())
++        .map(ToOwned::to_owned)
++}
++
++/// Computes `known::fingerprint()` in a short-lived child process so the
++/// parent `warm` process never opens a Vulkan/D3D12 device. On NVIDIA, keeping
++/// a device open in the parent locks GLCache slots 0 and 1 and forces worker
++/// children into separate `.bin` files that `pluto run` never reads.
++fn probe_fingerprint() -> Result<String> {
++    let exe = std::env::current_exe().context("current_exe")?;
++    let out = Command::new(exe)
++        .args(["warm", "--these", "fingerprint"])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .output()
++        .context("warm --these fingerprint")?;
++    std::thread::sleep(CHILD_SETTLE);
++    if out.status.success()
++        && let Some(fp) = parse_fingerprint_output(&String::from_utf8_lossy(&out.stdout))
++    {
++        return Ok(fp);
++    }
++    Ok(known::fingerprint())
++}
++
+ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+     let dir = folder()?;
+     if let Some(these) = these {
++        if these == "fingerprint" {
++            pluto_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
++            let mut out = std::io::stdout();
++            writeln!(out, "fp {}", known::fingerprint())?;
++            let _ = out.flush();
++            std::process::exit(0);
++        }
+         return make(&dir, &these);
+     }
+     let began = Instant::now();
+     pluto_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+-    let fingerprint = known::fingerprint();
++    let fingerprint = probe_fingerprint()?;
+     let done_file = dir.join("warm-done.txt");
+     let bad_file = dir.join("warm-bad.txt");
+     let keys = known::keys(&dir);
+@@ -50,6 +172,42 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
++    // Canary: time a small sample of "done" pipelines so a wiped or invalid
++    // driver cache is detected directly rather than reporting "0 to make".
++    let canary_n = std::env::var("PLUTO_WARM_CANARY")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .unwrap_or(CANARY_DEFAULT);
++    let canary_ms = std::env::var("PLUTO_WARM_CANARY_MS")
++        .ok()
++        .and_then(|v| v.parse::<f64>().ok())
++        .filter(|v| v.is_finite() && *v > 0.0)
++        .unwrap_or(CANARY_MS_DEFAULT);
++    if !again && !done.is_empty() && canary_n > 0 {
++        let sample = pick_canary(&keys, &done, &bad, &early, canary_n);
++        if !sample.is_empty() {
++            let mut times = Vec::with_capacity(sample.len());
++            let _ = child(&sample, |_n, ms, there| {
++                if there {
++                    times.push(ms);
++                }
++            });
++            let (slow, med, tripped) = canary_verdict(&times, canary_ms);
++            if tripped {
++                println!(
++                    "warm canary: {} checked, {slow} slow (>={canary_ms:.0} ms), median {med:.1} ms; driver cache missed, dropping {fingerprint} from warm-done.txt",
++                    times.len()
++                );
++                let _ = drop_fingerprint(&done_file, &fingerprint);
++                done.clear();
++            } else if !times.is_empty() {
++                println!(
++                    "warm canary: {} checked, {slow} slow (>={canary_ms:.0} ms), median {med:.1} ms (cache warm)",
++                    times.len()
++                );
++            }
++        }
++    }
+     // Those earlier runs drew with first, the others in no order (by key).
+     let mut all: Vec<usize> = (0..keys.len())
+         .filter(|&n| {
+@@ -176,6 +334,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
+         over.store(true, Ordering::Relaxed);
+     });
+     let status = lock(&process).wait();
++    std::thread::sleep(CHILD_SETTLE);
+     let well = status.as_ref().is_ok_and(|s| s.success());
+     if well {
+         return (these.len(), None);
+@@ -208,3 +367,55 @@ fn make(dir: &Path, these: &str) -> Result<()> {
+     let _ = out.flush();
+     std::process::exit(0)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn canary_verdict_detects_cold_and_warm_caches() {
++        assert_eq!(canary_verdict(&[], 15.0), (0, 0.0, false));
++        let warm = [0.4, 0.7, 1.1, 0.8, 22.0, 0.9, 1.2, 0.6];
++        let (slow, med, tripped) = canary_verdict(&warm, 15.0);
++        assert_eq!(slow, 1);
++        assert!(med < 2.0);
++        assert!(!tripped);
++
++        let cold = [45.0, 62.0, 1.2, 80.0, 55.0, 30.0];
++        let (slow, med, tripped) = canary_verdict(&cold, 15.0);
++        assert_eq!(slow, 5);
++        assert!(med >= 45.0);
++        assert!(tripped);
++    }
++
++    #[test]
++    fn pick_canary_prefers_early_and_skips_bad() {
++        let keys: Vec<String> = (0..10).map(|i| format!("{i:032x}")).collect();
++        let done: HashSet<&str> = keys.iter().map(String::as_str).collect();
++        let bad: HashSet<&str> = [keys[1].as_str()].into_iter().collect();
++        let early: HashSet<&str> = [keys[0].as_str(), keys[1].as_str(), keys[2].as_str(), keys[3].as_str()]
++            .into_iter()
++            .collect();
++        let sample = pick_canary(&keys, &done, &bad, &early, 3);
++        assert_eq!(sample, vec![0, 2, 3]);
++        assert!(pick_canary(&keys, &done, &bad, &early, 0).is_empty());
++    }
++
++    #[test]
++    fn drop_fingerprint_removes_only_matching_entries() {
++        let dir = std::env::temp_dir().join(format!("pluto-warm-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let file = dir.join("warm-done.txt");
++        std::fs::write(&file, "aaaa k1\nbbbb k2\naaaa k3\n").unwrap();
++        assert_eq!(drop_fingerprint(&file, "aaaa").unwrap(), 2);
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbbb k2\n");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn parse_fingerprint_output_extracts_tag() {
++        assert_eq!(parse_fingerprint_output("noise\nfp ae7701c77cb2e5c2\n"), Some("ae7701c77cb2e5c2".into()));
++        assert_eq!(parse_fingerprint_output("fp   \n"), None);
++        assert_eq!(parse_fingerprint_output("no match"), None);
++    }
++}
+diff --git a/crates/pluto-gpu/src/pipeline/known.rs b/crates/pluto-gpu/src/pipeline/known.rs
+index d2041e2..cde872b 100644
+--- a/crates/pluto-gpu/src/pipeline/known.rs
++++ b/crates/pluto-gpu/src/pipeline/known.rs
+@@ -197,8 +197,24 @@ pub fn keys(dir: &Path) -> Vec<String> {
+     all
+ }
+ 
++/// Mixes optional host layer/runtime version tags (vkd3d-proton and
++/// Proton/Wine) into a fingerprint hasher so upgrading either invalidates
++/// `warm-done.txt`. Length-prefixed so distinct pairs cannot collide.
++fn mix_host_versions(h: &mut blake3::Hasher, vkd3d: Option<&str>, proton: Option<&str>) {
++    for (tag, val) in [(b"vkd3d" as &[u8], vkd3d), (b"proton" as &[u8], proton)] {
++        if let Some(v) = val.filter(|s| !s.is_empty()) {
++            h.update(b"\0");
++            h.update(tag);
++            h.update(b"=");
++            h.update(&(v.len() as u32).to_le_bytes());
++            h.update(v.as_bytes());
++        }
++    }
++}
++
+ /// What a driver's cached pipelines depend on besides the title's: the
+-/// translator with its settings, and the driver.
++/// translator with its settings, the driver, and optional host layer
++/// versions (`PLUTO_VKD3D_VERSION`, `PLUTO_PROTON_VERSION`).
+ pub fn fingerprint() -> String {
+     let mut h = blake3::Hasher::new();
+     h.update(&crate::shader_cache::translation());
+@@ -206,6 +222,9 @@ pub fn fingerprint() -> String {
+         h.update(&host.driver().to_le_bytes());
+     }
+     h.update(&super::samplers::order());
++    let vkd3d = std::env::var("PLUTO_VKD3D_VERSION").ok();
++    let proton = std::env::var("PLUTO_PROTON_VERSION").ok();
++    mix_host_versions(&mut h, vkd3d.as_deref(), proton.as_deref());
+     h.finalize().to_hex()[..16].to_owned()
+ }
+ 
+@@ -478,4 +497,23 @@ mod tests {
+         assert_eq!(seen, [(5, 9, 37, 4)]);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn host_versions_change_fingerprint() {
++        let hash = |vkd3d, proton| {
++            let mut h = blake3::Hasher::new();
++            h.update(b"base");
++            mix_host_versions(&mut h, vkd3d, proton);
++            h.finalize().to_hex()[..16].to_owned()
++        };
++        let plain = hash(None, None);
++        assert_eq!(plain, hash(Some(""), Some("")));
++        let v1 = hash(Some("71cae091"), Some("experimental-11.0-20261120"));
++        let v2 = hash(Some("deadbeef"), Some("experimental-11.0-20261120"));
++        let v3 = hash(Some("71cae091"), Some("experimental-11.0-20261128"));
++        assert_ne!(plain, v1);
++        assert_ne!(v1, v2);
++        assert_ne!(v1, v3);
++        assert_ne!(hash(Some("a"), Some("bc")), hash(Some("ab"), Some("c")));
++    }
+ }

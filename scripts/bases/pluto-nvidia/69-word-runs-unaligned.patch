@@ -1,0 +1,157 @@
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index fc54bf4..96268e3 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -3070,6 +3070,16 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
+     runs
+ }
+ 
++/// Opt-in AVX2 word runs for unaligned starts (Hybrid #46 / Vice-Tay
++/// db28bb8+c289a95). Only the literal `PLUTO_WORD_RUNS_UNALIGNED=1` enables
++/// it; unset keeps the original 4-aligned AVX2 path and scalar fallback.
++fn word_runs_unaligned() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("PLUTO_WORD_RUNS_UNALIGNED").as_deref() == Some(std::ffi::OsStr::new("1"))
++    })
++}
++
+ /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+ /// 12 MB this way and finds 80,000 runs.
+ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+@@ -3078,6 +3088,14 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+         // SAFETY: the processor has AVX2, and the lengths are the same.
+         return unsafe { word_runs_avx2(title, held) };
+     }
++    #[cfg(target_arch = "x86_64")]
++    if word_runs_unaligned()
++        && title.len() == held.len()
++        && std::arch::is_x86_feature_detected!("avx2")
++    {
++        // SAFETY: AVX2 was detected and the two slices have the same length.
++        return unsafe { word_runs_avx2_unaligned(at, title, held) };
++    }
+     dword_runs(at, title, held, 0)
+ }
+ 
+@@ -3126,6 +3144,80 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+     runs
+ }
+ 
++/// # Safety
++/// Opt-in Hybrid #46 kernel: AVX2 over unaligned starts/tails. Unset in word_runs() keeps the old path.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn word_runs_avx2_unaligned(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
++    use std::arch::x86_64::*;
++    debug_assert_eq!(title.len(), held.len());
++    let mut runs: Vec<(usize, usize)> = Vec::new();
++    let mut push = |from: usize, len: usize| match runs.last_mut() {
++        Some((a, n)) if *a + *n == from => *n += len,
++        _ => runs.push((from, len)),
++    };
++    let n = title.len();
++    let prefix = ((4 - (at & 3)) & 3).min(n);
++    if prefix > 0 && title[..prefix] != held[..prefix] {
++        push(0, prefix);
++    }
++    let aligned_end = prefix + ((n - prefix) & !3);
++    let mut i = prefix;
++    while i + 256 <= aligned_end {
++        let mut differ = 0u64;
++        for k in 0..8 {
++            // SAFETY: inside both slices (`i + 256 <= aligned_end <= n`).
++            let same = unsafe {
++                _mm256_cmpeq_epi32(
++                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
++                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
++                )
++            };
++            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
++        }
++        while differ != 0 {
++            let first = differ.trailing_zeros();
++            let count = (differ >> first).trailing_ones();
++            push(i + 4 * first as usize, 4 * count as usize);
++            if first + count >= 64 {
++                break;
++            }
++            differ &= u64::MAX << (first + count);
++        }
++        i += 256;
++    }
++    while i + 32 <= aligned_end {
++        // SAFETY: inside both slices (`i + 32 <= aligned_end <= n`).
++        let same = unsafe {
++            _mm256_cmpeq_epi32(
++                _mm256_loadu_si256(title.as_ptr().add(i).cast()),
++                _mm256_loadu_si256(held.as_ptr().add(i).cast()),
++            )
++        };
++        let mut differ = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8;
++        while differ != 0 {
++            let first = differ.trailing_zeros();
++            let count = (differ >> first).trailing_ones();
++            push(i + 4 * first as usize, 4 * count as usize);
++            if first + count >= 8 {
++                break;
++            }
++            differ &= u8::MAX << (first + count);
++        }
++        i += 32;
++    }
++    while i + 4 <= aligned_end {
++        if title[i..i + 4] != held[i..i + 4] {
++            push(i, 4);
++        }
++        i += 4;
++    }
++    if aligned_end < n && title[aligned_end..n] != held[aligned_end..n] {
++        push(aligned_end, n - aligned_end);
++    }
++    runs
++}
++
+ /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
+ /// threads (`PLUTO_UNDER_WIDE=0`: on the submitting one).
+ fn under_wide() -> bool {
+@@ -3409,6 +3501,39 @@ mod merge_tests {
+         }
+     }
+ 
++    #[test]
++    fn opt_in_avx2_word_runs_match_dwords_at_every_alignment() {
++        #[cfg(target_arch = "x86_64")]
++        if !std::arch::is_x86_feature_detected!("avx2") {
++            return;
++        }
++        #[cfg(not(target_arch = "x86_64"))]
++        return;
++        let mut seed = 11u32;
++        let mut random = move || {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            seed >> 8
++        };
++        for align in 0..4 {
++            for n in [0usize, 1, 3, 4, 7, 31, 32, 33, 255, 256, 257, 512, 1023] {
++                let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
++                let mut now = was.clone();
++                for _ in 0..random() % 12 {
++                    if n == 0 { break; }
++                    let at = random() as usize % n;
++                    let len = (random() as usize % 17).min(n - at);
++                    for b in &mut now[at..at + len] { *b = random() as u8; }
++                }
++                let want = dword_runs(0x1000 + align, &now, &was, 0);
++                #[cfg(target_arch = "x86_64")]
++                let got = unsafe { super::word_runs_avx2_unaligned(0x1000 + align, &now, &was) };
++                #[cfg(not(target_arch = "x86_64"))]
++                let got = want.clone();
++                assert_eq!(got, want, "align {align}, len {n}");
++            }
++        }
++    }
++
+     #[test]
+     fn changed_runs_are_exactly_the_bytes_that_differ() {
+         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();

@@ -1,0 +1,202 @@
+diff --git a/crates/pluto-gpu/src/pipeline/host.rs b/crates/pluto-gpu/src/pipeline/host.rs
+index d5343c8..cb82e70 100644
+--- a/crates/pluto-gpu/src/pipeline/host.rs
++++ b/crates/pluto-gpu/src/pipeline/host.rs
+@@ -5,14 +5,15 @@
+ //! user data, root views for the title's root views, static samplers for
+ //! the immediate samplers, and directly indexed heaps.
+ 
++use std::collections::HashMap;
+ use std::ffi::{CStr, CString};
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock, RwLock};
+ 
+ use pluto_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+ use windows::Win32::Graphics::Direct3D::ID3DBlob;
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows::core::PCSTR;
++use windows::core::{Interface, PCSTR};
+ 
+ use super::{Shader, Translated};
+ use crate::host::host;
+@@ -1021,6 +1022,23 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+ }
+ 
++struct KeptRoot(ID3D12RootSignature);
++// SAFETY: D3D12 root signatures are immutable and free-threaded.
++unsafe impl Send for KeptRoot {}
++// SAFETY: as above.
++unsafe impl Sync for KeptRoot {}
++
++/// Deduplicates `ID3D12RootSignature` objects by `(device_ptr, serialized_blob)`
++/// so open-world pipeline bursts do not recreate thousands of identical
++/// `VkPipelineLayout` objects in vkd3d-proton. On by default;
++/// `PLUTO_ROOT_SIG_CACHE=0` creates a new root signature per pipeline.
++fn root_sig_cache_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_ROOT_SIG_CACHE").is_none_or(|v| v != "0"))
++}
++
++static ROOT_SIGS: RwLock<Option<HashMap<(usize, Vec<u8>), KeptRoot>>> = RwLock::new(None);
++
+ fn root_signature(
+     device: &ID3D12Device,
+     params: &[D3D12_ROOT_PARAMETER1],
+@@ -1048,7 +1066,7 @@ fn root_signature(
+     };
+     // SAFETY: the description points at live arrays; the blob is read in
+     // full before it is released.
+-    unsafe {
++    let owned = unsafe {
+         let mut blob: Option<ID3DBlob> = None;
+         let mut error: Option<ID3DBlob> = None;
+         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+@@ -1062,10 +1080,26 @@ fn root_signature(
+             return Err(e);
+         }
+         let blob = blob.ok_or_else(windows::core::Error::empty)?;
+-        let bytes =
+-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
++        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
++    };
++    if root_sig_cache_on() {
++        let key = (device.as_raw() as usize, owned);
++        {
++            let guard = ROOT_SIGS.read().unwrap_or_else(|e| e.into_inner());
++            if let Some(kept) = guard.as_ref().and_then(|m| m.get(&key)) {
++                return Ok((kept.0.clone(), key.1));
++            }
++        }
++        // SAFETY: `key.1` is a valid serialized versioned root signature blob.
++        let root = unsafe { device.CreateRootSignature(0, &key.1)? };
++        let mut guard = ROOT_SIGS.write().unwrap_or_else(|e| e.into_inner());
++        let map = guard.get_or_insert_with(HashMap::new);
++        let entry = map.entry((key.0, key.1.clone())).or_insert_with(|| KeptRoot(root));
++        return Ok((entry.0.clone(), key.1));
+     }
++    // SAFETY: `owned` is a valid serialized versioned root signature blob.
++    let root = unsafe { device.CreateRootSignature(0, &owned)? };
++    Ok((root, owned))
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/pluto-gpu/src/pipeline/library.rs b/crates/pluto-gpu/src/pipeline/library.rs
+index f73d139..eeeb908 100644
+--- a/crates/pluto-gpu/src/pipeline/library.rs
++++ b/crates/pluto-gpu/src/pipeline/library.rs
+@@ -574,6 +574,33 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
+     h.finalize().to_hex()[..32].to_owned()
+ }
+ 
++/// Pipelines compiled while [`save`] held the write lock on `saving`: queued
++/// here so worker threads return the compiled PSO to waiting draw threads
++/// immediately instead of stalling behind a multi-hundred-MB library write.
++struct PendingStore(HSTRING, ID3D12PipelineState);
++// SAFETY: D3D12 pipeline states are immutable and free-threaded.
++unsafe impl Send for PendingStore {}
++
++static PENDING_STORES: Mutex<Vec<PendingStore>> = Mutex::new(Vec::new());
++
++fn drain_pending_stores(library: &Library) {
++    let pending: Vec<PendingStore> = {
++        let mut q = PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner());
++        if q.is_empty() {
++            return;
++        }
++        std::mem::take(&mut *q)
++    };
++    let _all = one_call();
++    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
++    for PendingStore(wide, pso) in pending {
++        // SAFETY: live pipeline; duplicate names are ignored by the library.
++        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
++            library.added.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++}
++
+ /// The pipeline named `name`: loaded from the library by `load` if it is
+ /// there with the same description, else made by `create` and stored.
+ pub(crate) fn pipeline(
+@@ -621,29 +648,49 @@ pub(crate) fn pipeline(
+         )
+     });
+     let _all = one_call();
+-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+-    let _call = call("store", name);
+-    // SAFETY: a live pipeline; a name already stored (a description that
+-    // differs) is refused, which leaves the library as it was.
+-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+-        library.added.fetch_add(1, Ordering::Relaxed);
++    if let Ok(_stores) = library.saving.try_read() {
++        let _call = call("store", name);
++        // SAFETY: a live pipeline; a name already stored (a description that
++        // differs) is refused, which leaves the library as it was.
++        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
++            library.added.fetch_add(1, Ordering::Relaxed);
++        }
++    } else {
++        // A save is serialising the library right now: defer the store so
++        // waiting draw threads receive `pso` immediately.
++        PENDING_STORES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(PendingStore(wide, pso.clone()));
+     }
+     Ok(pso)
+ }
+ 
++/// Mid-burst save from a pipeline worker while more pipelines are still
++/// queued: throttled to 120 s so open-world shader bursts do not stall workers
++/// serialising `host-pipelines.bin` every 20 s (normal saves happen as soon as
++/// the burst drains in `make::drained()`).
++pub(crate) fn save_mid_burst() {
++    save_with_interval(false, std::time::Duration::from_secs(120));
++}
++
+ /// Writes the library and the early list if pipelines were added since the
+ /// last save and `SAVE_EVERY` has passed (or `now`).
+ pub(crate) fn save(now: bool) {
++    save_with_interval(now, std::time::Duration::from_secs(20));
++}
++
++fn save_with_interval(now: bool, min_interval: std::time::Duration) {
+     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+     {
+         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
++        if !now && last.is_some_and(|t| t.elapsed() < min_interval) {
+             return;
+         }
+         *last = Some(std::time::Instant::now());
+     }
++    drain_pending_stores(library);
+     if let Err(e) = std::fs::create_dir_all(dir) {
+         tracing::warn!(error = %e, "host pipeline library not saved");
+         return;
+@@ -677,6 +724,7 @@ pub(crate) fn save(now: bool) {
+             size
+         }
+     };
++    drain_pending_stores(library);
+     // Through `used`: a process that asked for none yet (`pluto shaders`)
+     // must not write the earlier runs' list over with nothing.
+     let used: Vec<String> = used().iter().flatten().cloned().collect();
+diff --git a/crates/pluto-gpu/src/pipeline/make.rs b/crates/pluto-gpu/src/pipeline/make.rs
+index 7704802..da0a415 100644
+--- a/crates/pluto-gpu/src/pipeline/make.rs
++++ b/crates/pluto-gpu/src/pipeline/make.rs
+@@ -737,7 +737,7 @@ fn workers() -> bool {
+                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                             drained();
+                         } else {
+-                            super::library::save(false);
++                            super::library::save_mid_burst();
+                         }
+                     }
+                 });

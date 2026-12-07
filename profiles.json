@@ -1,0 +1,35 @@
+{
+  "schema": "pluto.profiles/1",
+  "profiles": [
+    {
+      "name": "12gb",
+      "label": "12 GB card",
+      "min_vram_mb": 11000,
+      "env": {
+        "PLUTO_TEXTURE_MAX": 1024,
+        "PLUTO_VRAM_BUDGET_MB": 7500,
+        "PLUTO_CARD_ROOM_FOR_TARGETS_MB": 2048
+      }
+    },
+    {
+      "name": "10gb",
+      "label": "10 GB card",
+      "min_vram_mb": 9500,
+      "env": {
+        "PLUTO_TEXTURE_MAX": 768,
+        "PLUTO_VRAM_BUDGET_MB": 6600,
+        "PLUTO_CARD_ROOM_FOR_TARGETS_MB": 1536
+      }
+    },
+    {
+      "name": "8gb",
+      "label": "8 GB card",
+      "min_vram_mb": 0,
+      "env": {
+        "PLUTO_TEXTURE_MAX": 512,
+        "PLUTO_VRAM_BUDGET_MB": 5600,
+        "PLUTO_CARD_ROOM_FOR_TARGETS_MB": 1024
+      }
+    }
+  ]
+}

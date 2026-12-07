@@ -1,0 +1,246 @@
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -830,10 +830,10 @@
+     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+ 
+ /// After submissions: shader-written ranges compared and copied back into
+-/// title memory (microseconds, bytes that differed), since the last
+-/// frame-rate line.
+-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
++/// title memory (microseconds, bytes that differed), then the card and hand
++/// copy-back microseconds, since the last frame-rate line.
++static COPY_BACK: [std::sync::atomic::AtomicU64; 4] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+ 
+ /// The card's clock, for the frame line of every run, in microseconds since
+ /// the last one: how long the card had nothing of ours queued; how much of
+@@ -3077,6 +3077,11 @@
+     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
+ }
+ 
++/// The relay value for diagnostics, matching run.sh's default.
++fn relay_label() -> String {
++    std::env::var("PLUTO_RELAY").unwrap_or_else(|_| "2".to_string())
++}
++
+ /// The relay's second stage (`PLUTO_RELAY=2`): a submission that reads
+ /// title memory a flight's shaders may write (a title buffer copy, a fill
+ /// of upload memory, a texture) waits only until the flights that declared
+@@ -4149,11 +4154,12 @@
+         if relay() {
+             // Without it nothing would ever land.
+             if let Err(e) = std::thread::Builder::new().name("pluto-relay".into()).spawn(relay_worker) {
+-                fail(format_args!("no thread to land submissions sent ahead (PLUTO_RELAY=1): {e}"));
++                fail(format_args!("no thread to land submissions sent ahead (PLUTO_RELAY={}): {e}", relay_label()));
+             }
+             tracing::info!(
+                 exact = relay_exact(),
+-                "what shaders wrote is copied back by a thread of its own, beside the submitting thread (PLUTO_RELAY=1)"
++                "what shaders wrote is copied back by a thread of its own, beside the submitting thread (PLUTO_RELAY={})",
++                relay_label()
+             );
+         }
+     });
+@@ -4229,7 +4235,10 @@
+     };
+     // SAFETY: a plain event of our own.
+     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+-        fail(format_args!("no event for the thread that lands submissions sent ahead (PLUTO_RELAY=1)"));
++        fail(format_args!(
++            "no event for the thread that lands submissions sent ahead (PLUTO_RELAY={})",
++            relay_label()
++        ));
+     };
+     let mut fetch: Option<RelayFetch> = None;
+     loop {
+@@ -4439,10 +4448,11 @@
+     if relay() {
+         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+         tracing::info!(
+-            "the relay per frame (PLUTO_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
++            "the relay per frame (PLUTO_RELAY={}): {:.1} flights landed in {:.1} landings by the thread that copies back, \
+              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
+              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
+              \"settles\" above are waits of other threads for it)",
++            relay_label(),
+             r[1],
+             r[0],
+             r[2] / 1000.0,
+@@ -5651,10 +5661,16 @@
+             return;
+         }
+         let Some(f) = fetch.as_mut() else {
+-            fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (PLUTO_RELAY=1)"));
++            fail(format_args!(
++                "no list, fence or event to fetch what shaders wrote to the card's memory (PLUTO_RELAY={})",
++                relay_label()
++            ));
+         };
+         let Some((buffer, data, _)) = f.buffer.clone() else {
+-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, PLUTO_RELAY=1)"));
++            fail(format_args!(
++                "no memory to fetch what shaders wrote to the card's memory ({total} bytes, PLUTO_RELAY={})",
++                relay_label()
++            ));
+         };
+         f.sent += 1;
+         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+@@ -5712,7 +5728,10 @@
+         };
+         let after = match ran {
+             Ok(after) => after,
+-            Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, PLUTO_RELAY=1)")),
++            Err(e) => fail(format_args!(
++                "what shaders wrote to the card's memory could not be fetched ({e}, PLUTO_RELAY={})",
++                relay_label()
++            )),
+         };
+         let us = waiting.elapsed().as_micros() as u64;
+         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+@@ -5807,8 +5826,9 @@
+                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                     fail(format_args!(
+-                        "host GPU device removed after {} submissions sent ahead (PLUTO_RELAY=1) of {} lists{}{}",
++                        "host GPU device removed after {} submissions sent ahead (PLUTO_RELAY={}) of {} lists{}{}",
+                         flights.len(),
++                        relay_label(),
+                         runs.len(),
+                         self.removal_data(&runs),
+                         last_notes(&runs)
+@@ -5827,14 +5847,18 @@
+                 }
+                 let mut hand_back = relay_hand_back(&back);
+                 stage.next("landing: copies in the card's memory");
++                let carding = std::time::Instant::now();
+                 self.relay_card_back(&plans, fetch, &mut || {
+                     if crate::land::on() {
+                         let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                         hand_back.look(crate::land::stat::SCAN_BESIDE);
+                     }
+                 });
++                COPY_BACK[2].fetch_add(carding.elapsed().as_micros() as u64, Ordering::Relaxed);
+                 stage.next("landing: copies in the PC's memory");
++                let handing = std::time::Instant::now();
+                 hand_back.merge();
++                COPY_BACK[3].fetch_add(handing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                 stage.next("landing: ranges done with");
+                 let finishing = std::time::Instant::now();
+                 // Only now, and flight by flight: a range another flight
+@@ -6351,12 +6375,15 @@
+                 let copying = std::time::Instant::now();
+                 let mut seen = std::collections::HashSet::new();
+                 let mut back: Vec<Declared> = Vec::new();
++                let mut card_us = 0;
+                 for item in &items {
+                     let Late::Run(flight) = item else {
+                         continue;
+                     };
+                     if let Some(card) = &flight.card {
++                        let carding = std::time::Instant::now();
+                         self.card_back(card, submitted, &mut seen);
++                        card_us += carding.elapsed().as_micros() as u64;
+                     }
+                     for (shadow, ranges) in &flight.back {
+                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+@@ -6371,7 +6398,10 @@
+                         }
+                     }
+                 }
++                COPY_BACK[2].fetch_add(card_us, Ordering::Relaxed);
++                let handing = std::time::Instant::now();
+                 hand_back(&back);
++                COPY_BACK[3].fetch_add(handing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+             }
+             // In the order given: what tells the title the card is done.
+@@ -6914,11 +6944,15 @@
+         let copying = std::time::Instant::now();
+         // For copies in the card's memory the compare has run there: the
+         // pieces that differ are fetched and merged.
++        let carding = std::time::Instant::now();
+         if let Some(card) = &card {
+             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+         }
++        COPY_BACK[2].fetch_add(carding.elapsed().as_micros() as u64, Ordering::Relaxed);
+         let back = crate::picked::with(declared, &picked.written);
++        let handing = std::time::Instant::now();
+         hand_back(&back);
++        COPY_BACK[3].fetch_add(handing.elapsed().as_micros() as u64, Ordering::Relaxed);
+         if let Some(card) = card {
+             self.card_done(card);
+         }
+@@ -10597,8 +10631,9 @@
+             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
+             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+         });
+-        let [back_ms, back_mb] = [0, 1].map(|i| {
+-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
++        let [back_ms, back_mb, card_ms, hand_ms] = [0, 1, 2, 3].map(|i| {
++            let scale = if i == 1 { 1e6 } else { 1e3 };
++            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+         });
+         let dropped = crate::draw::take_dropped() as f64 / frames;
+         let indirect = crate::list::take_indirect() as f64 / frames;
+@@ -10692,6 +10727,7 @@
+         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+         // Copies in the card's memory (`crate::shadow::cards`).
+         let card = crate::shadow::card_stats();
++        let fetch_ms = card[6] as f64 / 1e3 / frames;
+         #[cfg(feature = "diagnostics")]
+         let slow = crate::watch::slow_asks();
+         // Over the same frames as the counts above.
+@@ -10699,6 +10735,22 @@
+         let drops = crate::pipeline::take_drops();
+         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+             self.logged = std::time::Instant::now();
++            static PREVIOUS: [std::sync::atomic::AtomicU64; 3] =
++                [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++            let current = [
++                crate::draw::RESCUED[0].load(Ordering::Relaxed),
++                crate::draw::RESCUED[2].load(Ordering::Relaxed),
++                crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
++            ];
++            let previous = [0, 1, 2].map(|i| PREVIOUS[i].swap(current[i], Ordering::Relaxed));
++            let waiting_delta = current[2] as i64 - previous[2] as i64;
++            tracing::info!(
++                "texture counters in the last 5 seconds: flushes={}, flipped={}, textures waiting={} ({:+} since the previous line)",
++                current[0].saturating_sub(previous[0]),
++                current[1].saturating_sub(previous[1]),
++                current[2],
++                waiting_delta
++            );
+             tracing::info!(
+                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
+                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+@@ -10947,7 +10999,7 @@
+             tracing::info!(
+                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
++                 GPU; {back_ms:.1} copying back {back_mb:.1} MB: card copy-back {card_ms:.1} ms, hand copy-back {hand_ms:.1} ms, card fetch wait {fetch_ms:.1} ms), {draws:.0} draws/frame, \
+                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
+                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -217,6 +217,10 @@
+ /// until something is new, the next bakes of the frame need no pass.
+ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
+ 
++/// Cumulative bake-flush counts: flushes, drained, flipped and promoted.
++/// The host snapshots flushes and flipped for its five-second delta line.
++pub(crate) static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
+ /// The counts [`State::bring_bake_sources`] keeps, since the start: bake
+ /// draws; sources found; of them, already what title memory holds; slots
+ /// that showed another view; textures without a host copy yet; host
+@@ -2659,7 +2663,6 @@
+         host: &crate::descriptor::host::HostHeap,
+         mut sync: Option<&mut BakeSync>,
+     ) {
+-        static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+         let drained = crate::texture::ahead::drain();
+         let mut settled = false;
+         let mut flipped = 0usize;

@@ -1,0 +1,111 @@
+{
+  "_comment": "The Overview's facts. Every row names its source; the site's pages carry no typed measurement of their own. Revise from GOALS.md and STATUS.md, never from memory. status classes: closed = pass, open = unfinished, rejected = fails, muted = background.",
+  "as_of": "2026-12-07",
+  "alpha": {
+    "label": "Public alpha: a 20–25 fps preview, not a 30 fps build",
+    "profile": "720 render / 1080 output, Series S profile, ray tracing, DLSS and frame generation off, on a 12 GB NVIDIA card with 32 GB RAM (31.1 GB reported)",
+    "soak": "A fresh 1800 s soak measured a 41.1 ms median frame (24.3 fps), 35.0 ms in the last third, and 15.8 fps at p10.",
+    "soak_source": "bench/result-g1a-stability-20261204Z.json; docs/reviews/2026-12-04-alpha-package-t3.md",
+    "caveat": "Launch reliability is not solid yet: on some boots the NVIDIA driver faults at startup, so start a session on a fresh boot.",
+    "caveat_source": "GOALS.md, gate G0"
+  },
+  "testbed": "CachyOS (kernel 7.3) · Ryzen 7 9800X3D · 32 GB RAM (31.1 GB reported) · RTX 5070 12 GB, resizable BAR on · driver 620.85.02 (open module) · profile 720 → 1080",
+  "testbed_source": "README.md, STATUS.md",
+  "support": {
+    "_comment": "The owner's donation link. Put the URL in `url` and nothing else: the site renders it in the nav, the footer and the overview's button row; while `url` is empty no link is rendered. One place only.",
+    "label": "Support on Ko-fi",
+    "url": ""
+  },
+  "download": {
+    "_comment": "The public alpha download. Releases are drafts until the owner publishes them; the /releases/latest link stays empty until the first published release.",
+    "label": "Download the alpha",
+    "url": "https://github.com/PlutoVamp/pluto-launcher/releases/latest"
+  },
+  "frame": {
+    "title": "Where the frame time goes",
+    "text": "The layer is CPU-bound. On the level-camera gate with the shipped default at 720p, the GPU needs about 2 ms of each frame; the rest is spent preparing the frame and copying title memory back.",
+    "rows": [
+      ["Late median frame", "38.4–44.6 ms", "target 33.3 ms"],
+      ["Late p95", "44–53 ms", "target 45 ms"],
+      ["Late p99", "44–74 ms", "target 60 ms"],
+      ["1 % low", "11–18 fps", "target 25 fps"],
+      ["Preparing the frame (CPU)", "22–29 ms", ""],
+      ["Copy-back (CPU)", "9–13 ms", ""],
+      ["GPU", "~2 ms", ""]
+    ],
+    "source": "GOALS.md gate G2; STATUS.md"
+  },
+  "gates": [
+    {
+      "id": "G0",
+      "name": "Stable GPU lane",
+      "goal": "No driver fault across a full session",
+      "status": "ONE BOOT ONLY",
+      "pill": "open",
+      "detail": "Passed 8 of 8 launch cycles on one boot (2026-12-05); not reproduced. Five later boots faulted at startup, so this is a historical result, not current stability.",
+      "source": "GOALS.md G0"
+    },
+    {
+      "id": "G1a",
+      "name": "No crash over a long soak",
+      "goal": "1800 s hands-off, no driver faults",
+      "status": "NOT RELIABLE",
+      "pill": "open",
+      "detail": "A fresh 1800 s run on 2026-12-04 had no crash and no driver fault. The same run failed the swap-growth check, so a user-ready soak is not established.",
+      "source": "GOALS.md G1a"
+    },
+    {
+      "id": "G1b",
+      "name": "No visual defects",
+      "goal": "No black or red faces, late roads or stand-ins; footprint inside the card",
+      "status": "OPEN",
+      "pill": "open",
+      "detail": "The 10 GB footprint is met on a 12 GB card (sampler p95 9,836 of 10,128 MB, no stand-ins, no faults); it is not yet checked on a real 10 GB card. Reported visual defects from a free-play run are still to be triaged.",
+      "source": "GOALS.md G1b"
+    },
+    {
+      "id": "G2",
+      "name": "Frame time of 33.3 ms or better",
+      "goal": "A paired A/B where CPU work, p95 and hitches all improve",
+      "status": "FAILS",
+      "pill": "rejected",
+      "detail": "Open, 10.3 ms short. The only gate that fails. Seven levers were closed by measurement.",
+      "source": "GOALS.md G2; STATUS.md"
+    },
+    {
+      "id": "G3",
+      "name": "A native first frame",
+      "goal": "Our own layer draws a frame",
+      "status": "BACKGROUND",
+      "pill": "muted",
+      "detail": "Background research. No first frame yet.",
+      "source": "GOALS.md G3"
+    },
+    {
+      "id": "G4",
+      "name": "Ray tracing and higher fidelity",
+      "goal": "Ray tracing working on this card, with measured cost",
+      "status": "OPT-IN TRACK",
+      "pill": "muted",
+      "detail": "Active as an opt-in track. Never the default, and never part of a frame-time claim.",
+      "source": "GOALS.md G4"
+    }
+  ],
+  "rejected": [
+    ["PLUTO_WRITTEN_RANGE=1", "copy-back 5.65 → 11.10 ms; cpu_work_ms +5.50 ms"],
+    ["PLUTO_WIDE_MERGE=1", "copy-back 5.40 → 11.05 ms; hitches +61 %"],
+    ["PLUTO_ABSENT_EVENT_ONLY=1", "preparing +0.95 ms; hitches +31.7 %"],
+    ["PLUTO_BITSET_HEAP=1", "preparing +1.25 ms"],
+    ["PLUTO_WINDOWS_BAR_MB=768", "fps −2.8; hitches +151 %; not a clean test"],
+    ["PLUTO_VRAM_BUDGET_MB=6600", "VRAM 91.8 %; no_room 100 %"],
+    ["um-layer", "about 3.6 ms a frame gained at an 11.6 GB peak; invalidates the shader cache"],
+    ["SandBar 251f681", "copy_back +4.15 ms; fps −2.25"]
+  ],
+  "control_band": {
+    "label": "v082old control",
+    "lo": 24.6,
+    "hi": 26.8,
+    "source": "README.md, 2026-12-01 A/B control arms"
+  },
+  "rejected_source": "GOALS.md, Ruled out"
+}

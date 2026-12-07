@@ -1,0 +1,101 @@
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -5218,6 +5218,57 @@
+         self.nothing_new_in(&crate::watch::read_journal(), address, len)
+     }
+ 
++    /// [`Shadow::nothing_new_in`] for many ranges of this buffer, taking
++    /// `copied`'s lock once for all of them. A flush asks about thousands of
++    /// ranges of the same few buffers every frame; the lock and the journal read
++    /// are most of what that costs (2026-12-03: 7,224 ranges, 9.8 ms of a
++    /// 36.7 ms frame).
++    pub(crate) fn nothing_new_many_in(
++        &self,
++        j: &crate::watch::JournalRead,
++        ranges: &[(usize, usize)],
++        out: &mut [bool],
++    ) {
++        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
++        let mut need: Vec<(usize, usize, usize)> = Vec::new();
++        for (i, &(address, len)) in ranges.iter().enumerate() {
++            if self.place.is_some() {
++                out[i] = true;
++                continue;
++            }
++            let (from, to) = (address.max(start), (address + len).min(end));
++            if from >= to {
++                out[i] = true;
++                continue;
++            }
++            if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
++                out[i] = false;
++                continue;
++            }
++            if self.has_pending.load(Ordering::Acquire)
++                && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
++            {
++                out[i] = false;
++                continue;
++            }
++            need.push((i, from, to));
++        }
++        if need.is_empty() {
++            return;
++        }
++        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
++        for (i, from, to) in need {
++            out[i] = crate::watch::nothing_new_in(
++                j,
++                from,
++                to,
++                start / PAGE,
++                &copied.pages,
++                Self::ranged_in(&copied.ranged, from, to),
++            );
++        }
++    }
++
+     /// [`Shadow::nothing_new`] using an already held [`crate::watch::JournalRead`].
+     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
+         if self.place.is_some() {
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -9759,13 +9759,33 @@
+                     let mut need_len = 0usize;
+                     let mut skipped = 0u64;
+                     if many {
++                        // One journal read for the chunk and one `copied` lock
++                        // per shadow in it, not one of each per range: a flush
++                        // asks about thousands of ranges of a few buffers every
++                        // frame (2026-12-03: 7,224 ranges, 9.8 ms of 36.7 ms).
+                         let j = crate::watch::read_journal();
++                        let mut groups: Vec<(usize, Vec<(usize, (usize, usize))>)> = Vec::new();
+                         for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
+-                            if shadow.nothing_new_in(&j, *from, *to - *from) {
+-                                skipped += 1;
+-                            } else {
+-                                need[need_len] = start + offset;
+-                                need_len += 1;
++                            let key = std::sync::Arc::as_ptr(shadow) as usize;
++                            let idx = start + offset;
++                            match groups.iter_mut().find(|g| g.0 == key) {
++                                Some(g) => g.1.push((idx, (*from, *to))),
++                                None => groups.push((key, vec![(idx, (*from, *to))])),
++                            }
++                        }
++                        for (_key, items) in groups {
++                            let shadow = spans[items[0].0].0.clone();
++                            let ranges: Vec<(usize, usize)> =
++                                items.iter().map(|&(_, (f, t))| (f, t - f)).collect();
++                            let mut out = vec![false; items.len()];
++                            shadow.nothing_new_many_in(&j, &ranges, &mut out);
++                            for (k, &(idx, _)) in items.iter().enumerate() {
++                                if out[k] {
++                                    skipped += 1;
++                                } else {
++                                    need[need_len] = idx;
++                                    need_len += 1;
++                                }
+                             }
+                         }
+                     } else {

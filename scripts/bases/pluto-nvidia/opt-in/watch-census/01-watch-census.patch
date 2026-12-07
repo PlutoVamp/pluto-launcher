@@ -1,0 +1,241 @@
+# PLUTO_WATCH_CENSUS=1 — default-OFF watch & guard-overlap census (counting only)
+# Base tree: ~/.cache/pluto/bases/pluto-nvidia-b90bb90c8a6c
+# Base commit: b90bb90c8a6ceb6b73b69f08a7e4ce1f109a2ec4 + scripts/bases/pluto-nvidia/b90/01..29
+# Behavior when PLUTO_WATCH_CENSUS is unset: zero behavior change.
+# Compiles in both release and `diagnostics` builds; no new external dependencies.
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -450,50 +450,192 @@
+     runs.into_iter().map(|(first, last)| (first * PAGE, last * PAGE)).collect()
+ }
+ 
++const CENSUS_ASK_AHEAD: usize = 0;
++const CENSUS_ASK_REST: usize = 1;
++const CENSUS_WRITES_INTO: usize = 2;
++const CENSUS_GUARD: usize = 3;
++const CENSUS_OTHER: usize = 4;
++const CENSUS_SITES: usize = 5;
++const CENSUS_FIELDS: usize = 8;
++
++/// `PLUTO_WATCH_CENSUS=1` (default OFF): counts `GetWriteWatch` and `guard`
++/// calls/microseconds per site and checks whether returned OS pages were
++/// already dirty in the guard fault set. Counting only; zero behavior change.
++fn census_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_WATCH_CENSUS").is_some_and(|v| v == "1"))
++}
++
++static CENSUS: [std::sync::atomic::AtomicU64; CENSUS_SITES * CENSUS_FIELDS] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; CENSUS_SITES * CENSUS_FIELDS];
++
++fn census_add(site: usize, field: usize, n: u64) {
++    if n != 0 {
++        CENSUS[site * CENSUS_FIELDS + field].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++fn census_record_kernel(site: usize, us: u64, failed: bool, found: &[usize]) {
++    if failed {
++        census_add(site, 6, 1);
++        census_add(site, 7, us);
++        census_maybe_log();
++        return;
++    }
++    census_add(site, 0, 1);
++    census_add(site, 1, us);
++    if found.is_empty() {
++        census_add(site, 2, 1);
++        census_maybe_log();
++        return;
++    }
++    let mut os_pages = 0u64;
++    let mut already_known = 0u64;
++    let mut last_page: Option<usize> = None;
++    let mut last_block: Option<(usize, bool)> = None;
++    {
++        let r = rest();
++        let g = guards_timed();
++        for &at in found {
++            let page = at / PAGE;
++            if last_page == Some(page) {
++                continue;
++            }
++            last_page = Some(page);
++            os_pages += 1;
++            let block = at / BLOCK;
++            let known = match last_block {
++                Some((b, k)) if b == block => k,
++                _ => {
++                    let k = unsettled(block, block + 1)
++                        || BESIDE.any(block, block + 1)
++                        || (g.protected.contains(block) && !g.clean.contains(block))
++                        || g.rests(block, r);
++                    last_block = Some((block, k));
++                    k
++                }
++            };
++            if known {
++                already_known += 1;
++            }
++        }
++    }
++    census_add(site, 3, os_pages);
++    census_add(site, 4, already_known);
++    census_add(site, 5, os_pages - already_known);
++    census_maybe_log();
++}
++
++fn census_record_guard(us: u64, pages: Option<u64>) {
++    match pages {
++        Some(n) => {
++            census_add(CENSUS_GUARD, 0, 1);
++            census_add(CENSUS_GUARD, 1, us);
++            if n == 0 {
++                census_add(CENSUS_GUARD, 2, 1);
++            } else {
++                census_add(CENSUS_GUARD, 3, n);
++            }
++        }
++        None => {
++            census_add(CENSUS_GUARD, 6, 1);
++            census_add(CENSUS_GUARD, 7, us);
++        }
++    }
++    census_maybe_log();
++}
++
++fn census_maybe_log() {
++    static LAST: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> = std::sync::OnceLock::new();
++    let Ok(mut last) = LAST.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now())).try_lock() else {
++        return;
++    };
++    let elapsed = last.elapsed();
++    if elapsed < std::time::Duration::from_secs(5) {
++        return;
++    }
++    *last = std::time::Instant::now();
++    drop(last);
++    let mut v = [[0u64; CENSUS_FIELDS]; CENSUS_SITES];
++    for s in 0..CENSUS_SITES {
++        for f in 0..CENSUS_FIELDS {
++            v[s][f] = CENSUS[s * CENSUS_FIELDS + f].swap(0, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
++    let os: u64 = v[0][3] + v[1][3] + v[2][3] + v[4][3];
++    let known: u64 = v[0][4] + v[1][4] + v[2][4] + v[4][4];
++    let new: u64 = v[0][5] + v[1][5] + v[2][5] + v[4][5];
++    let pct = if os > 0 { 100.0 * known as f64 / os as f64 } else { 0.0 };
++    let secs = elapsed.as_secs_f64();
++    let ms = |us: u64| us as f64 / 1000.0;
++    tracing::info!(
++        "watch census ({secs:.1}s): os_pages={os} already_known={known} ({pct:.1}%) new_pages={new} | \
++         ask_ahead={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) ask_rest={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) \
++         writes_into={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) guard={} ({:.1}ms, 0p={}, pages={}, fail={}/{:.1}ms) \
++         other={} ({:.1}ms)",
++        v[0][0], ms(v[0][1]), v[0][2], v[0][6], ms(v[0][7]),
++        v[1][0], ms(v[1][1]), v[1][2], v[1][6], ms(v[1][7]),
++        v[2][0], ms(v[2][1]), v[2][2], v[2][6], ms(v[2][7]),
++        v[3][0], ms(v[3][1]), v[3][2], v[3][3], v[3][6], ms(v[3][7]),
++        v[4][0], ms(v[4][1]),
++    );
++}
++
+ /// The pages of `[first, last)` the kernel says were written since it was
+ /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
+ /// memory of one reservation. The caller holds the range ([`Asking`]).
+ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
++    kernel_written_at(first, last, CENSUS_OTHER)
++}
++
++fn kernel_written_at(first: usize, last: usize, site: usize) -> Option<Vec<(usize, u16)>> {
+     use windows_sys::Win32::System::Memory::GetWriteWatch;
+     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+     FOUND.with(|found| {
+         let mut found = found.borrow_mut();
+         let mut count = (last - first) * PAGE / KERNEL_PAGE;
+         if found.len() < count {
+             found.resize(count, 0);
+         }
+         let mut granularity = 0;
++        let census_started = census_on().then(std::time::Instant::now);
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+         // SAFETY: the answer buffer holds `count` entries.
+         let failed = unsafe {
+             GetWriteWatch(
+                 WRITE_WATCH_FLAG_RESET,
+                 (first * PAGE) as *const _,
+                 (last - first) * PAGE,
+                 found.as_mut_ptr().cast(),
+                 &mut count,
+                 &mut granularity,
+             )
+         } != 0;
+         #[cfg(feature = "diagnostics")]
+         {
+             tally(10, u64::from(failed));
+             tally(11, started.elapsed().as_nanos() as u64);
+         }
+         if failed {
++            if let Some(t0) = census_started {
++                census_record_kernel(site, t0.elapsed().as_micros() as u64, true, &[]);
++            }
+             return None;
+         }
+         #[cfg(feature = "diagnostics")]
+         {
+             tally(12, count as u64);
+             use crate::copystat::{C, add};
+             add(C::Watches, 1);
+             add(C::WatchUs, started.elapsed().as_micros() as u64);
+             slow(started.elapsed().as_micros() as u64);
+             tally(0, 1);
+             tally(1, ((last - first) * (PAGE >> 10)) as u64);
+         }
++        if let Some(t0) = census_started {
++            census_record_kernel(site, t0.elapsed().as_micros() as u64, false, &found[..count]);
++        }
+         let mut pages: Vec<(usize, u16)> = Vec::new();
+         for &at in &found[..count] {
+             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
+@@ -799,7 +941,7 @@
+         let pos = ahead.partition_point(|&(a, _)| a <= first);
+         let covered = (pos > 0 && ahead[pos - 1].1 >= last)
+             || extra.iter().any(|&(a, b)| a <= first && last <= b);
+-        if !covered && let Some(pages) = kernel_written(first, last) {
++        if !covered && let Some(pages) = kernel_written_at(first, last, CENSUS_ASK_REST) {
+             written.extend(pages);
+             extra.push((first, last));
+             if extra.len() >= 16 {
+@@ -888,7 +1030,7 @@
+     }
+     let first = pieces[0].0;
+     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+-    if let Some(pages) = kernel_written(first, last) {
++    if let Some(pages) = kernel_written_at(first, last, CENSUS_ASK_AHEAD) {
+         written.extend(pages);
+         asked.push((first, last));
+         return;
+@@ -963,16 +1105,20 @@
+     let mut guards_asked = false;
+     // (View memory read-only by our hand: the kernel would refuse.)
+     let refused = guarded && light() && PROTECTED.any(first, last);
+-    let pages = match if refused { None } else { kernel_written(first, last) } {
++    let pages = match if refused { None } else { kernel_written_at(first, last, CENSUS_WRITES_INTO) } {
+         Some(pages) => pages,
+         None => {
+             guards_asked = true;
+             if !guarded {
+                 return None;
+             }
++            let census_guarding = census_on().then(std::time::Instant::now);
+             #[cfg(feature = "diagnostics")]
+             let guarding = std::time::Instant::now();
+             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
++            if let Some(t0) = census_guarding {
++                census_record_guard(t0.elapsed().as_micros() as u64, written.as_ref().map(|p| p.len() as u64));
++            }
+             #[cfg(feature = "diagnostics")]
+             {
+                 use crate::copystat::{C, add};

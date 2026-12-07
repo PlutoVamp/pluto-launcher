@@ -1,0 +1,162 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 8e6a96a..aa78fde 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -9732,20 +9732,31 @@ impl Meter {
+         // which may not pump for a while), so a thread of ours does it and
+         // presenting never waits; it takes the newest text when free.
+         static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
++        static THERE: std::sync::Condvar = std::sync::Condvar::new();
+         static SETTER: std::sync::Once = std::sync::Once::new();
+         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
++        THERE.notify_one();
+         SETTER.call_once(|| {
+             let _ = std::thread::Builder::new()
+                 .name("pluto-caption".into())
+                 .spawn(|| {
+                     loop {
+-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+-                        match next {
++                        let next = if crate::watch::woken_waits() {
++                            // Asleep until a text is there (it looked every 100 ms before).
++                            let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
++                            THERE.wait_while(pending, |p| p.is_none()).unwrap_or_else(|e| e.into_inner()).take()
++                        } else {
++                            let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
++                            if next.is_none() {
++                                std::thread::sleep(std::time::Duration::from_millis(100));
++                            }
++                            next
++                        };
++                        if let Some((hwnd, text)) = next {
+                             // SAFETY: a window handle and a NUL-terminated text.
+-                            Some((hwnd, text)) => unsafe {
++                            unsafe {
+                                 let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+-                            },
+-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
++                            }
+                         }
+                     }
+                 });
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+index c7fb2dc..ece5844 100644
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -2729,7 +2729,7 @@ impl Drop for Remapping {
+         if CHANGING.replace((false, false)).1 {
+             guards().changing.clear();
+         }
+-        CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        change_counted();
+     }
+ }
+ 
+@@ -2775,6 +2775,9 @@ pub(crate) fn change_over() {
+     if now.is_multiple_of(2) {
+         return;
+     }
++    if woken_waits() {
++        return changed_from(now, 2);
++    }
+     let started = std::time::Instant::now();
+     while changes() == now && started.elapsed().as_millis() < 2 {
+         for _ in 0..50 {
+@@ -2785,6 +2788,26 @@ pub(crate) fn change_over() {
+ 
+ /// [`changes`], when no change is under way (or one has been for a second).
+ fn change_done() -> u64 {
++    if !woken_waits() {
++        return change_polled();
++    }
++    let started = std::time::Instant::now();
++    loop {
++        let now = changes();
++        if now.is_multiple_of(2) {
++            return now;
++        }
++        let left = 1000u128.saturating_sub(started.elapsed().as_millis()) as u32;
++        if left == 0 {
++            return now;
++        }
++        changed_from(now, left);
++    }
++}
++
++/// [`change_done`] without [`woken_waits`]: spins, then `Sleep(0)` and
++/// `Sleep(1)`, as before.
++fn change_polled() -> u64 {
+     let mut tries = 0;
+     let mut started = None;
+     loop {
+@@ -2805,6 +2828,61 @@ fn change_done() -> u64 {
+     }
+ }
+ 
++/// Whether a wait for the end of a change of mapping ([`change_over`],
++/// [`change_done`]) and the caption's thread (`crate::host`) sleep until
++/// they are woken, not polling (`PLUTO_WOKEN_WAITS=1`; off by default).
++pub(crate) fn woken_waits() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| crate::switch::on("PLUTO_WOKEN_WAITS"))
++}
++
++/// Threads asleep in [`changed_from`]: a change of mapping wakes them only
++/// if there are any (the runtime remaps thousands of pages a frame, and a
++/// wake is a system call).
++static CHANGE_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// Returns when [`CHANGES`] is no longer `seen`, or after `ms` milliseconds:
++/// a short spin first (a remap of one page is over in microseconds), then
++/// asleep on the counter's address until [`change_counted`] wakes it. It
++/// was a loop of `Sleep(0)` and `Sleep(1)` before.
++fn changed_from(seen: u64, ms: u32) {
++    use std::sync::atomic::Ordering::SeqCst;
++    for _ in 0..100 {
++        if changes() != seen {
++            return;
++        }
++        std::hint::spin_loop();
++    }
++    // Counted before the wait compares: a change after the compare finds the
++    // count and wakes; one before it makes the wait return at once.
++    CHANGE_WAITERS.fetch_add(1, SeqCst);
++    // SAFETY: a static's address and a value of its size.
++    #[cfg(windows)]
++    unsafe {
++        windows_sys::Win32::System::Threading::WaitOnAddress((&raw const CHANGES).cast(), (&raw const seen).cast(), 8, ms);
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = ms;
++        std::thread::yield_now();
++    }
++    CHANGE_WAITERS.fetch_sub(1, SeqCst);
++}
++
++/// One more change of mapping begun or ended: counted, and whoever sleeps
++/// until then is woken.
++fn change_counted() {
++    use std::sync::atomic::Ordering::SeqCst;
++    CHANGES.fetch_add(1, SeqCst);
++    if CHANGE_WAITERS.load(SeqCst) != 0 {
++        // SAFETY: a static's address.
++        #[cfg(windows)]
++        unsafe {
++            windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const CHANGES).cast())
++        };
++    }
++}
++
+ /// Faults of title threads that met a change of mapping and went on after
+ /// it ([`came_back`]).
+ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -2879,7 +2957,7 @@ pub fn title_memory_remapping() -> Remapping {
+         }
+     }
+     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+-    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++    change_counted();
+     CHANGING.set((true, false));
+     Remapping(changing)
+ }

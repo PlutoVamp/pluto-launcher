@@ -1,0 +1,48 @@
+{
+  "_comment": "What the launcher does, and what backs each claim. status: shipped (default, tested offline and run on the test PC), opt-in (off unless asked, tested offline), experimental (opt-in, never run on the hardware it is for), planned. No measured number goes here: numbers come only from bench/presets-measured.json and the ledger.",
+  "groups": [
+    {
+      "title": "Resolutions",
+      "rows": [
+        {"name": "1080p out, 720p scene (Series S profile)", "status": "shipped", "how": "PLUTO_RES=720-1080 (default)", "proof": "scripts/test-presets.sh; every ledger run", "preset": "720-1080/title"},
+        {"name": "1080p out, 1080p scene", "status": "opt-in", "how": "PLUTO_RES=1080", "proof": "scripts/test-presets.sh", "preset": "1080/fsr-dlaa"},
+        {"name": "1440p out, 1080p scene", "status": "opt-in", "how": "PLUTO_RES=1080-1440", "proof": "scripts/test-presets.sh", "preset": "1080-1440/title"},
+        {"name": "1440p out, 1440p scene", "status": "opt-in", "how": "PLUTO_RES=1440", "proof": "scripts/test-presets.sh", "preset": "1440/title"},
+        {"name": "4K out (Series X profile)", "status": "opt-in", "how": "PLUTO_RES=4k", "proof": "scripts/test-presets.sh", "preset": "4k/fsr-performance"}
+      ]
+    },
+    {
+      "title": "Upscaling",
+      "rows": [
+        {"name": "NVIDIA DLSS (dlaa to ultra performance)", "status": "opt-in", "how": "PLUTO_UPSCALER=dlss-<mode>; Streamline fetched by setup.sh", "proof": "scripts/test-presets.sh; test-launcher.sh frame-generation check", "preset": "4k/dlss-quality"},
+        {"name": "DLSS frame generation", "status": "opt-in", "how": "PLUTO_FRAMEGEN=1 with DLSS; reported as shown FPS", "proof": "scripts/test-launcher.sh", "preset": ""},
+        {"name": "The title's own FidelityFX at any scale, any vendor", "status": "opt-in", "how": "PLUTO_UPSCALER=fsr-<mode>", "proof": "scripts/test-presets.sh", "preset": "4k/fsr-quality"}
+      ]
+    },
+    {
+      "title": "Graphics cards",
+      "rows": [
+        {"name": "NVIDIA (tuned on an RTX 5070 12 GB)", "status": "shipped", "how": "default", "proof": "every ledger run", "preset": ""},
+        {"name": "AMD (Mesa/RADV)", "status": "experimental", "how": "PLUTO_EXPERIMENTAL_AMD=1: card memory, fault watch and Mesa's shader cache handled; never run on an AMD card by us", "proof": "scripts/test-presets.sh (faked cards); Track E in GOALS.md", "preset": ""},
+        {"name": "Integrated GPU next to the real card ignored", "status": "shipped", "how": "an AMD card under 2 GB of memory never counts as the game's", "proof": "scripts/test-presets.sh; gui/tests", "preset": ""}
+      ]
+    },
+    {
+      "title": "Safety and support",
+      "rows": [
+        {"name": "Driver faults of the game found and named after each session", "status": "shipped", "how": "NVIDIA Xid / NVRM kernel lines matched to the game's own processes", "proof": "scripts/test-launcher.sh", "preset": ""},
+        {"name": "Card-memory guardrails for a card that does not spill to RAM", "status": "shipped", "how": "PLUTO_GPU_GUARDS (default on)", "proof": "scripts/test-launcher.sh", "preset": ""},
+        {"name": "Shaders prepared ahead, with progress, kept between runs", "status": "shipped", "how": "./play.sh --warm; the window's shader loader", "proof": "scripts/test-launcher.sh; gui/tests", "preset": ""},
+        {"name": "One-command health check, lower-spec advice included", "status": "shipped", "how": "./play.sh --doctor: RAM, swap, card memory, other GPU apps, spinning disks", "proof": "scripts/test-launcher.sh", "preset": ""},
+        {"name": "Every change gated: pass/fail written before the run", "status": "shipped", "how": "board/ intents and facts; pre-registered gates in docs/reviews", "proof": "scripts/board.py check", "preset": ""}
+      ]
+    },
+    {
+      "title": "Planned",
+      "rows": [
+        {"name": "Ray tracing that keeps rain and reflections right", "status": "planned", "how": "Track C in GOALS.md; opt-in only after its gate", "proof": "", "preset": ""},
+        {"name": "A shareable report of a player's own run", "status": "planned", "how": "./play.sh --report", "proof": "", "preset": ""}
+      ]
+    }
+  ]
+}

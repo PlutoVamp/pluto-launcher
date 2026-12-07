@@ -1,0 +1,44 @@
+From: ScarlettPort 77f518f (adapted for pluto-nvidia b90)
+Subject: gpu: drop only refreshed copies meeting written range (PLUTO_WRITTEN_RANGE=1, default-OFF)
+
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -8717,7 +8717,7 @@ impl HostList {
+                         copies += 1;
+                     }
+                     batch.fill();
+-                    batch.title_written();
++                    batch.title_written_at(dst, len);
+                     // Into a heap's records: the rounds asked for earlier
+                     // did not see it (`crate::heap_marks`).
+                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+@@ -8761,7 +8761,7 @@ impl HostList {
+                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                     batch.fill();
+                     if free {
+-                        batch.title_written();
++                        batch.title_written_at(p.dst, p.len);
+                     }
+                     let keep_snapshot = moved_fills.needs_snapshot(self, i);
+                     let (for_shadow, snapshot) = p.prepare(free, keep_snapshot);
+@@ -9561,6 +9561,20 @@ impl Batch {
+         self.ahead.clear();
+         self.textures.clear();
+     }
++
++    /// [`Batch::title_written`] for a step writing `[dst, dst + len)` of title
++    /// memory (`PLUTO_WRITTEN_RANGE=1`, default-OFF): drops only refreshed copies
++    /// whose span intersects `[dst, dst + len)`.
++    fn title_written_at(&mut self, dst: usize, len: usize) {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if !*ON.get_or_init(|| std::env::var_os("PLUTO_WRITTEN_RANGE").is_some_and(|v| v == "1")) {
++            return self.title_written();
++        }
++        self.flush();
++        let end = dst.saturating_add(len);
++        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
++        self.textures.clear();
++    }
+ 
+     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
+     /// submission beginning at each of `parts`.

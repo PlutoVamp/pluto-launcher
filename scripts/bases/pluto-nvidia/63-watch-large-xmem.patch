@@ -1,0 +1,251 @@
+# Patch 63 (2026-11-28, OpenCode): write-watch large XMemAllocDefault blocks.
+# Source: trustno1-coder's upstream PR #1038 by shreezzz, commits
+# 783242121aa5 ("perf(xmem): write-watch large XMemAllocDefault allocations")
+# and 7cd552bd6443 ("fix(xmem): apply address_range(0) bounds to
+# watched_reservation"). Hand-adapted to our base 9f8838b; upstream's tests
+# are not included (no compile/bench allowed while Claude holds the lock).
+# What it does: XMemAllocDefault blocks >= 1 MiB come from a MEM_RESERVE |
+# MEM_COMMIT | MEM_WRITE_WATCH reservation, so the kernel tells us which pages
+# were written and Shadow no longer copies the whole ~20 MiB 0x1412200 buffer
+# every frame. Explicit-address reservations try MEM_WRITE_WATCH too, with a
+# fallback to the title's placement. 7cd552bd's bounds fix is included so
+# 64-bit blocks stay out of the low 4 GiB and within the upper address bound.
+# Switch: PLUTO_WATCH_LARGE_XMEM=1, default OFF (upstream was ON by default;
+# flipped here for a clean A/B). With it unset, heap allocation and the old
+# header layout are unchanged except that the header is larger (new builds
+# recompile everything).
+# Coherency fix (not upstream yet): shreezzz flagged in PR #1038 that VA reuse
+# leaves stale JOURNAL/ahead answers (title_memory_allocated / _freed do not
+# bump the journal) and that DirectStorage writes to plain addresses can be
+# masked during ask_once. watch.rs's journal_forgot() clears journal/parts/
+# ahead entries in the range, takes a new asking number and ends `kept`, under
+# the same default-OFF switch. No public fix existed when this was drafted.
+--- a/crates/pluto-hle/src/modules/xmem.rs
++++ b/crates/pluto-hle/src/modules/xmem.rs
+@@ -132,32 +132,41 @@
+     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+     // Address requirements apply to reservations at an address of our choice.
+     let constrained = base.is_null();
++    // An explicit-address reservation can be watched too. Keep placeholders
++    // and explicit requests for write watching as the title asked.
++    let watch_placement = !constrained
++        && kind & MEM_RESERVE != 0
++        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH) == 0;
+     if constrained {
+         kind |= MEM_RESERVE;
+-        // The GPU side copies only the pages the title wrote since its last
+-        // copy (`pluto_gpu`, decision 0007); placeholders cannot be
+-        // watched (their physical-page views are copied whole).
+-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+-            kind |= MEM_WRITE_WATCH;
+-        }
++    }
++    // The GPU side copies only the pages the title wrote since its last
++    // copy (`pluto_gpu`, decision 0007); placeholders cannot be watched.
++    if watch_placement || constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
++        kind |= MEM_WRITE_WATCH;
+     }
+     // SAFETY: the title's own arguments, cleaned of console bits; the
+     // parameter points at `requirements`, which outlives the call.
+-    let at = unsafe {
++    let mut allocate = |kind| unsafe {
+         VirtualAlloc2(
+             GetCurrentProcess(),
+             base,
+             size,
+             kind,
+             protect,
+-            if constrained {
+-                &mut parameter
+-            } else {
+-                std::ptr::null_mut()
+-            },
++            if constrained { &mut parameter } else { std::ptr::null_mut() },
+             constrained.into(),
+         )
+     };
++    let mut at = allocate(kind);
++    if at.is_null() && watch_placement {
++        // Keep the title's placement usable if the host refuses to watch it.
++        kind &= !MEM_WRITE_WATCH;
++        at = allocate(kind);
++        if !at.is_null() {
++            tracing::warn!(size, at = format_args!("{at:p}"), "XMemVirtualAlloc placement taken unwatched");
++        }
++    }
+     if at.is_null() {
+         let error = std::io::Error::last_os_error();
+         if kind & MEM_COMMIT != 0 {
+@@ -267,16 +276,58 @@
+ // from 2), then the memory type, then bit 33: a 32-bit address.
+ const ALIGNMENT_SHIFT: u64 = 24;
+ const ALLOC_32BIT: u64 = 1 << 33;
+-/// Our block header: the block's size and alignment, just below the
+-/// pointer handed out.
+-const HEADER: usize = 2 * size_of::<usize>();
++/// The layout and the base to release, just below the pointer handed out.
++/// A null reservation marks a block from the host heap (patch 63).
++struct AllocHeader {
++    layout: Layout,
++    reservation: *mut c_void,
++}
++
++/// Round the header up so the prefix can also serve as a block alignment.
++const HEADER: usize = size_of::<AllocHeader>().next_power_of_two();
+ 
+ fn layout(size: usize, attributes: u64) -> Option<Layout> {
+-    // An alignment of at least 16 leaves room for the header.
+-    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
++    let align = (1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f)).max(HEADER);
+     Layout::from_size_align(size.checked_add(align)?, align).ok()
+ }
+ 
++/// `PLUTO_WATCH_LARGE_XMEM=1`: write-watch large `XMemAllocDefault`
++/// blocks instead of copying them whole every frame. Default OFF here.
++fn watch_large() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_WATCH_LARGE_XMEM").is_some_and(|v| v == "1"))
++}
++
++/// Reserves a large block so the kernel can report which pages were written.
++/// Uses `address_range(0)` (upstream fix 7cd552bd) so 64-bit allocations stay
++/// out of the low 4 GiB and within the 64-bit upper bound. The GPU rounds
++/// its write-watch queries out to 64 KiB boundaries.
++fn watched_reservation(layout: Layout) -> *mut c_void {
++    let large_align = layout.align() > PAGE;
++    let (lowest, highest) = address_range(0);
++    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
++        LowestStartingAddress: lowest as *mut c_void,
++        HighestEndingAddress: highest as *mut c_void,
++        Alignment: if large_align { layout.align() } else { 0 },
++    };
++    let mut parameter = MEM_EXTENDED_PARAMETER::default();
++    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
++    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
++    // SAFETY: the host chooses an address within `requirements`, which
++    // outlives the call via `parameter`.
++    unsafe {
++        VirtualAlloc2(
++            GetCurrentProcess(),
++            std::ptr::null_mut(),
++            layout.size().next_multiple_of(PAGE),
++            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
++            PAGE_READWRITE,
++            &mut parameter,
++            1,
++        )
++    }
++}
++
+ type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
+ type FreeRoutine = extern "system" fn(*mut c_void, u64);
+ 
+@@ -353,8 +404,18 @@
+     // console's; nothing seen builds ray-tracing structures in this memory
+     // (the title uses its GPU heap). Sub-allocate from a
+     // reservation below 2^40 if one does.
+-    // SAFETY: the layout has a non-zero size.
+-    let block = unsafe { alloc(layout) };
++    let reservation = if layout.size() >= MIB && watch_large() {
++        watched_reservation(layout)
++    } else {
++        std::ptr::null_mut()
++    };
++    let block = if reservation.is_null() {
++        // SAFETY: the layout has a non-zero size.
++        unsafe { alloc(layout) }
++    } else {
++        pluto_gpu::title_memory_allocated(reservation as usize, layout.size());
++        reservation.cast()
++    };
+     if block.is_null() {
+         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
+         return block.cast();
+@@ -363,9 +424,7 @@
+     // `size` bytes.
+     unsafe {
+         let user = block.add(layout.align());
+-        user.sub(HEADER)
+-            .cast::<[usize; 2]>()
+-            .write([layout.size(), layout.align()]);
++        user.sub(HEADER).cast::<AllocHeader>().write(AllocHeader { layout, reservation });
+         user.cast()
+     }
+ }
+@@ -383,11 +442,13 @@
+             return;
+         }
+         let user = address.cast::<u8>();
+-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+-        dealloc(
+-            user.sub(align),
+-            Layout::from_size_align_unchecked(size, align),
+-        );
++        let header = user.sub(HEADER).cast::<AllocHeader>().read();
++        if header.reservation.is_null() {
++            dealloc(user.sub(header.layout.align()), header.layout);
++        } else {
++            pluto_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
++            VirtualFree(header.reservation, 0, MEM_RELEASE);
++        }
+     }
+ }
+ 
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -164,6 +164,27 @@
+     waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+ }
+ 
++/// Patch 63: with large `XMemAllocDefault` blocks write-watched, a VA can be
++/// handed out again with zero-filled pages and clean kernel dirty bits, while
++/// the journal still holds notes from the previous tenant. Forget those
++/// answers and end any standing submission asking, so the next asking finds
++/// the new writes (shreezzz, upstream PR #1038). Gated by the
++/// same default-OFF switch as xmem.rs; no effect when it is unset.
++fn journal_forgot(at: usize, len: usize) {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*ON.get_or_init(|| std::env::var_os("PLUTO_WATCH_LARGE_XMEM").is_some_and(|v| v == "1")) {
++        return;
++    }
++    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
++    let mut j = journal_mut();
++    j.written.retain(|&page, _| page < first || page >= last);
++    j.parts.retain(|&page, _| page < first || page >= last);
++    j.ahead.retain(|&(a, b)| b <= first || a >= last);
++    // Answers from before the reuse are older than any new asking.
++    j.ahead_asked = next_asking();
++    j.kept = false;
++}
++
+ /// Since the last line: waits and nanoseconds of waiting, of all threads, for
+ /// the ranges held ([`ASKING`]), the journal to read it, the journal to note
+ /// in it, and the guards (faults of the title's among them).
+@@ -1417,6 +1438,7 @@
+ /// The runtime gave the title memory at `[at, at + len)`, allocated or
+ /// committed: what was known of holes there is asked again.
+ pub fn title_memory_allocated(at: usize, len: usize) {
++    journal_forgot(at, len);
+     forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+     if len == 0 || !known_holes() {
+         return;
+@@ -2625,6 +2647,11 @@
+     if len == 0 {
+         return;
+     }
++    // A DirectStorage write to plain title memory is not seen by the write
++    // watch: forget old journal answers for the range before it is counted.
++    if !pages {
++        journal_forgot(at, len);
++    }
+     let mode = page_writes();
+     let end = at.saturating_add(len);
+     if pages {
+@@ -3030,6 +3057,7 @@
+ /// was noted of its blocks (guarded, clean, absent) would be taken for true
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
++    journal_forgot(at, if len == 0 { usize::MAX - at } else { len });
+     placeholders_freed(at, len);
+     crate::shadow::write_combined_freed(at, len);
+     let mut g = guards();

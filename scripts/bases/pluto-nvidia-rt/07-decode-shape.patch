@@ -1,0 +1,184 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -117,6 +117,13 @@
+ /// Pages a report window asks the OS about, at most: one ask can take
+ /// milliseconds inside a large title block (texture.rs, round 6).
+ const OS_ASKS: u64 = 64;
++/// The low 16 page bits name one 64 KiB page inside a 4 GiB block:
++/// that many of them, what the decode-shape line of a report counts
++/// copy-holding pages by.
++const SLOTS: usize = 1 << 16;
++/// 4 GiB blocks the directory covers: a page's address bits 32-39,
++/// page >> 16.
++const BLOCKS: usize = MEMORY_PAGES as usize >> 16;
+ /// Where the title's own globals keep its pager's two address windows:
+ /// the base it maps a fixed size of memory at (the cpu window), the
+ /// size, and the base it hands the GPU the same bytes at (the gpu
+@@ -274,6 +281,14 @@
+     /// Pages a structure build named by an instance address in upload
+     /// memory, since the last report, at most [`KEPT`] of them.
+     named_upload: std::collections::HashSet<u64>,
++    /// The pages this window's OS sample asked about, in the order they
++    /// came (at most [`OS_ASKS`]: the sample [`possible`] already
++    /// takes, not a second one). The decode-shape line of a report
++    /// measures them; cleared with the ledger each report.
++    sampled: Vec<u64>,
++    /// Copy-holding pages by low 16 page bits, [`SLOTS`] of them: filled
++    /// once a report for that line, allocated once and reused.
++    slot_counts: Vec<u64>,
+     stats: Stats,
+     #[cfg(feature = "diagnostics")]
+     dump: dump::Dump,
+@@ -394,6 +409,8 @@
+             given_back: Default::default(),
+             named_written: Default::default(),
+             named_upload: Default::default(),
++            sampled: Vec::new(),
++            slot_counts: vec![0; SLOTS],
+             stats: Stats::default(),
+             #[cfg(feature = "diagnostics")]
+             dump: Default::default(),
+@@ -450,6 +467,10 @@
+             // A sample: pages new to this window's ledger, at most OS_ASKS.
+             if !self.turned.contains_key(&page) && self.stats.os_asked < OS_ASKS {
+                 self.stats.os_asked += 1;
++                // The page the sample asked about, kept in the order it
++                // came for the decode-shape line of a report: the cap
++                // above caps this too, at most OS_ASKS pages a window.
++                self.sampled.push(page);
+                 let mut reserved = false;
+                 match crate::texture::os_state(at as *const u8) {
+                     crate::texture::OsState::Free => self.stats.os_free += 1,
+@@ -1136,10 +1157,131 @@
+             named_pages,
+             s.named_unkept
+         );
++        // The decode shape of the pages the sample asked about: a wrong
++        // decode of a good address (a node pointer read with the wrong
++        // base, scale or packing) would put a turned-down page at the
++        // low 16 page bits, or a binary shift away, of a page a copy
++        // holds in another 4 GiB block; the control page (the same
++        // block, the low bits moved by 0x2A5 and wrapped) shows what
++        // chance alone does. Off the frame path: the directory, 2^21
++        // pages of two dwords each (16 MiB), is read once a report.
++        if !self.sampled.is_empty() {
++            self.slot_counts.fill(0);
++            let mut copy_blocks = [0u64; BLOCKS];
++            for page in 0..u64::from(MEMORY_PAGES) {
++                if self.copy_of(page).is_some() {
++                    // page & 0xFFFF is under SLOTS and page >> 16 under
++                    // BLOCKS: both casts lose nothing.
++                    self.slot_counts[(page & 0xFFFF) as usize] += 1;
++                    copy_blocks[(page >> 16) as usize] += 1;
++                }
++            }
++            // Of the sample: the pages that hold no copy, so a page the
++            // low bits test finds is in another 4 GiB block for sure —
++            // one served before or later in the window would make the
++            // test say yes for nothing, and is left out of every measure
++            // below.
++            let (asked, hits, control_hits, shifts, control_shifts) = {
++                let (mut asked, mut hits, mut control_hits) = (0u64, 0u64, 0u64);
++                let (mut shifts, mut control_shifts) = ([0u64; 8], [0u64; 8]);
++                for &page in &self.sampled {
++                    if self.copy_of(page).is_some() {
++                        continue;
++                    }
++                    asked += 1;
++                    // The control page: the same 4 GiB block, the low 16
++                    // page bits moved by 0x2A5, wrapped inside the block.
++                    let control = (page & !0xFFFF) | ((page + 0x2A5) & 0xFFFF);
++                    // The low 16 bits are the index: under SLOTS, so the
++                    // cast loses nothing.
++                    hits += u64::from(self.slot_counts[(page & 0xFFFF) as usize] > 0);
++                    control_hits += u64::from(self.slot_counts[(control & 0xFFFF) as usize] > 0);
++                    for k in 1u64..=8 {
++                        // A page k binary places away holds a copy: >>k is
++                        // a page of the directory already, <<k only when it
++                        // is one still (a sampled page is under 2^21 and
++                        // k <= 8, so the shift stays far inside u64).
++                        // k as usize is 1..=8: nothing lost.
++                        let holds = |p: u64| -> bool {
++                            self.copy_of(p >> k).is_some()
++                                || (p << k < u64::from(MEMORY_PAGES)
++                                    && self.copy_of(p << k).is_some())
++                        };
++                        shifts[k as usize - 1] += u64::from(holds(page));
++                        control_shifts[k as usize - 1] += u64::from(holds(control));
++                    }
++                }
++                (asked, hits, control_hits, shifts, control_shifts)
++            };
++            // The shift with the largest lift over its control, ties to
++            // the smaller k; the shares are of the same asked pages, so
++            // their counts would order them the same way.
++            let (best_k, best_shift, best_control) = {
++                let share = |n: u64| -> f64 { 100.0 * n as f64 / asked.max(1) as f64 };
++                let (mut best_k, mut lift) =
++                    (1usize, share(shifts[0]) - share(control_shifts[0]));
++                for k in 2..=8usize {
++                    let here = share(shifts[k - 1]) - share(control_shifts[k - 1]);
++                    if here > lift {
++                        lift = here;
++                        best_k = k;
++                    }
++                }
++                (best_k, share(shifts[best_k - 1]), share(control_shifts[best_k - 1]))
++            };
++            // Where the asked pages sit, against where the copies sit:
++            // a count per 4 GiB block, of the whole sample for the first.
++            let mut sample_blocks = [0u64; BLOCKS];
++            for &page in &self.sampled {
++                // page >> 16 is under BLOCKS: nothing lost.
++                sample_blocks[(page >> 16) as usize] += 1;
++            }
++            tracing::info!(
++                "decode shape: the window asked the OS about {} pages turned down, {} of them hold no copy; of those, \
++                 the low 16 page bits (the 64 KiB page inside a 4 GiB block) held by a copy in another 4 GiB block: {:.0} %, \
++                 a control page: {:.0} %; a page k binary places away (>>k, or <<k inside the directory) holding a copy: \
++                 the best k is {}, {:.0} %, a control page: {:.0} %; the 4 GiB blocks (address bits 32-39) with the most \
++                 sampled pages: {}, with the most copy-holding pages: {}",
++                self.sampled.len(),
++                asked,
++                100.0 * hits as f64 / asked.max(1) as f64,
++                100.0 * control_hits as f64 / asked.max(1) as f64,
++                best_k,
++                best_shift,
++                best_control,
++                top_blocks(&sample_blocks),
++                top_blocks(&copy_blocks)
++            );
++            self.sampled.clear();
++        }
+         self.stats.from = Some((now, self.frame));
+     }
+ }
+ 
++/// The four 4 GiB blocks with the most pages, of a count per block, as
++/// `block:pages` (the block in hex: a page's address bits 32-39), the
++/// highest count first, ties to the lower block, `none` when no block
++/// has a page.
++fn top_blocks(counts: &[u64; BLOCKS]) -> String {
++    let mut blocks: Vec<(u64, u64)> = counts
++        .iter()
++        .enumerate()
++        .filter(|&(_, &count)| count > 0)
++        // The block is at most BLOCKS: the cast loses nothing.
++        .map(|(b, &count)| (b as u64, count))
++        .collect();
++    blocks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++    if blocks.is_empty() {
++        return "none".into();
++    }
++    blocks.truncate(4);
++    blocks
++        .iter()
++        .map(|&(b, c)| format!("{b:#x}:{c}"))
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
+ /// A list with this key ([`HostList::used`]) asks the builder for sizes.
+ const SIZES: usize = usize::MAX - (9 << 33);
+ 

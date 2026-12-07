@@ -1,0 +1,236 @@
+# Patch 65 (2026-11-28, OpenCode): wide-copy mapped reads and descriptor pages.
+# Source: naixue2233's upstream commit 2892ad207c197c5d4cc586981f3f6bf7bfdcc588
+# ("processor side: the copies a submission makes, and the pages it looks at,
+# on more than one thread"), hand-adapted to our base 9f8838b + 01-51,52,53,
+# 56,57,59,61,63. Upstream's tests are not included (no compile/bench while
+# Claude holds .agent-lock).
+# What it does: (1) host::copy_mapped cuts a copy of at least 4 MiB into
+# disjoint 2 MiB pieces read by the kept threads of shadow::wide at once;
+# a piece that fails fails the whole copy and falls through to the old slow
+# path. (2) descriptor::sync_heaps runs its journal-named page reads and
+# compares on the same kept pool, with the existing one-HostHeap-lock round
+# held by the caller and one result slot per page group, so page order does
+# not matter. (3) shadow marks a job while it runs so neither path re-enters
+# the pool from inside one of its own jobs.
+# Switch: PLUTO_WIDE_COPY=1, default OFF (only the literal "1" enables it;
+# upstream had both paths on by default with the pool). With it unset the
+# old read/sync path is unchanged, byte for byte, and wide() runs exactly
+# the jobs it ran before. PLUTO_WIDE_THREADS=1 also skips both new paths.
+# Adaptations to our stack: our copy_mapped keeps its title-destination,
+# soft-view, lazy-mapping and sparse fallback (read_wide calls our read(),
+# not a plain ReadProcessMemory); our sync_heaps already walks the journal
+# into `parts` first and already has SyncPart slots plus one copied_begin()
+# lock per round, so the upstream Look/gate work maps onto that closure and
+# needs no new HostHeap API. No shader change, no re-warm.
+--- a/crates/pluto-gpu/src/descriptor.rs
++++ b/crates/pluto-gpu/src/descriptor.rs
+@@ -493,7 +493,15 @@
+         let samplers = heap.samplers();
+         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
+         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+-        crate::land::each_view(true, found.len(), &|n| {
++        // The same work on whichever pool the switch asks for. `copied` is
++        // held by this thread for the whole round, so one page's records are
++        // compared under one host heap lock however many threads look at
++        // them; each writes its own `found[n]`, so the order in which the
++        // pages are looked at does not matter. Upstream 2892ad207c collected
++        // the journal's pages first and ran them on the wide pool with a
++        // gate around the mirror; here the journal is walked into `parts`
++        // first and the whole page part is one closure.
++        let look = |n: usize| {
+             let mut out = SyncPart::default();
+             let mut page_bytes: Vec<u8> = Vec::new();
+             let mut changed: Vec<u32> = Vec::new();
+@@ -591,7 +599,16 @@
+                 }
+             }
+             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+-        });
++        };
++        if crate::shadow::wide_copy_on()
++            && crate::shadow::wide_available()
++            && !crate::shadow::in_wide_job()
++            && found.len() >= 2
++        {
++            crate::shadow::wide_each_scoped(found.len(), &look);
++        } else {
++            crate::land::each_view(true, found.len(), &look);
++        }
+         drop(copied);
+         for part in found {
+             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -9251,9 +9251,21 @@
+     #[cfg(feature = "diagnostics")]
+     let moved = std::time::Instant::now();
+     let since = crate::watch::changes();
++    // A copy this long has nothing to do with any other. When the new switch
++    // asks for it (`PLUTO_WIDE_COPY=1`), its 2 MiB pieces are read by the
++    // kept threads at once, each into its own part of the destination. A
++    // piece that fails fails the whole copy, which then takes the slow path
++    // below, as before. A job already on a kept thread reads on its own
++    // thread: asking the pool from inside one would wait on itself.
++    let wide = crate::shadow::wide_copy_on()
++        && !title_dst
++        && len >= WIDE_READ_MIN
++        && crate::shadow::wide_available()
++        && !crate::shadow::in_wide_job();
+     // (A title destination that is away only while the runtime changes a
+     // mapping beside it is written when that is done.)
+-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
++    let whole = (if wide { read_wide(src, dst, len) } else { read(src, dst, len) })
++        || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+     if whole {
+@@ -9367,6 +9379,44 @@
+     read(src, dst.as_mut_ptr(), dst.len())
+ }
+ 
++/// A copy this many bytes or longer is read by several threads at once when
++/// `PLUTO_WIDE_COPY=1` ([`read_wide`]). Below it the hand-over costs what
++/// it saves: at 2 MiB the copy is one piece and no thread but this one has
++/// it (upstream measured 0.17 ms one thread against 0.19 ms through the
++/// pool). 4 MiB is two pieces, the smallest that is worth the wake.
++const WIDE_READ_MIN: usize = 4 << 20;
++
++/// One piece of a [`read_wide`] copy.
++const WIDE_READ_CHUNK: usize = 2 << 20;
++
++/// [`read`] of a long range, its bytes read by the kept threads of
++/// [`crate::shadow::wide`] at once (`PLUTO_WIDE_COPY=1`). False if any
++/// piece was not readable: the caller then takes the slow path it took
++/// before, over the bytes the pieces already wrote.
++///
++/// The pieces are disjoint parts of one destination, and the kernel's read
++/// of them shares nothing; `read` also handles soft views and lazy mappings
++/// of each piece as it did of the whole.
++fn read_wide(src: *const u8, dst: *mut u8, len: usize) -> bool {
++    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++    let (src, dst) = (src as usize, dst as usize);
++    let whole = std::sync::Arc::new(AtomicBool::new(true));
++    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(len.div_ceil(WIDE_READ_CHUNK));
++    for at in (0..len).step_by(WIDE_READ_CHUNK) {
++        let n = WIDE_READ_CHUNK.min(len - at);
++        let whole = whole.clone();
++        jobs.push(Box::new(move || {
++            // SAFETY: a piece of the caller's range, which it vouches for.
++            let (src, dst) = unsafe { ((src as *const u8).add(at), (dst as *mut u8).add(at)) };
++            if !read(src, dst, n) {
++                whole.store(false, Relaxed);
++            }
++        }));
++    }
++    crate::shadow::wide_run(jobs);
++    whole.load(Relaxed)
++}
++
+ /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
+ /// zeros for the rest; returns how many bytes were there. Safe while the
+ /// runtime remaps title memory (the kernel, or a copy that takes the fault,
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -1854,6 +1854,19 @@
+     *ON.get_or_init(|| std::env::var_os("PLUTO_WIDE_BACK").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether the processor-side copies of a submission, and the pages its
++/// descriptor pass looks at, are spread over the kept threads of [`wide`]
++/// (`PLUTO_WIDE_COPY=1`; off by default, only the literal `1` enables it).
++///
++/// Ported from naixue2233's upstream 2892ad207c, where both were on
++/// by default alongside the wide pool. Here they are a separate A/B switch:
++/// with it unset the copies and the page pass take the threads they took
++/// before, and [`wide`] runs exactly the jobs it ran before.
++pub(crate) fn wide_copy_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_WIDE_COPY").is_some_and(|v| v == "1"))
++}
++
+ type Job = Box<dyn FnOnce() + Send>;
+ 
+ /// Threads kept for [`wide`]: what they are to do, and the word that there
+@@ -2045,7 +2058,7 @@
+ fn wide(jobs: Vec<Job>) {
+     if jobs.len() < 2 {
+         for job in jobs {
+-            job();
++            in_wide(job);
+         }
+         return;
+     }
+@@ -2064,7 +2077,7 @@
+             let left = left.clone();
+             workers.there.fetch_add(1, Ordering::AcqRel);
+             queue.push_back(Box::new(move || {
+-                job();
++                in_wide(job);
+                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                 *n -= 1;
+                 if *n == 0 {
+@@ -2101,6 +2114,41 @@
+     wide(jobs);
+ }
+ 
++/// Whether [`wide`] has a kept thread to give work to besides this one
++/// (`PLUTO_WIDE_THREADS=1` leaves none). Both new parallel paths skip the
++/// wide pool when it does not.
++pub(crate) fn wide_available() -> bool {
++    wide_threads() > 1
++}
++
++/// Whether this thread is running a job of [`wide`] now.
++///
++/// A job that hands its bytes to [`wide`] again (a copy of a submission
++/// refresh, cut into pieces by `crate::host::copy_mapped`, or the pages of a
++/// descriptor sync started from one) would wait on the threads it is one
++/// of: that work stays on this thread instead.
++pub(crate) fn in_wide_job() -> bool {
++    IN_WIDE.with(|n| n.get() > 0)
++}
++
++thread_local! {
++    /// How many [`wide`] jobs this thread is inside of.
++    static IN_WIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++/// Runs one job of [`wide`], marked as such for [`in_wide_job`].
++fn in_wide(job: Job) {
++    struct Unmark;
++    impl Drop for Unmark {
++        fn drop(&mut self) {
++            IN_WIDE.with(|n| n.set(n.get().saturating_sub(1)));
++        }
++    }
++    IN_WIDE.with(|n| n.set(n.get() + 1));
++    let _unmark = Unmark;
++    job();
++}
++
+ /// Calls `work` with every number under `n`, on the kept threads and on
+ /// this one, the next number to whichever is free: for thousands of small
+ /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+@@ -2125,6 +2173,22 @@
+     wide(jobs);
+ }
+ 
++/// [`wide_each`] for a closure that borrows its caller's stack (the page
++/// pass of [`crate::descriptor::sync_heaps`] holds a host heap's lock and
++/// reads a `Vec` of pages the closure shares).
++///
++/// # Safety of the borrow
++/// [`wide_each`] hands out jobs through [`wide`], which waits for every job
++/// it queued before it returns; a worker drops a job once it ran it and the
++/// pool keeps none after. The borrowed data therefore outlives every use
++/// below, and no reference escapes this call.
++pub(crate) fn wide_each_scoped(n: usize, work: &(dyn Fn(usize) + Sync)) {
++    // SAFETY: as documented above: `wide_each` joins all of its jobs before
++    // returning, so the extended reference is used only while `work` lives.
++    let work: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(work) };
++    wide_each(n, move |i| work(i));
++}
++
+ /// `PLUTO_REFRESH_PROBE_US=<us>` (1..5000; unset/0: off, as before), from
+ /// Kemerd's upstream d47ba06 (`host/lean.rs::spread`): a small flush of
+ /// refreshes is worked on the calling (submitting) thread alone until the

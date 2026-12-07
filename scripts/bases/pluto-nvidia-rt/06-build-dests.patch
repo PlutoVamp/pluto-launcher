@@ -1,0 +1,186 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -205,6 +205,25 @@
+     }
+ }
+ 
++/// What a structure build named a page as: the destination it was told
++/// to write ([`Named::Written`]), or the structure address an instance
++/// in upload memory carries ([`Named::Upload`]). The pages `possible`
++/// turns down inside the title's reservations may be the destinations
++/// its own builds write — GPU-only memory it reserved and never
++/// committed, which `possible` can never accept — rather than
++/// addresses the walk computes: each one is recorded before `map` is
++/// asked for it, so a page a build names and `possible` turns down
++/// still counts as named.
++#[derive(Clone, Copy)]
++enum Named {
++    /// A written destination: the make-ready asks `map` for `at`
++    /// through [`BUILT`] pages of it.
++    Written,
++    /// An instance address in upload memory: the page the structure's
++    /// address lies on.
++    Upload,
++}
++
+ struct Memory {
+     /// The CPU's entries (number, offset), and the copy shaders read.
+     directory: (*mut u32, Arc<Shadow>),
+@@ -248,6 +267,13 @@
+     /// Pages that were held once and given back: one of them turned down
+     /// later was served before (a stale arena, perhaps).
+     given_back: std::collections::HashSet<u64>,
++    /// Pages a structure build named as its written destination, since
++    /// the last report, at most [`KEPT`] of them; the rest are only
++    /// counted ([`Memory::named`]).
++    named_written: std::collections::HashSet<u64>,
++    /// Pages a structure build named by an instance address in upload
++    /// memory, since the last report, at most [`KEPT`] of them.
++    named_upload: std::collections::HashSet<u64>,
+     stats: Stats,
+     #[cfg(feature = "diagnostics")]
+     dump: dump::Dump,
+@@ -295,6 +321,13 @@
+     /// Of those: our books name the cpu-window page (a page we hold, or
+     /// one inside a title buffer).
+     translated_known: u64,
++    /// Pages a build named past the [`KEPT`] places of a set: a written
++    /// destination or an instance address.
++    named_unkept: u64,
++    /// Pages named as both a written destination and an instance
++    /// address: the two sets together name the sum of their lengths
++    /// less this.
++    named_both: u64,
+     back: u64,
+     /// Pages looked at, bytes that changed, packed structures sent.
+     looked: u64,
+@@ -359,6 +392,8 @@
+             refused: Default::default(),
+             turned: HashMap::new(),
+             given_back: Default::default(),
++            named_written: Default::default(),
++            named_upload: Default::default(),
+             stats: Stats::default(),
+             #[cfg(feature = "diagnostics")]
+             dump: Default::default(),
+@@ -483,6 +518,29 @@
+         }
+     }
+ 
++    /// A structure build named `page` as `kind`, before `map` was asked
++    /// for it: kept at most [`KEPT`] places of the set of that kind,
++    /// like the turned-down ledger; past that only counted. A page
++    /// already kept is skipped — the title names the same pages list
++    /// after list. Nothing is served, refused or mapped on it.
++    fn named(&mut self, kind: Named, page: u64) {
++        let (set, other) = match kind {
++            Named::Written => (&mut self.named_written, &self.named_upload),
++            Named::Upload => (&mut self.named_upload, &self.named_written),
++        };
++        if set.contains(&page) {
++            return;
++        }
++        if set.len() >= KEPT {
++            self.stats.named_unkept += 1;
++            return;
++        }
++        if other.contains(&page) {
++            self.stats.named_both += 1;
++        }
++        set.insert(page);
++    }
++
+     /// Gives a copy a number, if one is left.
+     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
+         let key = Arc::as_ptr(&shadow) as usize;
+@@ -919,9 +977,15 @@
+         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+         let mut seen = std::collections::HashSet::new();
+         for &word in words {
+-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
+-                let page = word / PAGE;
+-                self.bring(page, page + 1);
++            let page = word / PAGE;
++            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(page) {
++                // The page an instance names, recorded before `map` is
++                // asked for it ([`Memory::named`]; nothing is served
++                // on it).
++                self.named(Named::Upload, page);
++                if self.map(page) {
++                    self.bring(page, page + 1);
++                }
+             }
+         }
+     }
+@@ -974,7 +1038,27 @@
+             }
+             (self.turned.len() as u64, served, soon, often)
+         };
++        // What the builds named the pages the ledger kept as, for the
++        // shares the line ends with: of the distinct pages turned down
++        // this window, not of the pages named (a page a build names
++        // that is never turned down does not count).
++        let (named_dest, named_inst, named_either) = {
++            let (mut dest, mut inst, mut either) = (0u64, 0u64, 0u64);
++            for &page in self.turned.keys() {
++                let (written, upload) =
++                    (self.named_written.contains(&page), self.named_upload.contains(&page));
++                dest += u64::from(written);
++                inst += u64::from(upload);
++                either += u64::from(written || upload);
++            }
++            (dest, inst, either)
++        };
++        // The distinct pages the two sets name, kept or not: the sum of
++        // their lengths less the pages named as both.
++        let named_pages = (self.named_written.len() + self.named_upload.len()) as u64 - s.named_both;
+         self.turned.clear();
++        self.named_written.clear();
++        self.named_upload.clear();
+         // The title's windows, once a report: where it maps the memory,
+         // where it hands the GPU the same addresses, and what the OS
+         // says of each base — the cpu one mapped (committed, then), the
+@@ -1005,7 +1089,9 @@
+              the {} distinct pages turned down since the last line ({} not kept: a table was full): {:.0} % served before, {:.0} % served within 8 frames, \
+              {:.0} % turned down in at least half the frames, and {:.0} % of the pages that had no copy outside the directory; \
+              of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know; \
+-             GPU window {}: {:.0} % of the pages turned down inside it; of those reserved, translated {:.0} % committed, {:.0} % watched, {:.0} % known",
++             GPU window {}: {:.0} % of the pages turned down inside it; of those reserved, translated {:.0} % committed, {:.0} % watched, {:.0} % known; \
++             of the pages turned down, named by a build: {:.0} % as a written destination, {:.0} % as an instance address, {:.0} % by either \
++             ({} pages named, {} not kept: a table was full)",
+             self.pages.len(),
+             (self.pages.len() as u64 * PAGE) >> 20,
+             self.arenas.len(),
+@@ -1043,7 +1129,12 @@
+             100.0 * s.inside as f64 / s.unknown.max(1) as f64,
+             100.0 * s.translated_committed as f64 / s.inside_reserved.max(1) as f64,
+             100.0 * s.translated_watched as f64 / s.inside_reserved.max(1) as f64,
+-            100.0 * s.translated_known as f64 / s.inside_reserved.max(1) as f64
++            100.0 * s.translated_known as f64 / s.inside_reserved.max(1) as f64,
++            100.0 * named_dest as f64 / distinct.max(1) as f64,
++            100.0 * named_inst as f64 / distinct.max(1) as f64,
++            100.0 * named_either as f64 / distinct.max(1) as f64,
++            named_pages,
++            s.named_unkept
+         );
+         self.stats.from = Some((now, self.frame));
+     }
+@@ -1393,6 +1484,17 @@
+             m.bring_up(list);
+         }
+         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
++            // The pages this build's make-ready asks `map` for — its
++            // written destination, `at` through [`BUILT`], 65 pages at
++            // most — named before the first ask, whether the make-ready
++            // gets that far: it stops at the first page that is not the
++            // title's, and a destination inside a small title buffer
++            // asks for its own page only. (The add saturates: `at` is a
++            // title address here, and no logging should panic on one
++            // that is not.)
++            for page in at / PAGE..=at.saturating_add(BUILT - 1) / PAGE {
++                m.named(Named::Written, page);
++            }
+             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+                 && len <= BACK
+                 && use_ == (Use::Builds { back: true })

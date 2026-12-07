@@ -1,0 +1,101 @@
+diff -ruN before/crates/pluto-gpu/src/lib.rs after/crates/pluto-gpu/src/lib.rs
+--- before/crates/pluto-gpu/src/lib.rs	2026-12-07 06:15:44.408785486 -0800
++++ after/crates/pluto-gpu/src/lib.rs	2026-12-07 06:16:25.621222518 -0800
+@@ -123,7 +123,7 @@
+ /// for other crates to count addresses against: the host-structures
+ /// builder hook in `pluto-hle`.
+ #[cfg(windows)]
+-pub use memory::{PagerWindows, pager_windows};
++pub use memory::{PagerWindows, pager_windows, title_range_holds};
+ 
+ /// Whether `switch` is on now, if it is one of those `PLUTO_AB` turns on and
+ /// off while the title runs (`ab`).
+diff -ruN before/crates/pluto-gpu/src/memory.rs after/crates/pluto-gpu/src/memory.rs
+--- before/crates/pluto-gpu/src/memory.rs	2026-12-07 06:15:44.408754966 -0800
++++ after/crates/pluto-gpu/src/memory.rs	2026-12-07 06:16:25.621064907 -0800
+@@ -1846,6 +1846,27 @@
+ /// nothing is ever read of a page behind them. Nothing is served on
+ /// what they say, either: they are only printed, and the pages turned
+ /// down are counted against them.
++/// Whether `at` lies in a title range the runtime can name without making
++/// anything: one of the pager windows, a title buffer the shadow table
++/// holds, or a 64 KiB page it already has a copy of. Read-only; for the
++/// structure-builder hook's census (I-0057 S1a), nothing is made or
++/// changed.
++pub fn title_range_holds(at: usize) -> bool {
++    if pager_windows().is_some_and(|w| w.cpu_has(at) || w.gpu_has(at)) {
++        return true;
++    }
++    if crate::shadow::extent(at as u64).is_some() {
++        return true;
++    }
++    let page = at as u64 / PAGE;
++    MEMORY
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .and_then(|m| m.copy_of(page))
++        .is_some()
++}
++
+ pub fn pager_windows() -> Option<PagerWindows> {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+     static FOUND: std::sync::OnceLock<PagerWindows> = std::sync::OnceLock::new();
+diff -ruN before/crates/pluto-gpu/src/shadow.rs after/crates/pluto-gpu/src/shadow.rs
+--- before/crates/pluto-gpu/src/shadow.rs	2026-12-07 06:15:44.408872907 -0800
++++ after/crates/pluto-gpu/src/shadow.rs	2026-12-07 06:16:25.621592121 -0800
+@@ -6414,8 +6414,8 @@
+ }
+ 
+ /// The title buffer holding `address`, as (start, length), without making
+-/// its copy (diagnostics: which buffer a dropped program's root view names).
+-#[cfg(feature = "diagnostics")]
++/// its copy (which buffer a dropped program's root view names, and the RT
++/// builder hook's range census).
+ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
+     buffers()
+         .range(..=(address, usize::MAX))
+diff -ruN before/crates/pluto-hle/src/modules/host_as.rs after/crates/pluto-hle/src/modules/host_as.rs
+--- before/crates/pluto-hle/src/modules/host_as.rs	2026-12-07 06:15:44.409305480 -0800
++++ after/crates/pluto-hle/src/modules/host_as.rs	2026-12-07 06:16:25.622096905 -0800
+@@ -274,8 +274,8 @@
+ /// geometry description it names through `geometry` (the k-th, `None`
+ /// where it cannot be read). A top-level build's instances are counted
+ /// from the description alone; the instance descriptions are not read.
+-/// `in_window` tells whether an address lies inside one of the title's
+-/// memory windows (`None`: not known yet). Nothing is served, refused or
++/// `in_window` tells whether an address lies inside a title range the
++/// runtime holds (`None`: not known yet). Nothing is served, refused or
+ /// altered on any of it.
+ fn note_build(
+     sums: &mut Sums,
+@@ -430,7 +430,7 @@
+         "host structures: per second {:.1} top-level builds naming {:.0} instances, {:.1} bottom-level \
+          ({:.0} updates) naming {:.0} geometries, {:.0} boxes, {:.0} triangles, {:.1} implied MB; \
+          calls: build {:.1}, batched {:.1}, copy {:.1}, rehydrate {:.1}; \
+-         of {} geometries judged, {:.0} % name addresses the title's windows hold \
++         of {} geometries judged, {:.0} % name ranges the runtime holds \
+          (vertex {:.0} %, index {:.0} % of the {} indexed), {} not judged while the windows were unknown; \
+          doubts: kind {}, layout {}, count {}, list {}, null geometry {}, geometry kind {}, \
+          index format {}, stride {}, batch count {}",
+@@ -736,14 +736,12 @@
+                     s.doubt_batch += 1;
+                 }
+             } else if count <= super::DECODE_CAP {
+-                // The title's windows, for the addresses the geometries
+-                // name (`pluto_gpu`'s own read of its globals; `None`
+-                // until it has found them, so no address is judged).
+-                let windows = pluto_gpu::pager_windows();
+-                let judge = windows
+-                    .map(|w| move |address: u64| w.cpu_has(address as usize) || w.gpu_has(address as usize));
+-                let judge: Option<&dyn Fn(u64) -> bool> =
+-                    judge.as_ref().map(|f| f as &dyn Fn(u64) -> bool);
++                // The title ranges the runtime can name, for the addresses
++                // the geometries name: a pager window, a title buffer the
++                // shadow table holds, or a page it has a copy of
++                // (`pluto_gpu::title_range_holds`, read-only).
++                let judge = move |address: u64| pluto_gpu::title_range_holds(address as usize);
++                let judge: Option<&dyn Fn(u64) -> bool> = Some(&judge);
+                 for k in 0..count as usize {
+                     // SAFETY: the call's own callee reads the same
+                     // elements; the first 48 bytes of each are the build

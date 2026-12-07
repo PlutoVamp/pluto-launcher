@@ -1,0 +1,204 @@
+diff --git a/crates/pluto-gpu/src/cgroup.rs b/crates/pluto-gpu/src/cgroup.rs
+new file mode 100644
+index 0000000..8acc732
+--- /dev/null
++++ b/crates/pluto-gpu/src/cgroup.rs
+@@ -0,0 +1,132 @@
++//! The process's cgroup v2 memory limit, read from inside the Windows process.
++//!
++//! Wine maps its `Z:` drive to the Unix root, so `/proc/self/cgroup` and
++//! `/sys/fs/cgroup/.../memory.max` are reachable as `Z:\proc\self\cgroup` and
++//! `Z:\sys\fs\cgroup\...`. A 16 GiB cgroup under a 32 GiB host otherwise looks
++//! like a machine with 32 GiB free: `GlobalMemoryStatusEx` reports the host,
++//! and `residency` never sees the pressure the cgroup enforces.
++//!
++//! `PLUTO_CGROUP_PRESSURE=1` (default OFF) lets [`crate::residency`] use this.
++//! A cgroup without a limit (`memory.max` is `max`) leaves the host path as it
++//! was.
++
++use std::sync::OnceLock;
++
++const CGROUP_ROOT: &str = "/sys/fs/cgroup";
++
++/// The cgroup's memory use and limit, in bytes.
++pub(crate) struct Sample {
++    pub(crate) current: u64,
++    pub(crate) cap: u64,
++    pub(crate) swap: u64,
++}
++
++/// `PLUTO_CGROUP_PRESSURE=1`: read the cgroup limit (default OFF).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("PLUTO_CGROUP_PRESSURE").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The path of the cgroup v2 line (`0::/...`) in `/proc/self/cgroup`.
++pub(crate) fn self_path(text: &str) -> Option<&str> {
++    text.lines().find_map(|line| line.strip_prefix("0::"))
++}
++
++/// A Unix path as the Windows process reaches it: Wine's `Z:` drive is `/`.
++pub(crate) fn wine_path(unix: &str) -> String {
++    let mut out = String::with_capacity(unix.len() + 2);
++    out.push_str("Z:");
++    for ch in unix.chars() {
++        out.push(if ch == '/' { '\\' } else { ch });
++    }
++    out
++}
++
++/// A cgroup file's number, or `None` for `max` (no limit), empty or
++/// unreadable text.
++pub(crate) fn number(text: &str) -> Option<u64> {
++    let t = text.trim();
++    if t.is_empty() || t == "max" {
++        None
++    } else {
++        t.parse().ok()
++    }
++}
++
++/// Pressure with hysteresis: start at 90 % of the cap, clear below 85 %.
++pub(crate) fn pressured(was: bool, current: u64, cap: u64) -> bool {
++    if cap == 0 {
++        return false;
++    }
++    let used = u128::from(current) * 100;
++    let cap = u128::from(cap);
++    if was {
++        used >= cap * 85
++    } else {
++        used >= cap * 90
++    }
++}
++
++/// Bytes left under the cap.
++pub(crate) fn headroom(cap: u64, current: u64) -> u64 {
++    cap.saturating_sub(current)
++}
++
++/// The cgroup's numbers, if the process can read them and the cgroup has a
++/// limit. `None` leaves the host path unchanged.
++pub(crate) fn sample() -> Option<Sample> {
++    let text = std::fs::read_to_string(wine_path("/proc/self/cgroup")).ok()?;
++    let path = self_path(&text)?;
++    let dir = format!("{CGROUP_ROOT}{path}");
++    let cap = number(&std::fs::read_to_string(wine_path(&format!("{dir}/memory.max"))).ok()?)?;
++    let read = |name: &str| {
++        std::fs::read_to_string(wine_path(&format!("{dir}/{name}")))
++            .ok()
++            .and_then(|t| number(&t))
++            .unwrap_or(0)
++    };
++    Some(Sample {
++        current: read("memory.current"),
++        cap,
++        swap: read("memory.swap.current"),
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{headroom, number, pressured, self_path, wine_path};
++
++    #[test]
++    fn finds_the_v2_line() {
++        assert_eq!(
++            self_path("1:net_cls:/\n0::/user.slice/a.scope\n"),
++            Some("/user.slice/a.scope")
++        );
++        assert_eq!(self_path("2:cpu:/x\n1:name=systemd:/y\n"), None);
++        assert_eq!(self_path(""), None);
++    }
++
++    #[test]
++    fn maps_the_unix_root_to_wine_z() {
++        assert_eq!(wine_path("/sys/fs/cgroup/a"), "Z:\\sys\\fs\\cgroup\\a");
++    }
++
++    #[test]
++    fn numbers_and_the_max_literal() {
++        assert_eq!(number("17179869184\n"), Some(17179869184));
++        assert_eq!(number(" 123 "), Some(123));
++        assert_eq!(number("max\n"), None);
++        assert_eq!(number(""), None);
++    }
++
++    #[test]
++    fn pressure_has_90_85_hysteresis() {
++        assert!(!pressured(false, 899, 1000));
++        assert!(pressured(false, 900, 1000));
++        assert!(pressured(true, 850, 1000));
++        assert!(!pressured(true, 849, 1000));
++        assert!(!pressured(true, 0, 0), "no cap is no pressure");
++        assert_eq!(headroom(1000, 900), 100);
++        assert_eq!(headroom(1000, 1200), 0);
++    }
++}
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index 180dbd7..175eb7e 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -20,6 +20,7 @@ mod ahead;
+ mod ambient;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod capture;
++mod cgroup;
+ #[cfg(windows)]
+ mod compose;
+ pub mod console;
+diff --git a/crates/pluto-gpu/src/residency.rs b/crates/pluto-gpu/src/residency.rs
+index 5d6fb98..3427221 100644
+--- a/crates/pluto-gpu/src/residency.rs
++++ b/crates/pluto-gpu/src/residency.rs
+@@ -122,17 +122,32 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+ pub(crate) fn refresh() {
+     let Some(status) = memory_status() else { return };
+     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+     let was = pressured();
+-    let pressure = next_pressure(was, physical, commit);
++    // `PLUTO_CGROUP_PRESSURE=1`: the cgroup the process runs in is the machine
++    // it has, even when the host has more (`GlobalMemoryStatusEx` says so).
++    let cgroup = if crate::cgroup::on() { crate::cgroup::sample() } else { None };
++    let cgroup_pressure = cgroup
++        .as_ref()
++        .is_some_and(|s| crate::cgroup::pressured(was, s.current, s.cap));
++    let pressure = next_pressure(was, physical, commit) || cgroup_pressure;
++    let headroom = cgroup.as_ref().map_or(physical.min(commit), |s| {
++        physical.min(commit).min(crate::cgroup::headroom(s.cap, s.current))
++    });
++    HEADROOM.store(headroom, Ordering::Relaxed);
+     if pressure != was {
+         PRESSURED.store(pressure, Ordering::Relaxed);
++        let (cap_mib, current_mib, swap_mib) = cgroup.as_ref().map_or((0, 0, 0), |s| {
++            (s.cap >> 20, s.current >> 20, s.swap >> 20)
++        });
+         if pressure {
+             tracing::warn!(
+                 pid = std::process::id(),
+                 frame = crate::frame::current(),
+                 physical_free_mib = physical >> 20,
+                 available_commit_mib = commit >> 20,
++                cgroup_cap_mib = cap_mib,
++                cgroup_current_mib = current_mib,
++                cgroup_swap_mib = swap_mib,
+                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
+@@ -140,7 +155,13 @@ pub(crate) fn refresh() {
+                 "host memory pressure: limiting texture prefetch and idle upload storage"
+             );
+         } else {
+-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
++            tracing::info!(
++                physical_free_mib = physical >> 20,
++                available_commit_mib = commit >> 20,
++                cgroup_cap_mib = cap_mib,
++                cgroup_current_mib = current_mib,
++                "host memory pressure cleared"
++            );
+         }
+     }
+ }

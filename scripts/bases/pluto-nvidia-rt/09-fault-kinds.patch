@@ -1,0 +1,358 @@
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -1947,6 +1947,7 @@ impl State {
+         t: &crate::pipeline::Translated,
+         compute: bool,
+         use_: crate::memory::Use,
++        builder: bool,
+     ) -> Option<crate::memory::Ready> {
+         let heap = match self.heaps[0] {
+             0 => None,
+@@ -1977,7 +1978,9 @@ impl State {
+                 addresses.push(self.view_address(compute, u.slot, u.dword));
+             }
+         }
+-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
++        // (The builder and compute flags beside the use: which kind's
++        // faults buffer the dispatch notes into, PLUTO_RT_FAULT_KINDS.)
++        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads, builder, compute)
+     }
+ 
+     /// The bound heap holding `handle`.
+@@ -2204,13 +2207,16 @@ impl State {
+             // Title memory by address: what the shader finds it by.
+             let memory = if t.host.root_srvs.contains(&pluto_shader::emit::SLOT_MEMORY) {
+                 // Only through a store by address: what it stores through
+-                // views is declared with them.
+-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
++                // views is declared with them. (The builder flag on its
++                // own: which kind's faults buffer this dispatch notes
++                // into, PLUTO_RT_FAULT_KINDS.)
++                let builder = crate::pipeline::is_builder(self.pipeline as This);
++                let use_ = if builder || writes && t.stores_by_address {
+                     crate::memory::Use::Builds { back: writes }
+                 } else {
+                     crate::memory::Use::Reads
+                 };
+-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
++                let Some(ready) = self.memory_ready(list, &t, compute, use_, builder) else {
+                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                     return false;
+                 };
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -121,6 +121,11 @@ const KEPT: usize = 64 << 10;
+ /// A page turned down that is served within that many frames of the first
+ /// time was only asked for early (a structure built after the ray ran).
+ const SOON: u64 = 8;
++/// Kinds of dispatch a faults buffer is kept per kind
++/// ([`fault_kinds_on`]): the structure builder's, other building
++/// dispatches', compute reads' (the walk, the trace programs), graphics
++/// reads'.
++const KINDS: usize = 4;
+ /// Pages a report window asks the OS about, at most: one ask can take
+ /// milliseconds inside a large title block (texture.rs, round 6).
+ const OS_ASKS: u64 = 64;
+@@ -250,6 +255,18 @@ struct Memory {
+     /// The CPU's entries (number, offset), and the copy shaders read.
+     directory: (*mut u32, Arc<Shadow>),
+     faults: (ID3D12Resource, *mut u32, u64),
++    /// The faults buffers of the other dispatch kinds
++    /// ([`fault_kinds_on`]): other building dispatches', compute reads',
++    /// graphics reads', in that order — the builder's is `faults`, made
++    /// always. Empty with the switch off: every dispatch notes into the
++    /// one.
++    faults_more: Vec<(ID3D12Resource, *mut u32, u64)>,
++    /// The kinds that noted each page this frame, as bits by kind
++    /// ([`fault_kinds_on`]) — kind 0 the builder's, the others
++    /// `faults_more`'s, in its order — and the frame they were noted
++    /// in: `possible` consumes a page's notes as it turns it down.
++    noted: HashMap<u64, u8>,
++    noted_frame: u64,
+     /// Copy `n` is `copies[n - 1]`.
+     copies: Vec<Arc<Shadow>>,
+     /// Places of title buffers' copies among `copies`.
+@@ -335,6 +352,19 @@ struct Stats {
+     /// Faulted pages outside the directory: `possible` never sees them, so
+     /// they show only as pages that had no copy.
+     outside: u64,
++    /// Refusals of pages a fault noted in their frame, each once whatever
++    /// kinds noted it ([`fault_kinds_on`]): the denominator of the
++    /// per-kind shares.
++    kind_pages: u64,
++    /// Of those: refusals by the kind whose faults buffer noted the page,
++    /// the builder's first, then other building dispatches', compute
++    /// reads', graphics reads'; a page two kinds noted counts once in each.
++    kind_turned: [u64; KINDS],
++    /// Of those: refusals of a page two kinds or more noted in its frame.
++    kind_overlap: u64,
++    /// Refusals of pages no fault noted in their frame: `map` was asked
++    /// for them outside the faults path.
++    turned_outside: u64,
+     /// Pages turned down or given back past the [`KEPT`] places of a table.
+     unkept: u64,
+     /// Of the pages turned down: what Windows said of the page, asked once
+@@ -416,10 +446,31 @@ impl Memory {
+         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+         // SAFETY: a live buffer.
+         let gpu = unsafe { faults.GetGPUVirtualAddress() };
++        // The other kinds' faults buffers, made the same way as the one
++        // above only when the switch is on ([`fault_kinds_on`]): with it
++        // off the one above is every dispatch's, byte for byte as today,
++        // and these are not made at all.
++        let mut faults_more = Vec::new();
++        if fault_kinds_on() {
++            for said in ["other builds", "read compute", "read graphics"] {
++                let (more, mapped) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
++                crate::host::name(&more, || format!("title memory by address: faults of {said}"));
++                // SAFETY: a fresh mapping of at least that many bytes.
++                unsafe { std::ptr::write_bytes(mapped, 0, MEMORY_FAULTS as usize * 4) };
++                // SAFETY: a live buffer.
++                let va = unsafe { more.GetGPUVirtualAddress() };
++                faults_more.push((more, mapped.cast::<u32>(), va));
++            }
++        }
+         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+         Some(Memory {
+             directory: (entries as *mut u32, directory),
+             faults: (faults, data.cast::<u32>(), gpu),
++            faults_more,
++            noted: HashMap::new(),
++            // u64::MAX, like `frame`: the notes are installed at the first
++            // frame's take of the faults, whatever frame that is.
++            noted_frame: u64::MAX,
+             copies: Vec::new(),
+             numbers: HashMap::new(),
+             arenas: Vec::new(),
+@@ -472,6 +523,21 @@ impl Memory {
+         ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+     }
+ 
++    /// The GPU address of the faults buffer a dispatch of kind `kind`
++    /// notes into ([`fault_kinds_on`]; the switch off: today's one for
++    /// every kind): the builder's is the one buffer made always, the
++    /// other kinds' the ones the switch made beside it — and the one
++    /// answers for a kind it could not, rather than stop the draw.
++    fn faults_va(&self, kind: usize) -> u64 {
++        if !fault_kinds_on() || kind == 0 {
++            return self.faults.2;
++        }
++        match self.faults_more.get(kind - 1) {
++            Some(&(_, _, at)) => at,
++            None => self.faults.2,
++        }
++    }
++
+     /// Whether `page` can be given a place: in the directory, not turned down
+     /// this frame, and the title's GPU memory. (A shader's pointer, or a
+     /// constant taken for an address, may be anything.)
+@@ -508,6 +574,28 @@ impl Memory {
+             }
+             self.refused.insert(page);
+             self.stats.unknown += 1;
++            // Which kinds of dispatch noted the page this frame, if any did
++            // ([`fault_kinds_on`], the switch off: none of this): a page
++            // the faults path asked for is tallied per kind here, once
++            // whatever kinds noted it, and a page no fault noted was asked
++            // for by another caller of `map`; the frame the notes were
++            // taken in keeps a later frame's refusal from reading them.
++            if fault_kinds_on() && self.noted_frame == self.frame {
++                match self.noted.remove(&page) {
++                    Some(mask) => {
++                        self.stats.kind_pages += 1;
++                        for k in 0..KINDS {
++                            if mask >> k & 1 != 0 {
++                                self.stats.kind_turned[k] += 1;
++                            }
++                        }
++                        if mask.count_ones() >= 2 {
++                            self.stats.kind_overlap += 1;
++                        }
++                    }
++                    None => self.stats.turned_outside += 1,
++                }
++            }
+             if committed {
+                 self.stats.unwatched += 1;
+             }
+@@ -1089,9 +1177,17 @@ impl Memory {
+         }
+     }
+ 
+-    /// The pages shaders found empty since the last frame.
++    /// The pages shaders found empty since the last frame — and, a faults
++    /// buffer per kind of dispatch ([`fault_kinds_on`]), which kinds noted
++    /// each of them, this frame.
+     fn take_faults(&mut self) {
+         let mut pages = Vec::new();
++        // The kinds that noted each page, as bits by kind: kind 0 the
++        // builder's (the buffer made always), the others `faults_more`'s,
++        // in its order ([`fault_kinds_on`], the switch off: none of this,
++        // and the map never filled).
++        let mut noted = HashMap::new();
++        let kinds = fault_kinds_on();
+         for i in 1..MEMORY_FAULTS as usize {
+             // SAFETY: inside the faults' mapping; the GPU may be writing,
+             // a number missed now is written again next frame.
+@@ -1100,14 +1196,44 @@ impl Memory {
+             let page = unsafe { at.read_volatile() };
+             if page != 0 {
+                 pages.push(u64::from(page));
++                if kinds {
++                    *noted.entry(u64::from(page)).or_insert(0u8) |= 1;
++                }
+                 // SAFETY: as above.
+                 unsafe { at.write_volatile(0) };
+             }
+         }
++        if kinds {
++            for (k, faults) in self.faults_more.iter().enumerate() {
++                for i in 1..MEMORY_FAULTS as usize {
++                    // SAFETY: as above, inside this kind's mapping.
++                    let at = unsafe { faults.1.add(i) };
++                    // SAFETY: as above.
++                    let page = unsafe { at.read_volatile() };
++                    if page != 0 {
++                        pages.push(u64::from(page));
++                        *noted.entry(u64::from(page)).or_insert(0u8) |= 1u8 << (k + 1);
++                        // SAFETY: as above.
++                        unsafe { at.write_volatile(0) };
++                    }
++                }
++            }
++            // A page two kinds noted is one page: mapped and counted once,
++            // as a page twice in one buffer would be by its place in it.
++            pages.sort_unstable();
++            pages.dedup();
++            // This frame's notes, for `possible` to consume as it turns
++            // pages down; taken even when nothing faulted, so one frame's
++            // notes are never read in another.
++            self.noted = noted;
++            self.noted_frame = self.frame;
++        }
+         if pages.is_empty() {
+             return;
+         }
+-        pages.sort_unstable();
++        if !kinds {
++            pages.sort_unstable();
++        }
+         if let Some(window) = faults_window()
+             && self.frame.wrapping_sub(self.faulted_from) >= window
+         {
+@@ -1276,6 +1402,27 @@ impl Memory {
+         } else {
+             String::new()
+         };
++        // The turned-down pages of the faults by the kind of dispatch that
++        // noted them ([`fault_kinds_on`]), on the line only when the switch
++        // is on: a page turned down once a frame, as the counts above, and
++        // once whatever kinds noted it; the pages no fault noted, asked for
++        // by other callers of `map`, are the last count.
++        let turned_by_kind = if fault_kinds_on() {
++            let share = |n: u64| 100.0 * n as f64 / s.kind_pages.max(1) as f64;
++            format!(
++                "; turned down by kind: builder {:.0} %, other builds {:.0} %, read compute {:.0} %, \
++                 read graphics {:.0} % ({} pages, {} noted by two kinds or more); {} turned down outside the faults path",
++                share(s.kind_turned[0]),
++                share(s.kind_turned[1]),
++                share(s.kind_turned[2]),
++                share(s.kind_turned[3]),
++                s.kind_pages,
++                s.kind_overlap,
++                s.turned_outside
++            )
++        } else {
++            String::new()
++        };
+         tracing::info!(
+             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+@@ -1286,7 +1433,7 @@ impl Memory {
+              of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know; \
+              GPU window {}: {:.0} % of the pages turned down inside it; of those reserved, translated {:.0} % committed, {:.0} % watched, {:.0} % known; \
+              of the pages turned down, named by a build: {:.0} % as a written destination, {:.0} % as an instance address, {:.0} % by either \
+-             ({} pages named, {} not kept: a table was full){}",
++             ({} pages named, {} not kept: a table was full){}{}",
+             self.pages.len(),
+             (self.pages.len() as u64 * PAGE) >> 20,
+             self.arenas.len(),
+@@ -1330,7 +1477,8 @@ impl Memory {
+             100.0 * named_either as f64 / distinct.max(1) as f64,
+             named_pages,
+             s.named_unkept,
+-            served_card_only
++            served_card_only,
++            turned_by_kind
+         );
+         // The decode shape of the pages the sample asked about: a wrong
+         // decode of a good address (a node pointer read with the wrong
+@@ -1513,6 +1661,22 @@ fn serve_reserved_on() -> bool {
+     *ON.get_or_init(|| std::env::var_os("PLUTO_RT_SERVE_RESERVED").is_some_and(|v| v == "1"))
+ }
+ 
++/// `PLUTO_RT_FAULT_KINDS=1`: a faults buffer per kind of dispatch — the
++/// structure builder's, other building dispatches', compute reads' (the
++/// walk, the trace programs), graphics reads' — instead of the one shared,
++/// the kind chosen where the dispatch's use already is (`ready`, the
++/// builder and compute flags beside it). The frame's take of the faults
++/// reads all four as it reads the one today, and every page `possible`
++/// turns down is tallied per kind that noted it — a page two kinds noted
++/// counts once in each, the overlap printed with the shares; serving and
++/// refusing are untouched. Logging only, and never a default: the G4
++/// windowed arm's numbers (I-0062) say which kind's input serves the pages
++/// next.
++fn fault_kinds_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_FAULT_KINDS").is_some_and(|v| v == "1"))
++}
++
+ /// The title's two address windows, read from its own globals until
+ /// found (at most once every few seconds) and then kept: the first page
+ /// `possible` turns down, or the first report, does the first read. This is the one place
+@@ -1734,7 +1898,19 @@ pub(crate) fn ready(
+     constants: &[u32],
+     use_: Use,
+     threads: Option<[u32; 3]>,
++    builder: bool,
++    compute: bool,
+ ) -> Option<Ready> {
++    // Which kind's faults buffer this dispatch's faults go into
++    // ([`fault_kinds_on`]): decided where the use is, the builder its own
++    // kind, other building dispatches another, a read split by whether the
++    // dispatch is compute or graphics.
++    let kind = match (use_, builder, compute) {
++        (Use::Builds { .. }, true, _) => 0,
++        (Use::Builds { .. }, false, _) => 1,
++        (Use::Reads, _, true) => 2,
++        (Use::Reads, _, false) => 3,
++    };
+     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+     if guard.is_none() {
+         *guard = Memory::new();
+@@ -1898,6 +2074,14 @@ pub(crate) fn ready(
+     }
+     if first_read {
+         list.keep(&m.faults.0);
++        // The other kinds' faults buffers ([`fault_kinds_on`]): one list
++        // can hold dispatches of several kinds, so every one of them is
++        // kept, whatever its dispatches note into.
++        if fault_kinds_on() {
++            for faults in &m.faults_more {
++                list.keep(&faults.0);
++            }
++        }
+         #[cfg(feature = "diagnostics")]
+         m.dump(list, addresses);
+     }
+@@ -1908,7 +2092,7 @@ pub(crate) fn ready(
+     let directory = &m.directory.1;
+     Some(Ready {
+         directory: directory.gpu(directory.span().0),
+-        faults: m.faults.2,
++        faults: m.faults_va(kind),
+         base,
+     })
+ }

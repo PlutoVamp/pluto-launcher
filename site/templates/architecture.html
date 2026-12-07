@@ -1,0 +1,132 @@
+<section class="section">
+  <p class="kicker">Install · what runs · where the time goes</p>
+  <h1>Architecture &amp; Setup</h1>
+  <p class="lead">
+    The game runs through a pinned open-source runtime built from upstream plus this project's patches, on Proton Experimental and vkd3d-proton, onto an NVIDIA card. A separate benchmark harness watches it from outside the game's process.
+  </p>
+</section>
+
+<section class="section">
+  <h2>Requirements &amp; setup</h2>
+  <div class="split-60-40">
+    <div>
+      <p>
+        You need a Linux PC with an NVIDIA card of the <strong>12 GB class</strong> (an RTX 5070 is the reference; other cards and 10 GB cards are not measured), about 32 GB of RAM, <strong>Proton Experimental</strong> installed through Steam, Microsoft's <span class="mono">d3dcompiler_47.dll</span> from a Windows 10 or 11 install, and your own copy of the game.
+      </p>
+      <p class="muted">
+        Steam is only where Proton comes from: the game is not added to Steam, Steam does not need to be running, and nothing signs in to it.
+      </p>
+      <pre class="code-block"><code>git clone https://github.com/PlutoVamp/pluto-launcher.git
+cd pluto-launcher
+./setup.sh        # eight steps; --check only reports
+./play.sh         # or start Pluto Launcher from your app menu</code></pre>
+      <p>
+        If something goes wrong, <span class="mono">./play.sh --doctor</span> is a read-only health check that says what to try first.
+      </p>
+    </div>
+    <div class="panel">
+      <h3>Licence</h3>
+      <p class="muted">
+        <strong>GPL-3.0-or-later.</strong> The launcher is built by applying this project's patches to GPL-3.0 sources, so the patched tree and every binary built from it are derivative works and stay GPL-3.0. No game assets, NVIDIA driver files or Microsoft DLLs are in the repository. See <a href="{{BASE}}/#clean-room">what the clean-room claim covers</a>.
+      </p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <h2>How the pieces fit</h2>
+  <div class="diagram-frame">
+    <svg viewBox="0 0 1040 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Pluto Launcher data flow: your game files, the Pluto runtime, Proton with vkd3d-proton, the NVIDIA card, and the benchmark harness watching from outside">
+      <style>
+        .bx { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; }
+        .bx-sub { fill: var(--surface-alt); stroke: var(--hairline); stroke-width: 1.2; }
+        .bx-dash { fill: var(--surface); stroke: var(--ink-muted); stroke-width: 1.2; stroke-dasharray: 5 4; }
+        .tx { fill: var(--ink); font-family: "Fira Sans", sans-serif; font-size: 13px; font-weight: 600; }
+        .tx-m { fill: var(--ink-muted); font-family: "JetBrains Mono", "Fira Code", monospace; font-size: 11px; }
+        .ln { stroke: var(--ink); stroke-width: 1.5; fill: none; }
+        .ln-dash { stroke: var(--ink-muted); stroke-width: 1.2; stroke-dasharray: 4 4; fill: none; }
+      </style>
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink)"/>
+        </marker>
+        <marker id="arr-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-muted)"/>
+        </marker>
+      </defs>
+
+      <rect class="bx" x="20" y="30" width="200" height="150"/>
+      <text class="tx" x="34" y="56">1. Your game</text>
+      <text class="tx-m" x="34" y="78">your own copy, read from</text>
+      <text class="tx-m" x="34" y="94">the folder you choose</text>
+      <rect class="bx-sub" x="34" y="112" width="172" height="52"/>
+      <text class="tx-m" x="44" y="134">nothing of it is stored</text>
+      <text class="tx-m" x="44" y="150">in this repository</text>
+
+      <line class="ln" x1="220" y1="105" x2="258" y2="105" marker-end="url(#arr)"/>
+
+      <rect class="bx" x="260" y="30" width="240" height="150"/>
+      <text class="tx" x="274" y="56">2. Pluto runtime</text>
+      <text class="tx-m" x="274" y="76">pinned foxhound + our patches</text>
+      <rect class="bx-sub" x="274" y="92" width="212" height="72"/>
+      <text class="tx-m" x="284" y="114">fetched and built on your PC</text>
+      <text class="tx-m" x="284" y="130">by scripts/base.sh, from</text>
+      <text class="tx-m" x="284" y="146">scripts/bases/pluto-nvidia/b90</text>
+
+      <line class="ln" x1="500" y1="105" x2="538" y2="105" marker-end="url(#arr)"/>
+
+      <rect class="bx" x="540" y="30" width="240" height="150"/>
+      <text class="tx" x="554" y="56">3. Proton + vkd3d-proton</text>
+      <text class="tx-m" x="554" y="78">Proton Experimental,</text>
+      <text class="tx-m" x="554" y="94">view-tree Wine server, ntsync</text>
+      <rect class="bx-sub" x="554" y="108" width="212" height="56"/>
+      <text class="tx-m" x="564" y="130">pinned vkd3d-proton,</text>
+      <text class="tx-m" x="564" y="146">SHA-256 checked</text>
+
+      <line class="ln" x1="780" y1="105" x2="818" y2="105" marker-end="url(#arr)"/>
+
+      <rect class="bx" x="820" y="30" width="200" height="150"/>
+      <text class="tx" x="834" y="56">4. NVIDIA card</text>
+      <text class="tx-m" x="834" y="78">12 GB class, one game</text>
+      <text class="tx-m" x="834" y="94">at a time</text>
+      <rect class="bx-sub" x="834" y="108" width="172" height="56"/>
+      <text class="tx-m" x="844" y="130">its own shader cache,</text>
+      <text class="tx-m" x="844" y="146">apart from the desktop's</text>
+
+      <line class="ln-dash" x1="120" y1="180" x2="120" y2="232" marker-end="url(#arr-m)"/>
+      <line class="ln-dash" x1="380" y1="180" x2="380" y2="232" marker-end="url(#arr-m)"/>
+      <line class="ln-dash" x1="660" y1="180" x2="660" y2="232" marker-end="url(#arr-m)"/>
+      <line class="ln-dash" x1="920" y1="180" x2="920" y2="232" marker-end="url(#arr-m)"/>
+
+      <rect class="bx-dash" x="20" y="234" width="1000" height="68"/>
+      <text class="tx" x="34" y="258">5. Benchmark harness (bench/), outside the game's process</text>
+      <text class="tx-m" x="34" y="280">ab.sh (paired runs) → NVML telemetry + MangoHud CSV + black-frame and flash checks → experiments.jsonl</text>
+    </svg>
+  </div>
+  <p class="muted">The limit today is the CPU, not the card: see <a href="{{BASE}}/">where the frame time goes</a>.</p>
+</section>
+
+<section class="section">
+  <h2>Components</h2>
+  <div class="split-2">
+    <div class="panel">
+      <h3>Launcher (<span class="mono">setup.sh</span> / <span class="mono">play.sh</span>)</h3>
+      <p>
+        Builds its own copy of Proton Experimental with a view-tree Wine server and <span class="mono">ntsync</span>, pins SHA-256-verified <span class="mono">vkd3d-proton</span>, finds your <span class="mono">d3dcompiler_47.dll</span>, and sets up this PC's Linux side (memory-map limit, swap, an early out-of-memory handler, resizable BAR). <span class="mono">play.sh</span> starts one game at a time, watches for stalls and driver faults, and ends the game before it takes the desktop down.
+      </p>
+    </div>
+    <div class="panel">
+      <h3>Runtime (<span class="mono">pluto-nvidia</span>)</h3>
+      <p>
+        Built on <span class="mono">readmet3xt-lab/foxhound</span> at <span class="mono">b90bb90</span> with 18 patches (<span class="mono">01</span>–<span class="mono">18</span>); optional patches are separate and not applied by default. Each build uses its own isolated NVIDIA shader cache directory, so desktop apps and other games do not evict compiled pipelines.
+      </p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <h2>Opt-in presets</h2>
+  <p>
+    Resolution and upscaling are set with <span class="mono">PLUTO_RES</span> and <span class="mono">PLUTO_UPSCALER</span>, and an AMD card is tried with <span class="mono">PLUTO_EXPERIMENTAL_AMD=1</span>. All are off unless asked for. The <a href="{{BASE}}/capabilities/">Capabilities</a> page says, for each one, how to turn it on and what test backs it.
+  </p>
+</section>

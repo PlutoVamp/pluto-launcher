@@ -1,0 +1,335 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -117,6 +117,16 @@
+ /// Pages a report window asks the OS about, at most: one ask can take
+ /// milliseconds inside a large title block (texture.rs, round 6).
+ const OS_ASKS: u64 = 64;
++/// Where the title's own globals keep its pager's two address windows:
++/// the base it maps a fixed size of memory at (the cpu window), the
++/// size, and the base it hands the GPU the same bytes at (the gpu
++/// window), eight bytes each, as offsets into its image. A chunk the
++/// pager streams in is mapped at the cpu window, and the GPU is given
++/// its address in the gpu window, the two bases a fixed delta apart —
++/// so a page the gpu window holds is that memory, not a wild address.
++const TITLE_CPU_AT: usize = 0x9E1_DAC0;
++const TITLE_SIZE_AT: usize = 0x9E1_DAC8;
++const TITLE_GPU_AT: usize = 0x9E1_DAD0;
+ 
+ /// What a draw or dispatch does with title memory by address.
+ #[derive(Clone, Copy, PartialEq)]
+@@ -165,6 +175,36 @@
+     times: u64,
+ }
+ 
++/// The title's two address windows, read once from its own globals
++/// ([`pager_windows`]): a fixed `size` of address space it maps memory
++/// at `cpu`, and hands the GPU the same bytes at `gpu`, the two bases a
++/// fixed delta apart.
++#[derive(Clone, Copy)]
++struct PagerWindows {
++    cpu: usize,
++    size: usize,
++    gpu: usize,
++}
++
++impl PagerWindows {
++    /// Whether `at` is an address the title hands the GPU: inside the gpu
++    /// window, which it never maps.
++    fn gpu_has(&self, at: usize) -> bool {
++        at >= self.gpu && at - self.gpu < self.size
++    }
++
++    /// The cpu-window address `at` stands for: the memory behind a
++    /// gpu-window address, a fixed delta away.
++    fn cpu_of(&self, at: usize) -> usize {
++        at - self.gpu + self.cpu
++    }
++
++    /// How far the cpu base lies from the gpu one.
++    fn delta(&self) -> i64 {
++        self.cpu as i64 - self.gpu as i64
++    }
++}
++
+ struct Memory {
+     /// The CPU's entries (number, offset), and the copy shaders read.
+     directory: (*mut u32, Arc<Shadow>),
+@@ -241,6 +281,20 @@
+     known: u64,
+     /// Pages asked about this window (the shares above are of these).
+     os_asked: u64,
++    /// Of the pages turned down: those inside the title's gpu window
++    /// ([`pager_windows`]), counted for each one, not only the sample.
++    inside: u64,
++    /// Of the sample: pages inside the gpu window whose page Windows
++    /// calls reserved — the alias the next gate asks about.
++    inside_reserved: u64,
++    /// Of those: the cpu-window page a gpu-window page stands for is
++    /// committed.
++    translated_committed: u64,
++    /// Of those: the write watch knows the cpu-window page.
++    translated_watched: u64,
++    /// Of those: our books name the cpu-window page (a page we hold, or
++    /// one inside a title buffer).
++    translated_known: u64,
+     back: u64,
+     /// Pages looked at, bytes that changed, packed structures sent.
+     looked: u64,
+@@ -347,16 +401,57 @@
+             if committed {
+                 self.stats.unwatched += 1;
+             }
++            // Whether the raw address lies in the title's gpu window: the
++            // memory behind it the title maps at the cpu window, a fixed
++            // delta away ([`pager_windows`], the one read of the title's
++            // own globals this module does).
++            let windows = pager_windows();
++            let in_gpu = windows.is_some_and(|w| w.gpu_has(at));
++            if in_gpu {
++                self.stats.inside += 1;
++            }
+             // What Windows says of a page turned down (one ask, no byte of
+             // it read), and whether our books know it all the same.
+             // A sample: pages new to this window's ledger, at most OS_ASKS.
+             if !self.turned.contains_key(&page) && self.stats.os_asked < OS_ASKS {
+                 self.stats.os_asked += 1;
++                let mut reserved = false;
+                 match crate::texture::os_state(at as *const u8) {
+                     crate::texture::OsState::Free => self.stats.os_free += 1,
+-                    crate::texture::OsState::Reserved => self.stats.os_reserved += 1,
++                    crate::texture::OsState::Reserved => {
++                        self.stats.os_reserved += 1;
++                        reserved = true;
++                    }
+                     crate::texture::OsState::Committed => self.stats.os_committed += 1,
+                 }
++                // A reserved page the gpu window holds is the alias the
++                // gate asks about: the cpu-window page it stands for,
++                // asked the same way — the sample's budget is shared with
++                // the ask above, at most OS_ASKS of a window in all — and
++                // whether the watch and our books know that page.
++                if in_gpu
++                    && reserved
++                    && let Some(w) = windows
++                    && self.stats.os_asked < OS_ASKS
++                {
++                    let cpu_at = w.cpu_of(at);
++                    self.stats.os_asked += 1;
++                    self.stats.inside_reserved += 1;
++                    if matches!(
++                        crate::texture::os_state(cpu_at as *const u8),
++                        crate::texture::OsState::Committed
++                    ) {
++                        self.stats.translated_committed += 1;
++                    }
++                    if crate::watch::writes(cpu_at, cpu_at + PAGE as usize, true).is_some() {
++                        self.stats.translated_watched += 1;
++                    }
++                    if self.pages.contains_key(&(cpu_at as u64 / PAGE))
++                        || crate::shadow::in_buffer(cpu_at as u64, PAGE).is_some()
++                    {
++                        self.stats.translated_known += 1;
++                    }
++                }
+             }
+             if self.pages.contains_key(&page)
+                 || crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
+@@ -880,6 +975,28 @@
+             (self.turned.len() as u64, served, soon, often)
+         };
+         self.turned.clear();
++        // The title's windows, once a report: where it maps the memory,
++        // where it hands the GPU the same addresses, and what the OS
++        // says of each base — the cpu one mapped (committed, then), the
++        // gpu one only reserved if the memory is never mapped there.
++        // Two asks of a report window, outside the page sample's budget.
++        if let Some(w) = pager_windows() {
++            let said = |at: usize| match crate::texture::os_state(at as *const u8) {
++                crate::texture::OsState::Free => "free",
++                crate::texture::OsState::Reserved => "reserved",
++                crate::texture::OsState::Committed => "committed",
++            };
++            tracing::info!(
++                "the title's address windows: cpu base {:#x} ({}), gpu base {:#x} ({}), size {:#x}, delta {}{:#x}",
++                w.cpu,
++                said(w.cpu),
++                w.gpu,
++                said(w.gpu),
++                w.size,
++                if w.delta() < 0 { "-" } else { "+" },
++                w.delta().unsigned_abs()
++            );
++        }
+         tracing::info!(
+             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+@@ -887,7 +1004,8 @@
+              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; of the pages turned down {:.1} committed but not watched; \
+              the {} distinct pages turned down since the last line ({} not kept: a table was full): {:.0} % served before, {:.0} % served within 8 frames, \
+              {:.0} % turned down in at least half the frames, and {:.0} % of the pages that had no copy outside the directory; \
+-             of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know",
++             of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know; \
++             GPU window {}: {:.0} % of the pages turned down inside it; of those reserved, translated {:.0} % committed, {:.0} % watched, {:.0} % known",
+             self.pages.len(),
+             (self.pages.len() as u64 * PAGE) >> 20,
+             self.arenas.len(),
+@@ -920,7 +1038,12 @@
+             100.0 * s.os_free as f64 / s.os_asked.max(1) as f64,
+             100.0 * s.os_reserved as f64 / s.os_asked.max(1) as f64,
+             100.0 * s.os_committed as f64 / s.os_asked.max(1) as f64,
+-            100.0 * s.known as f64 / s.unknown.max(1) as f64
++            100.0 * s.known as f64 / s.unknown.max(1) as f64,
++            if pager_windows().is_some() { "found" } else { "not found" },
++            100.0 * s.inside as f64 / s.unknown.max(1) as f64,
++            100.0 * s.translated_committed as f64 / s.inside_reserved.max(1) as f64,
++            100.0 * s.translated_watched as f64 / s.inside_reserved.max(1) as f64,
++            100.0 * s.translated_known as f64 / s.inside_reserved.max(1) as f64
+         );
+         self.stats.from = Some((now, self.frame));
+     }
+@@ -964,6 +1087,144 @@
+     })
+ }
+ 
++/// The title's two address windows, read from its own globals until
++/// found (at most once every few seconds) and then kept: the first page
++/// `possible` turns down, or the first report, does the first read. This is the one place
++/// this module takes a value out of the title's own globals instead of
++/// asking the OS about a page: three words, once — the bases and the
++/// size its pager keeps for itself, which no OS ask can name — and
++/// nothing is ever read of a page behind them. Nothing is served on
++/// what they say, either: they are only printed, and the pages turned
++/// down are counted against them.
++fn pager_windows() -> Option<PagerWindows> {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static FOUND: std::sync::OnceLock<PagerWindows> = std::sync::OnceLock::new();
++    // Seconds since the first try at the last try: the title may not have
++    // written its windows yet when the first page is turned down, so a
++    // miss is tried again, at most once every RETRY seconds, until found.
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
++    const RETRY: u64 = 10;
++    if let Some(w) = FOUND.get() {
++        return Some(*w);
++    }
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
++    let last = LAST.load(Relaxed);
++    if last != u64::MAX && now.saturating_sub(last) < RETRY {
++        return None;
++    }
++    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return None;
++    }
++    {
++        let found = title_image().and_then(|(base, image)| pager_windows_at(base, image));
++        if let Some(w) = found {
++            tracing::info!(
++                cpu = format_args!("{:#x}", w.cpu),
++                gpu = format_args!("{:#x}", w.gpu),
++                size = format_args!("{:#x}", w.size),
++                delta = format_args!("{}{:#x}", if w.delta() < 0 { "-" } else { "+" }, w.delta().unsigned_abs()),
++                "the title's address windows: what it maps at the cpu base it hands the GPU at the gpu base"
++            );
++            return Some(*FOUND.get_or_init(|| w));
++        }
++        tracing::info!(
++            "the title's address windows: not found yet (tried again in {RETRY} s); a page turned down is not counted against one"
++        );
++        None
++    }
++}
++
++/// The three window words at [`TITLE_CPU_AT`] and its kin in the title's
++/// image at `base`, `image` long, if they hold what they should: two
++/// non-zero, page-aligned bases, a size that is whole pages, and neither
++/// window inside the other. Words that fail it mean another build of the
++/// title sits at `base`, and no page is counted against a window.
++fn pager_windows_at(base: usize, image: usize) -> Option<PagerWindows> {
++    // Nothing is read outside the image as the loader mapped it: another
++    // build would put other data there, or nothing at all.
++    if image < TITLE_GPU_AT + 8 {
++        return None;
++    }
++    // SAFETY: the title's mapped image; the three words lie inside it, at
++    // the offsets its own pager reads them at, aligned as the words it
++    // keeps there. The single read of the title's memory this module
++    // does ([`pager_windows`]); what they say is only ever printed.
++    let (cpu, size, gpu) = unsafe {
++        (
++            ((base + TITLE_CPU_AT) as *const u64).read_unaligned(),
++            ((base + TITLE_SIZE_AT) as *const u64).read_unaligned(),
++            ((base + TITLE_GPU_AT) as *const u64).read_unaligned(),
++        )
++    };
++    let (cpu_end, gpu_end) = (cpu.checked_add(size)?, gpu.checked_add(size)?);
++    let sane = cpu != 0 && gpu != 0 && size != 0
++        && (cpu | gpu | size) & 0xfff == 0
++        && (cpu_end <= gpu || gpu_end <= cpu);
++    if !sane {
++        return None;
++    }
++    let word = |w: u64| usize::try_from(w).ok();
++    Some(PagerWindows { cpu: word(cpu)?, size: word(size)?, gpu: word(gpu)? })
++}
++
++/// Where the title's image is mapped, and how far it runs: our loader
++/// maps its prepared copy as a module of its own (`pluto-image-*.dll`),
++/// so the one module of that name is the title. Asked once
++/// ([`pager_windows`]).
++fn title_image() -> Option<(usize, usize)> {
++    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
++    use windows_sys::Win32::System::ProcessStatus::{
++        EnumProcessModules, GetModuleInformation, MODULEINFO,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    // Room for every module a process of ours has; a bigger list is not
++    // walked, and the windows are simply not found.
++    let mut modules = [std::ptr::null_mut(); 1024];
++    let mut needed = 0u32;
++    // SAFETY: our own process, and room for the answer.
++    if unsafe {
++        EnumProcessModules(
++            GetCurrentProcess(),
++            modules.as_mut_ptr(),
++            (modules.len() * std::mem::size_of::<usize>()) as u32,
++            &mut needed,
++        )
++    } == 0
++    {
++        return None;
++    }
++    let listed = needed as usize / std::mem::size_of::<usize>();
++    for module in modules.into_iter().take(listed) {
++        let mut path = [0u16; 512];
++        // SAFETY: a module of our own process, and room for the answer.
++        let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
++        let file = String::from_utf16_lossy(&path[..n.min(path.len())])
++            .rsplit(['\\', '/'])
++            .next()
++            .unwrap_or_default()
++            .to_owned();
++        if !file.starts_with("pluto-image-") || !file.ends_with(".dll") {
++            continue;
++        }
++        let mut info = MODULEINFO::default();
++        // SAFETY: plain data, filled in about a module of our own process.
++        if unsafe {
++            GetModuleInformation(
++                GetCurrentProcess(),
++                module,
++                &mut info,
++                std::mem::size_of::<MODULEINFO>() as u32,
++            )
++        } == 0
++        {
++            return None;
++        }
++        return Some((info.lpBaseOfDll as usize, info.SizeOfImage as usize));
++    }
++    None
++}
++
+ /// Whether a dispatch of the builder is its program of a structure's size:
+ /// one thread, the structure's address and what to store (1: the compacted
+ /// size) as constants, a small title buffer to store into.

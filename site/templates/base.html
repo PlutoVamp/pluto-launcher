@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}} — Pluto Launcher</title>
+  <meta name="description" content="Play an Xbox Series game you own on Linux, on an NVIDIA card. Pluto Launcher is an early public alpha with a one-command setup, measured results and a clean-room asset policy.">
+  <link rel="icon" type="image/png" href="{{BASE}}/assets/pluto-launcher.png">
+  <link rel="stylesheet" href="{{BASE}}/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand-link" href="{{BASE}}/"><img class="brand-mark" src="{{BASE}}/assets/pluto-launcher.png" alt="" width="28" height="28">PLUTO LAUNCHER</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="{{BASE}}/" {{NAV_HOME}}>Overview</a>
+        <a href="{{BASE}}/capabilities/" {{NAV_CAPS}}>Capabilities</a>
+        <a href="{{BASE}}/architecture/" {{NAV_ARCH}}>Architecture &amp; Setup</a>
+        <a href="{{BASE}}/ledger/" {{NAV_LEDGER}}>Experiment Ledger</a>
+      </nav>
+      <div class="nav-meta">
+        {{SUPPORT_NAV}}
+        <a href="https://github.com/PlutoVamp/pluto-launcher" target="_blank" rel="noopener">GitHub</a>
+        <span>·</span>
+        <span>GPL-3.0</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    {{CONTENT}}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <strong>Pluto Launcher</strong> (<span class="mono">PlutoVamp/pluto-launcher</span>) · Licensed under <strong>GPL-3.0-or-later</strong>.
+        No game files, Microsoft DLLs, or NVIDIA binaries are hosted or distributed; supply your own copy of the title and <span class="mono">d3dcompiler_47.dll</span>.
+        Every source is credited in <a href="https://github.com/PlutoVamp/pluto-launcher/blob/HEAD/CREDITS.md" target="_blank" rel="noopener">CREDITS.md</a>.
+      </div>
+      <div>
+        Built on:
+        <a href="https://github.com/Marvisak/VIctory" target="_blank" rel="noopener">Marvisak/VIctory</a> ·
+        <a href="https://github.com/BrayanOfficiel/VIctory-linux" target="_blank" rel="noopener">BrayanOfficiel/VIctory-linux</a> ·
+        <a href="https://github.com/readmet3xt-lab/foxhound" target="_blank" rel="noopener">readmet3xt-lab/foxhound</a> ·
+        <a href="https://github.com/fxceless/victory-fork" target="_blank" rel="noopener">fxceless/victory-fork</a> ·
+        <a href="https://github.com/HansKristian-Work/vkd3d-proton" target="_blank" rel="noopener">vkd3d-proton</a> ·
+        <a href="https://github.com/ValveSoftware/Proton" target="_blank" rel="noopener">Proton</a>
+      </div>
+      {{SUPPORT_FOOTER}}
+    </div>
+  </footer>
+  {{EXTRA_SCRIPTS}}
+</body>
+</html>

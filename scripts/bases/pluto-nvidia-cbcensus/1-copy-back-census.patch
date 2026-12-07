@@ -1,0 +1,288 @@
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -16,7 +16,7 @@
+ //! indexed heaps keep what their first use copied.
+ 
+ use std::collections::BTreeMap;
+-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+@@ -53,6 +53,9 @@
+     copied: Mutex<Copied>,
+     /// Whether the memory is write-watched: unknown, yes, no.
+     watched: AtomicU8,
++    /// The title mapped this copy for reading since the last copy-back
++    /// (PLUTO_COPY_BACK_CENSUS=1: what the census asks).
++    read_since_copy: AtomicBool,
+     /// Ranges shaders of a submission not yet copied back may be writing:
+     /// title memory there is older than the copy.
+     pending: Mutex<Vec<(usize, usize)>>,
+@@ -4299,6 +4302,7 @@
+             start,
+             len,
+             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2] }),
++            read_since_copy: AtomicBool::new(false),
+             watched: AtomicU8::new(0),
+             pending: Mutex::default(),
+             has_pending: std::sync::atomic::AtomicBool::new(false),
+@@ -4581,6 +4585,27 @@
+         written
+     }
+ 
++    /// Census: `bytes` were copied back into this title buffer. Called from the
++    /// places that add to `COPY_BACK[1]` - the card's own merge as well as this
++    /// module's hand copy - so both paths are counted once.
++    fn census_copied_here(&self, bytes: u64) {
++        if bytes == 0 || !CENSUS.load(Ordering::Relaxed) {
++            return;
++        }
++        CBS_COPIED.fetch_add(bytes, Ordering::Relaxed);
++        if !self.read_since_copy.swap(false, Ordering::Relaxed) {
++            CBS_UNREAD.fetch_add(bytes, Ordering::Relaxed);
++        }
++    }
++
++    /// The title mapped this copy for reading: the census counts the next
++    /// copy-back as read (PLUTO_COPY_BACK_CENSUS=1).
++    pub(crate) fn mark_read(&self) {
++        if CENSUS.load(Ordering::Relaxed) {
++            self.read_since_copy.store(true, Ordering::Relaxed);
++        }
++    }
++
+     /// Offsets `[from, to)` of the copy are compared with the snapshot: for
+     /// the frame line's counts.
+     fn compared(&self, from: usize, to: usize) {
+@@ -5218,6 +5243,57 @@
+         self.nothing_new_in(&crate::watch::read_journal(), address, len)
+     }
+ 
++    /// [`Shadow::nothing_new_in`] for many ranges of this buffer, taking
++    /// `copied`'s lock once for all of them. A flush asks about thousands of
++    /// ranges of the same few buffers every frame; the lock and the journal read
++    /// are most of what that costs (2026-12-03: 7,224 ranges, 9.8 ms of a
++    /// 36.7 ms frame).
++    pub(crate) fn nothing_new_many_in(
++        &self,
++        j: &crate::watch::JournalRead,
++        ranges: &[(usize, usize)],
++        out: &mut [bool],
++    ) {
++        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
++        let mut need: Vec<(usize, usize, usize)> = Vec::new();
++        for (i, &(address, len)) in ranges.iter().enumerate() {
++            if self.place.is_some() {
++                out[i] = true;
++                continue;
++            }
++            let (from, to) = (address.max(start), (address + len).min(end));
++            if from >= to {
++                out[i] = true;
++                continue;
++            }
++            if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
++                out[i] = false;
++                continue;
++            }
++            if self.has_pending.load(Ordering::Acquire)
++                && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
++            {
++                out[i] = false;
++                continue;
++            }
++            need.push((i, from, to));
++        }
++        if need.is_empty() {
++            return;
++        }
++        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
++        for (i, from, to) in need {
++            out[i] = crate::watch::nothing_new_in(
++                j,
++                from,
++                to,
++                start / PAGE,
++                &copied.pages,
++                Self::ranged_in(&copied.ranged, from, to),
++            );
++        }
++    }
++
+     /// [`Shadow::nothing_new`] using an already held [`crate::watch::JournalRead`].
+     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
+         if self.place.is_some() {
+@@ -6505,6 +6581,52 @@
+     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+ }
+ 
++/// PLUTO_COPY_BACK_CENSUS=1: count the bytes copied back that the title
++/// never mapped for reading. Bookkeeping only; nothing is skipped.
++static CENSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static CBS_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static CBS_UNREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static CBS_ONCE: std::sync::Once = std::sync::Once::new();
++
++/// Census: `bytes` were copied back into `shadow`'s title buffer, through
++/// either the hand copy or the card's own merge.
++pub(crate) fn census_copied(shadow: &Shadow, bytes: u64) {
++    shadow.census_copied_here(bytes);
++}
++
++/// Whether the census is on (read once from the environment).
++pub(crate) fn census_on() -> bool {
++    CBS_ONCE.call_once(|| {
++        let on = std::env::var_os("PLUTO_COPY_BACK_CENSUS")
++            .is_some_and(|v| v != "0");
++        CENSUS.store(on, Ordering::Relaxed);
++    });
++    CENSUS.load(Ordering::Relaxed)
++}
++
++/// The title mapped the buffer whose data starts at `address` for reading.
++pub(crate) fn mark_read_at(address: usize) {
++    if !CENSUS.load(Ordering::Relaxed) {
++        return;
++    }
++    if let Some(shadow) = lookup(address as u64, 4, true) {
++        shadow.mark_read();
++    }
++}
++
++/// One line for the frame report: bytes copied back and how many were never
++/// mapped for reading.
++pub(crate) fn census_line() -> String {
++    let copied = CBS_COPIED.load(Ordering::Relaxed);
++    let unread = CBS_UNREAD.load(Ordering::Relaxed);
++    let pct = if copied > 0 { unread as f64 * 100.0 / copied as f64 } else { 0.0 };
++    format!(
++        "copied={:.1} MB unread={:.1} MB ({pct:.1} %)",
++        copied as f64 / (1024.0 * 1024.0),
++        unread as f64 / (1024.0 * 1024.0)
++    )
++}
++
+ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+     let quick = quick_find();
+     if quick && let Some(shadow) = found(address, len) {
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -4010,6 +4010,8 @@
+ /// Memory is always mapped (subresources are not told apart yet); a null
+ /// `out` only asks for residency.
+ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
++    // Census: mapping a buffer is the only signal that the title may read it.
++    crate::shadow::mark_read_at(resource(this).data() as usize);
+     if !out.is_null() {
+         // SAFETY: checked non-null; the title passes room for a pointer.
+         unsafe { out.write(resource(this).data()) };
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -4420,8 +4420,9 @@
+             }
+         }
+         land::spent(land::stat::BACK, merging);
+-        for ((_, from, to), written) in self.work.iter().zip(written) {
++        for ((shadow, from, to), written) in self.work.iter().zip(written) {
+             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
++            crate::shadow::census_copied(shadow, written);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::compared(*from, to - from, written as usize);
+             let _ = (from, to);
+@@ -4777,6 +4778,7 @@
+         for ((shadow, from, to), found) in work.iter().zip(found) {
+             let written = shadow.copy_back_with(*from, to - from, Some(found));
+             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
++            crate::shadow::census_copied(shadow, written as u64);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::compared(*from, to - from, written);
+         }
+@@ -4809,6 +4811,7 @@
+         for (from, to) in spans {
+             let written = shadow.copy_back(from, to - from);
+             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
++            crate::shadow::census_copied(&shadow, written as u64);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::compared(from, to - from, written);
+         }
+@@ -5807,6 +5810,14 @@
+             });
+             land::count(land::stat::JOBS, jobs.len() as u64);
+             written = put.into_inner();
++            // Census: the land jobs merge several buffers at once, so the bytes
++            // are split by each buffer's share of the fetched pieces.
++            let total: u64 = pieces.iter().map(|(_, lo, hi, _)| (hi - lo) as u64).sum();
++            if written > 0 && total > 0 {
++                for (shadow, lo, hi, _) in &pieces {
++                    crate::shadow::census_copied(shadow, written * (hi - lo) as u64 / total);
++                }
++            }
+         } else {
+             let mut title = Vec::new();
+             for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
+@@ -5819,6 +5830,7 @@
+                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                 shadow.walls_merged(gpu.len(), merged);
++                crate::shadow::census_copied(shadow, merged as u64);
+                 written += merged as u64;
+             }
+         }
+@@ -6152,6 +6164,7 @@
+         }
+         for (r, written) in plan.ranges.iter().zip(written) {
+             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
++            crate::shadow::census_copied(&r.shadow, written as u64);
+             let (from, to) = r.declared;
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::compared(from, to - from, written);
+@@ -9759,13 +9772,33 @@
+                     let mut need_len = 0usize;
+                     let mut skipped = 0u64;
+                     if many {
++                        // One journal read for the chunk and one `copied` lock
++                        // per shadow in it, not one of each per range: a flush
++                        // asks about thousands of ranges of a few buffers every
++                        // frame (2026-12-03: 7,224 ranges, 9.8 ms of 36.7 ms).
+                         let j = crate::watch::read_journal();
++                        let mut groups: Vec<(usize, Vec<(usize, (usize, usize))>)> = Vec::new();
+                         for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
+-                            if shadow.nothing_new_in(&j, *from, *to - *from) {
+-                                skipped += 1;
+-                            } else {
+-                                need[need_len] = start + offset;
+-                                need_len += 1;
++                            let key = std::sync::Arc::as_ptr(shadow) as usize;
++                            let idx = start + offset;
++                            match groups.iter_mut().find(|g| g.0 == key) {
++                                Some(g) => g.1.push((idx, (*from, *to))),
++                                None => groups.push((key, vec![(idx, (*from, *to))])),
++                            }
++                        }
++                        for (_key, items) in groups {
++                            let shadow = spans[items[0].0].0.clone();
++                            let ranges: Vec<(usize, usize)> =
++                                items.iter().map(|&(_, (f, t))| (f, t - f)).collect();
++                            let mut out = vec![false; items.len()];
++                            shadow.nothing_new_many_in(&j, &ranges, &mut out);
++                            for (k, &(idx, _)) in items.iter().enumerate() {
++                                if out[k] {
++                                    skipped += 1;
++                                } else {
++                                    need[need_len] = idx;
++                                    need_len += 1;
++                                }
+                             }
+                         }
+                     } else {
+@@ -11095,6 +11128,9 @@
+                 );
+             }
+             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
++            if crate::shadow::census_on() {
++                tracing::info!("PLUTO-CBCENSUS {}", crate::shadow::census_line());
++            }
+             tracing::info!(
+                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

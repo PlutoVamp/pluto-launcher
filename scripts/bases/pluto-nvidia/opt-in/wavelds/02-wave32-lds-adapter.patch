@@ -1,0 +1,1017 @@
+--- /dev/null
++++ b/crates/pluto-shader/src/emit/wave_lds_adapter.rs
+@@ -0,0 +1,950 @@
++//! The IR adapter for [`super::wave_lds_disjoint`]: walks the program's LDS
++//! instructions, evaluates each address to the pure `SymVal`, derives the
++//! halves from the structured guards, and asks the proof. Unproven is always
++//! refused; this runs only when `PLUTO_WAVE32_LDS_DISJOINT=1`.
++
++use std::collections::{HashMap, HashSet};
++
++use crate::gfx10::{Fields, Operand};
++use crate::ir::{EXEC, Program, Reg, VCC, Value};
++use crate::structure::{Atom, Bool, Structured};
++
++use super::wave_lds_disjoint::{HalfMask, LdsAccess, Refusal, SymVal, check_access_set};
++
++const MAX_DEPTH: u8 = 48;
++
++#[derive(Clone, Copy)]
++enum Def {
++    Inst(usize, usize),
++    Phi(usize, usize),
++}
++
++struct Eval<'a> {
++    p: &'a Program,
++    st: &'a Structured,
++    defs: HashMap<Value, Def>,
++    inst_of: HashMap<Value, (usize, usize)>,
++    inputs: HashMap<Value, Reg>,
++    memo: HashMap<Value, SymVal>,
++    visiting: HashSet<Value>,
++    chain: HashSet<Value>,
++    why: bool,
++}
++
++impl<'a> Eval<'a> {
++    fn new(p: &'a Program, st: &'a Structured, threads: [u32; 3], tid: [Option<Value>; 3]) -> Self {
++        let mut defs = HashMap::new();
++        let mut inst_of = HashMap::new();
++        let mut inputs = HashMap::new();
++        for &(reg, value) in &p.inputs {
++            inputs.insert(value, reg);
++        }
++        for (b, block) in p.blocks.iter().enumerate() {
++            for (k, inst) in block.insts.iter().enumerate() {
++                for &(_, value) in &inst.writes {
++                    defs.insert(value, Def::Inst(b, k));
++                    inst_of.insert(value, (b, k));
++                }
++            }
++            for (i, phi) in block.phis.iter().enumerate() {
++                defs.insert(phi.value, Def::Phi(b, i));
++            }
++        }
++        let mut memo = HashMap::new();
++        for (value, sym) in seed_tid_syms(threads, tid) {
++            memo.insert(value, sym);
++        }
++        Self {
++            p,
++            st,
++            defs,
++            inst_of,
++            inputs,
++            memo,
++            visiting: HashSet::new(),
++            chain: HashSet::new(),
++            why: std::env::var_os("PLUTO_WAVE_WHY").is_some(),
++        }
++    }
++
++    /// The values an LDS address depends on, for the `PLUTO_WAVE_WHY` trace.
++    fn collect_chain(&mut self, p: &Program, unordered: &HashSet<(usize, usize)>) {
++        let mut stack = Vec::new();
++        for (b, block) in p.blocks.iter().enumerate() {
++            for (k, inst) in block.insts.iter().enumerate() {
++                let Fields::Ds { addr, .. } = &inst.fields else {
++                    continue;
++                };
++                if unordered.contains(&(b, k)) {
++                    continue;
++                }
++                if let Some(Operand::Vector { reg, .. }) = addr
++                    && let Some(v) = inst.read(Reg::V(*reg))
++                {
++                    stack.push(v);
++                }
++            }
++        }
++        while let Some(v) = stack.pop() {
++            if !self.chain.insert(v) {
++                continue;
++            }
++            match self.defs.get(&v).copied() {
++                Some(Def::Inst(b, k)) => {
++                    for &(_, r) in &p.blocks[b].insts[k].reads {
++                        stack.push(r);
++                    }
++                }
++                Some(Def::Phi(b, i)) => {
++                    for &a in &p.blocks[b].phis[i].args {
++                        stack.push(a);
++                    }
++                }
++                None => {}
++            }
++        }
++    }
++
++    fn value(&mut self, value: Value) -> SymVal {
++        if let Some(&known) = self.memo.get(&value) {
++            return known;
++        }
++        if self.visiting.contains(&value) {
++            return SymVal::Unknown;
++        }
++        if self.st.masks.contains_key(&value) || self.st.highs.contains_key(&value) {
++            return SymVal::CrossLanePoison;
++        }
++        self.visiting.insert(value);
++        let out = self.value_inner(value, 0);
++        self.visiting.remove(&value);
++        self.memo.insert(value, out);
++        out
++    }
++
++    fn value_inner(&mut self, value: Value, depth: u8) -> SymVal {
++        if depth > MAX_DEPTH {
++            return SymVal::Unknown;
++        }
++        if let Some(&reg) = self.inputs.get(&value) {
++            return match reg {
++                Reg::S(c) if c != EXEC && c != EXEC + 1 && c != VCC && c != VCC + 1 => {
++                    SymVal::Affine {
++                        base: Some(value.0),
++                        half_coeff: 0,
++                        lo: 0,
++                        hi: 0,
++                    }
++                }
++                _ => SymVal::Unknown,
++            };
++        }
++        match self.defs.get(&value).copied() {
++            None => SymVal::Affine {
++                base: Some(value.0),
++                half_coeff: 0,
++                lo: 0,
++                hi: 0,
++            },
++            Some(Def::Phi(b, i)) => {
++                let phi = &self.p.blocks[b].phis[i];
++                let mut first = None;
++                for &arg in &phi.args {
++                    let v = self.value_inner(arg, depth + 1);
++                    match first {
++                        None => first = Some(v),
++                        Some(prev) if prev == v => {}
++                        Some(_) => return SymVal::Unknown,
++                    }
++                }
++                first.unwrap_or(SymVal::Unknown)
++            }
++            Some(Def::Inst(b, k)) => {
++                let inst = &self.p.blocks[b].insts[k];
++                self.inst_value(inst, value, depth)
++            }
++        }
++    }
++
++    fn operand(&mut self, inst: &crate::ir::Inst, op: &Operand, depth: u8) -> SymVal {
++        match *op {
++            Operand::Vector { reg, .. } => match inst.read(Reg::V(reg)) {
++                Some(v) => self.value_inner(v, depth + 1),
++                None => SymVal::Unknown,
++            },
++            Operand::Scalar { code, .. } => SymVal::Affine {
++                base: Some(1 << 20 | u32::from(code)),
++                half_coeff: 0,
++                lo: 0,
++                hi: 0,
++            },
++            Operand::Const(c) => match c {
++                125 => SymVal::Affine {
++                    base: None,
++                    half_coeff: 0,
++                    lo: 0,
++                    hi: 0,
++                },
++                128..=192 => SymVal::Affine {
++                    base: None,
++                    half_coeff: 0,
++                    lo: i64::from(c - 128),
++                    hi: i64::from(c - 128),
++                },
++                193..=208 => {
++                    let v = -i64::from(c - 192);
++                    SymVal::Affine {
++                        base: None,
++                        half_coeff: 0,
++                        lo: v,
++                        hi: v,
++                    }
++                }
++                _ => SymVal::Unknown,
++            },
++            Operand::Literal(v) => SymVal::Affine {
++                base: None,
++                half_coeff: 0,
++                lo: i64::from(v),
++                hi: i64::from(v),
++            },
++            Operand::Attr { .. } => SymVal::Unknown,
++        }
++    }
++
++    fn inst_value(&mut self, inst: &crate::ir::Inst, value: Value, depth: u8) -> SymVal {
++        let Fields::Valu(v) = &inst.fields else {
++            return SymVal::Unknown;
++        };
++        let name = inst.name();
++        let a = |s: &mut Self, i: usize| -> SymVal {
++            match v.src.get(i) {
++                Some(op) => s.operand(inst, op, depth),
++                None => SymVal::Unknown,
++            }
++        };
++        match name {
++            "v_mov_b32" => a(self, 0),
++            "v_and_b32" => {
++                let x = a(self, 0);
++                let y = a(self, 1);
++                match (konst(&x), konst(&y)) {
++                    (Some(31), _) | (_, Some(31)) => and_range(&x, &y, 31),
++                    (Some(1), _) | (_, Some(1)) => and_range(&x, &y, 1),
++                    (Some(-1), _) | (_, Some(-1)) => {
++                        if konst(&x) == Some(-1) {
++                            y
++                        } else {
++                            x
++                        }
++                    }
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_or_b32" => {
++                let x = a(self, 0);
++                let y = a(self, 1);
++                match (konst(&x), konst(&y)) {
++                    (Some(0), _) => y,
++                    (_, Some(0)) => x,
++                    _ => eval_or(&x, &y),
++                }
++            }
++            "v_lshrrev_b32" => {
++                let sh = a(self, 0);
++                let x = a(self, 1);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => shr(&x, k as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_lshr_b32" => {
++                let x = a(self, 0);
++                let sh = a(self, 1);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => shr(&x, k as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_lshlrev_b32" => {
++                let sh = a(self, 0);
++                let x = a(self, 1);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => shl(&x, k as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_lshl_b32" => {
++                let x = a(self, 0);
++                let sh = a(self, 1);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => shl(&x, k as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_add_u32" | "v_add_nc_u32" | "v_add_co_u32" | "v_add_co_ci_u32" => {
++                add(&a(self, 0), &a(self, 1))
++            }
++            "v_subrev_u32" | "v_subrev_nc_u32" | "v_subrev_co_u32" | "v_subrev_co_ci_u32" => {
++                // Reverse subtract: src1 - src0.
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                match konst(&a) {
++                    Some(c) => add(&b, &const_val(-c)),
++                    None => SymVal::Unknown,
++                }
++            }
++            "v_sub_u32" | "v_sub_nc_u32" | "v_sub_co_u32" | "v_sub_co_ci_u32" => {
++                let x = a(self, 0);
++                let y = a(self, 1);
++                match konst(&y) {
++                    Some(c) => add(&x, &const_val(-c)),
++                    None => SymVal::Unknown,
++                }
++            }
++            "v_mul_lo_u32" => {
++                let x = a(self, 0);
++                let y = a(self, 1);
++                match (konst(&x), konst(&y)) {
++                    (Some(c), _) if c >= 0 => scale(&y, c as u32),
++                    (_, Some(c)) if c >= 0 => scale(&x, c as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_mad_u32_u24" | "v_mad_i32_i24" | "v_madmk_f32" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                let c = self.operand(inst, &v.src[2], depth);
++                match (konst(&a), konst(&b)) {
++                    (Some(k), _) if k >= 0 => add(&scale(&b, k as u32), &c),
++                    (_, Some(k)) if k >= 0 => add(&scale(&a, k as u32), &c),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_add3_u32" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                let c = self.operand(inst, &v.src[2], depth);
++                add(&add(&a, &b), &c)
++            }
++            "v_add_lshl_u32" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                let sh = self.operand(inst, &v.src[2], depth);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => add(&a, &shl(&b, k as u32)),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_lshl_add_u32" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let sh = self.operand(inst, &v.src[1], depth);
++                let c = self.operand(inst, &v.src[2], depth);
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) => add(&shl(&a, k as u32), &c),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_mul_u32_u24" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                match (konst(&a), konst(&b)) {
++                    (Some(k), _) if k >= 0 => scale(&b, k as u32),
++                    (_, Some(k)) if k >= 0 => scale(&a, k as u32),
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_ashrrev_i32" | "v_ashr_i32" => {
++                let sh = if name == "v_ashrrev_i32" {
++                    self.operand(inst, &v.src[0], depth)
++                } else {
++                    self.operand(inst, &v.src[1], depth)
++                };
++                let x = if name == "v_ashrrev_i32" {
++                    self.operand(inst, &v.src[1], depth)
++                } else {
++                    self.operand(inst, &v.src[0], depth)
++                };
++                match konst(&sh) {
++                    Some(k) if (0..32).contains(&k) && konst(&x).is_none() => shr(&x, k as u32),
++                    Some(k) if (0..32).contains(&k) => match konst(&x) {
++                        Some(c) if c >= 0 => const_val(c >> k),
++                        _ => SymVal::Unknown,
++                    },
++                    _ => SymVal::Unknown,
++                }
++            }
++            "v_cndmask_b32" => {
++                let a = self.operand(inst, &v.src[0], depth);
++                let b = self.operand(inst, &v.src[1], depth);
++                if a == b {
++                    a
++                } else {
++                    SymVal::Unknown
++                }
++            }
++            "v_bfe_u32" => {
++                let x = a(self, 0);
++                let off = a(self, 1);
++                let len = a(self, 2);
++                match (konst(&off), konst(&len)) {
++                    (Some(o), Some(l)) if (0..32).contains(&o) && (1..=32).contains(&l) => {
++                        bfe(&x, o as u32, l as u32)
++                    }
++                    _ => SymVal::Unknown,
++                }
++            }
++            _ => {
++                if self.why && self.chain.contains(&value) {
++                    eprintln!("WAVE32-LDS unhandled op={name}");
++                }
++                SymVal::Unknown
++            }
++        }
++    }
++
++    /// Over-approximates which 32-lane halves can execute `(b, k)`.
++    fn access_halves(&mut self, b: usize, k: usize, all: &[bool]) -> HalfMask {
++        let guard = self.st.guards.get(b).and_then(|g| g.get(k)).copied().flatten();
++        if all.get(b).copied().unwrap_or(false) && guard.is_none() {
++            return HalfMask::BOTH;
++        }
++        let reach = self.st.reach.get(b).copied().unwrap_or(Bool::TRUE);
++        let low = self.bool_may_hold(reach, 0, &mut HashMap::new())
++            && guard.is_none_or(|gb| self.bool_may_hold(gb, 0, &mut HashMap::new()));
++        let high = self.bool_may_hold(reach, 1, &mut HashMap::new())
++            && guard.is_none_or(|gb| self.bool_may_hold(gb, 1, &mut HashMap::new()));
++        match (low, high) {
++            (false, false) => HalfMask::EMPTY,
++            (true, false) => HalfMask::LOW,
++            (false, true) => HalfMask::HIGH,
++            (true, true) => HalfMask::BOTH,
++        }
++    }
++
++    fn bool_may_hold(&mut self, b: Bool, h: i64, memo: &mut HashMap<Bool, bool>) -> bool {
++        if b == Bool::FALSE {
++            return false;
++        }
++        if b == Bool::TRUE {
++            return true;
++        }
++        if let Some(&r) = memo.get(&b) {
++            return r;
++        }
++        let Some((atom, lo, hi)) = self.st.bools.node(b) else {
++            return true;
++        };
++        let res = match self.atom_for_half(atom, h) {
++            Some(true) => self.bool_may_hold(hi, h, memo),
++            Some(false) => self.bool_may_hold(lo, h, memo),
++            None => self.bool_may_hold(lo, h, memo) || self.bool_may_hold(hi, h, memo),
++        };
++        memo.insert(b, res);
++        res
++    }
++
++    fn atom_for_half(&mut self, atom: Atom, h: i64) -> Option<bool> {
++        match atom {
++            Atom::Constant(mask) => {
++                let part = if h == 0 { mask as u32 } else { (mask >> 32) as u32 };
++                match part {
++                    0 => Some(false),
++                    u32::MAX => Some(true),
++                    _ => None,
++                }
++            }
++            Atom::Lane(val) => {
++                let &(b, i) = self.inst_of.get(&val)?;
++                let inst = &self.p.blocks[b].insts[i];
++                let Fields::Valu(v) = &inst.fields else {
++                    return None;
++                };
++                if v.abs != 0
++                    || v.neg != 0
++                    || v.opsel != 0
++                    || v.clamp
++                    || v.omod != 0
++                    || v.sdwa.is_some()
++                    || v.dpp.is_some()
++                {
++                    return None;
++                }
++                let rest = inst
++                    .name()
++                    .strip_prefix("v_cmp_")
++                    .or_else(|| inst.name().strip_prefix("v_cmpx_"))?;
++                let (Some(op0), Some(op1)) = (v.src.first(), v.src.get(1)) else {
++                    return None;
++                };
++                let (a, c) = (self.operand(inst, op0, 0), self.operand(inst, op1, 0));
++                let (
++                    SymVal::Affine {
++                        base: ba,
++                        half_coeff: ha,
++                        lo: la,
++                        hi: hia,
++                    },
++                    SymVal::Affine {
++                        base: bc,
++                        half_coeff: hc,
++                        lo: lc,
++                        hi: hic,
++                    },
++                ) = (a, c)
++                else {
++                    return None;
++                };
++                if ba != bc {
++                    return None;
++                }
++                let (a0, a1) = (la.checked_add(ha * h)?, hia.checked_add(ha * h)?);
++                let (c0, c1) = (lc.checked_add(hc * h)?, hic.checked_add(hc * h)?);
++                match rest {
++                    "lt_u32" | "lt_i32" => {
++                        if a1 < c0 {
++                            Some(true)
++                        } else if a0 >= c1 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    "le_u32" | "le_i32" => {
++                        if a1 <= c0 {
++                            Some(true)
++                        } else if a0 > c1 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    "gt_u32" | "gt_i32" => {
++                        if a0 > c1 {
++                            Some(true)
++                        } else if a1 <= c0 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    "ge_u32" | "ge_i32" => {
++                        if a0 >= c1 {
++                            Some(true)
++                        } else if a1 < c0 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    "eq_u32" | "eq_i32" => {
++                        if a0 == a1 && c0 == c1 && a0 == c0 {
++                            Some(true)
++                        } else if a1 < c0 || c1 < a0 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    "lg_u32" | "ne_u32" | "lg_i32" | "ne_i32" => {
++                        if a1 < c0 || c1 < a0 {
++                            Some(true)
++                        } else if a0 == a1 && c0 == c1 && a0 == c0 {
++                            Some(false)
++                        } else {
++                            None
++                        }
++                    }
++                    _ => None,
++                }
++            }
++            _ => None,
++        }
++    }
++}
++
++fn seed_tid_syms(threads: [u32; 3], tid: [Option<Value>; 3]) -> Vec<(Value, SymVal)> {
++    let [tx, ty, tz] = threads;
++    let mut out = Vec::new();
++    let syms: [SymVal; 3] = if tx == 64 && ty == 1 && tz == 1 {
++        [
++            affine(None, 32, 0, 31),
++            const_val(0),
++            const_val(0),
++        ]
++    } else if tz == 1 && tx > 0 && tx <= 32 && 32 % tx == 0 && ty > 0 {
++        let half_y = i64::from(32 / tx);
++        [
++            affine(None, 0, 0, i64::from(tx - 1)),
++            affine(None, half_y, 0, half_y - 1),
++            const_val(0),
++        ]
++    } else if tx > 0 && ty > 0 && tz > 0 && tx * ty <= 32 && 32 % (tx * ty) == 0 {
++        let half_z = i64::from(32 / (tx * ty));
++        [
++            affine(None, 0, 0, i64::from(tx - 1)),
++            affine(None, 0, 0, i64::from(ty - 1)),
++            affine(None, half_z, 0, half_z - 1),
++        ]
++    } else {
++        [SymVal::Unknown; 3]
++    };
++    for (opt, sym) in tid.into_iter().zip(syms) {
++        if let Some(v) = opt {
++            out.push((v, sym));
++        }
++    }
++    out
++}
++
++fn affine(base: Option<u32>, half_coeff: i64, lo: i64, hi: i64) -> SymVal {
++    if lo > hi || lo < 0 || i64::from(u32::MAX) < hi + half_coeff {
++        return SymVal::Unknown;
++    }
++    SymVal::Affine {
++        base,
++        half_coeff,
++        lo,
++        hi,
++    }
++}
++
++fn const_val(v: i64) -> SymVal {
++    SymVal::Affine {
++        base: None,
++        half_coeff: 0,
++        lo: v,
++        hi: v,
++    }
++}
++
++fn konst(v: &SymVal) -> Option<i64> {
++    match *v {
++        SymVal::Affine {
++            base: None,
++            half_coeff: 0,
++            lo,
++            hi,
++        } if lo == hi => Some(lo),
++        _ => None,
++    }
++}
++
++fn add(a: &SymVal, b: &SymVal) -> SymVal {
++    match (a, b) {
++        (SymVal::CrossLanePoison, _) | (_, SymVal::CrossLanePoison) => SymVal::CrossLanePoison,
++        (SymVal::Unknown, _) | (_, SymVal::Unknown) => SymVal::Unknown,
++        (
++            SymVal::Affine {
++                base: ba,
++                half_coeff: ha,
++                lo: la,
++                hi: hia,
++            },
++            SymVal::Affine {
++                base: bb,
++                half_coeff: hb,
++                lo: lb,
++                hi: hib,
++            },
++        ) => {
++            let base = match (ba, bb) {
++                (None, None) => None,
++                (Some(x), None) | (None, Some(x)) => Some(*x),
++                (Some(x), Some(y)) if x == y => Some(*x),
++                _ => return SymVal::Unknown,
++            };
++            let (Some(half_coeff), Some(lo), Some(hi)) = (
++                ha.checked_add(*hb),
++                la.checked_add(*lb),
++                hia.checked_add(*hib),
++            ) else {
++                return SymVal::Unknown;
++            };
++            affine(base, half_coeff, lo, hi)
++        }
++    }
++}
++
++fn eval_or(a: &SymVal, b: &SymVal) -> SymVal {
++    // `(hc*h + x) | (hc'*h + y)` for lane terms x, y whose bits sit below the
++    // half coefficient: the half bits are the OR of the two coefficients, and
++    // the offset is at most the OR of the two maxima (an over-approximation).
++    // Summing the coefficients would place a same-half OR in the wrong half.
++    match (a, b) {
++        (
++            SymVal::Affine {
++                base: None,
++                half_coeff: ha,
++                lo: 0,
++                hi: hia,
++            },
++            SymVal::Affine {
++                base: None,
++                half_coeff: hb,
++                lo: 0,
++                hi: hib,
++            },
++        ) => affine(None, *ha | *hb, 0, hia | hib),
++        _ => SymVal::Unknown,
++    }
++}
++
++fn shl(a: &SymVal, k: u32) -> SymVal {
++    if let SymVal::Affine {
++        base: None,
++        half_coeff,
++        lo,
++        hi,
++    } = *a
++    {
++        let mul = 1i64 << k;
++        if let (Some(half_coeff), Some(lo), Some(hi)) = (
++            half_coeff.checked_mul(mul),
++            lo.checked_mul(mul),
++            hi.checked_mul(mul),
++        ) {
++            return affine(None, half_coeff, lo, hi);
++        }
++    }
++    SymVal::Unknown
++}
++
++fn shr(a: &SymVal, k: u32) -> SymVal {
++    if k == 0 {
++        return *a;
++    }
++    match *a {
++        SymVal::Affine {
++            base: None,
++            half_coeff: 32,
++            lo: 0,
++            hi: 31,
++        } if k == 5 => affine(None, 1, 0, 0),
++        SymVal::Affine {
++            base: None,
++            half_coeff: 0,
++            lo,
++            hi,
++        } if lo >= 0 => affine(None, 0, lo >> k, hi >> k),
++        _ => SymVal::Unknown,
++    }
++}
++
++fn bfe(a: &SymVal, off: u32, len: u32) -> SymVal {
++    if let SymVal::Affine {
++        base: None,
++        half_coeff,
++        lo,
++        hi,
++    } = *a
++    {
++        if off == 0 && len <= 32 {
++            let mask = if len == 32 { u32::MAX as i64 } else { (1i64 << len) - 1 };
++            if hi <= mask {
++                return *a;
++            }
++            return affine(None, 0, 0, mask);
++        }
++        if off == 5 && len == 1 && half_coeff == 32 && lo == 0 && hi == 31 {
++            return affine(None, 1, 0, 0);
++        }
++    }
++    SymVal::Unknown
++}
++
++fn and_range(x: &SymVal, y: &SymVal, mask: i64) -> SymVal {
++    let base = match (x, y) {
++        (SymVal::Affine { base: b, .. }, SymVal::Affine { base: c, .. }) => match (*b, *c) {
++            (Some(v), None) | (None, Some(v)) => Some(v),
++            _ => None,
++        },
++        _ => return SymVal::Unknown,
++    };
++    affine(base, 0, 0, mask)
++}
++
++fn scale(a: &SymVal, c: u32) -> SymVal {
++    if c == 0 {
++        return const_val(0);
++    }
++    if let SymVal::Affine {
++        base: None,
++        half_coeff,
++        lo,
++        hi,
++    } = *a
++    {
++        let mul = i64::from(c);
++        if let (Some(half_coeff), Some(lo), Some(hi)) = (
++            half_coeff.checked_mul(mul),
++            lo.checked_mul(mul),
++            hi.checked_mul(mul),
++        ) {
++            return affine(None, half_coeff, lo, hi);
++        }
++    }
++    SymVal::Unknown
++}
++
++fn width(name: &str) -> Option<i64> {
++    if name.contains("b128") {
++        Some(16)
++    } else if name.contains("b96") {
++        Some(12)
++    } else if name.contains("b64") {
++        Some(8)
++    } else if name.contains("b32") {
++        Some(4)
++    } else if name.contains("b16") {
++        Some(2)
++    } else if name.contains("b8") {
++        Some(1)
++    } else {
++        None
++    }
++}
++
++fn writes(name: &str) -> bool {
++    name.starts_with("ds_write")
++        || name.contains("atomic")
++        || name.starts_with("ds_add")
++        || name.starts_with("ds_sub")
++        || name.starts_with("ds_and")
++        || name.starts_with("ds_or")
++        || name.starts_with("ds_xor")
++        || name.starts_with("ds_min")
++        || name.starts_with("ds_max")
++        || name.starts_with("ds_inc")
++        || name.starts_with("ds_dec")
++        || name.starts_with("ds_mskor")
++}
++
++/// `PLUTO_WAVE32_LDS_DISJOINT=1`: the proof over this program.
++pub(crate) fn prove(
++    p: &Program,
++    st: &Structured,
++    all: &[bool],
++    unordered: &HashSet<(usize, usize)>,
++    threads: [u32; 3],
++    tid: [Option<Value>; 3],
++) -> Result<(), Refusal> {
++    let group = threads
++        .iter()
++        .try_fold(1u32, |acc, &d| acc.checked_mul(d));
++    if group != Some(64) {
++        return Err(Refusal::UnprovenAddress);
++    }
++    let mut ev = Eval::new(p, st, threads, tid);
++    ev.collect_chain(p, unordered);
++    let mut accesses: Vec<LdsAccess> = Vec::new();
++    let mut names: Vec<&'static str> = Vec::new();
++    for (b, block) in p.blocks.iter().enumerate() {
++        for (k, inst) in block.insts.iter().enumerate() {
++            let Fields::Ds {
++                addr,
++                offset0,
++                offset1,
++                gds,
++                ..
++            } = &inst.fields
++            else {
++                continue;
++            };
++            let name = inst.name();
++            if name.starts_with("ds_swizzle") || name.contains("permute") {
++                continue;
++            }
++            if unordered.contains(&(b, k)) || *gds {
++                continue;
++            }
++            let Some(bytes) = width(name) else {
++                continue;
++            };
++            if name.contains("2st64") {
++                return Err(Refusal::UnprovenAddress);
++            }
++            let base = match addr {
++                Some(op) => ev.operand(inst, op, 0),
++                None => const_val(0),
++            };
++            if ev.why && matches!(base, SymVal::Unknown) {
++                eprintln!("WAVE32-LDS lds={name} addr_unknown");
++            }
++            let halves = ev.access_halves(b, k, all);
++            let write = writes(name);
++            accesses.push(LdsAccess {
++                write,
++                bytes,
++                halves,
++                addr: add(&base, &const_val(i64::from(*offset0))),
++            });
++            names.push(name);
++            if name.contains("_2") {
++                accesses.push(LdsAccess {
++                    write,
++                    bytes,
++                    halves,
++                    addr: add(&base, &const_val(i64::from(*offset1))),
++                });
++                names.push(name);
++            }
++        }
++    }
++    match check_access_set(&accesses) {
++        Err(Refusal::CrossHalfOverlap) if ev.why => {
++            for (i, a) in accesses.iter().enumerate() {
++                eprintln!(
++                    "WAVE32-LDS overlap[{i}] {} write={} bytes={} halves={:?} addr={:?}",
++                    names[i], a.write, a.bytes, a.halves, a.addr
++                );
++            }
++            Err(Refusal::CrossHalfOverlap)
++        }
++        other => other,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_2d_group_reconstructs_the_flat_tid() {
++        let syms = seed_tid_syms([8, 8, 1], [Some(Value(0)), Some(Value(1)), None]);
++        let x = syms[0].1;
++        let y = syms[1].1;
++        let flat = add(&shl(&y, 3), &x);
++        assert_eq!(
++            flat,
++            SymVal::Affine {
++                base: None,
++                half_coeff: 32,
++                lo: 0,
++                hi: 31
++            }
++        );
++        assert_eq!(shr(&flat, 5), affine(None, 1, 0, 0));
++        assert_eq!(and_range(&flat, &flat, 31), affine(None, 0, 0, 31));
++    }
++
++    #[test]
++    fn poison_and_unknown_win_over_affine() {
++        let a = affine(None, 32, 0, 31);
++        assert_eq!(add(&a, &SymVal::CrossLanePoison), SymVal::CrossLanePoison);
++        assert_eq!(add(&a, &SymVal::Unknown), SymVal::Unknown);
++        assert_eq!(shl(&a, 30), SymVal::Unknown, "overflow widens");
++    }
++
++    #[test]
++    fn an_or_keeps_a_shared_half_coefficient() {
++        let a = affine(None, 32, 0, 31);
++        // `(32h+x) | (32h+y)` stays in the same half: 32h, not 64h.
++        assert_eq!(eval_or(&a, &a), affine(None, 32, 0, 31));
++        // `(128h+x) | (4y)` keeps the 128 coefficient.
++        assert_eq!(
++            eval_or(&affine(None, 128, 0, 124), &affine(None, 0, 0, 31)),
++            affine(None, 128, 0, 127)
++        );
++    }
++}
+--- a/crates/pluto-shader/src/emit/mod.rs
++++ b/crates/pluto-shader/src/emit/mod.rs
+@@ -93,6 +93,7 @@
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
+ mod lower;
++mod wave_lds_adapter;
+ mod wave_lds_disjoint;
+ mod own_bits;
+ #[cfg(all(test, windows))]
+--- a/crates/pluto-shader/src/emit/lower.rs
++++ b/crates/pluto-shader/src/emit/lower.rs
+@@ -1813,10 +1813,42 @@
+                             })
+                         });
+                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
++                        let mut lds_disjoint = false;
+                         if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered) {
+                             lds_meet = Some((all.clone(), meet));
+                             lds_ok = true;
+                         }
++                        // `PLUTO_WAVE32_LDS_DISJOINT=1`: a sound static proof
++                        // that the halves never share LDS, then no split or
++                        // exchange is needed for the LDS itself.
++                        if !lds_ok && super::wave_lds_disjoint::on() {
++                            let mut tid = [None; 3];
++                            for &(val, input) in &x.io.inputs {
++                                if let Input::ThreadIdInGroup(c) = input {
++                                    let c = usize::from(c);
++                                    if c < 3 {
++                                        tid[c] = Some(val);
++                                    }
++                                }
++                            }
++                            let proved = super::wave_lds_adapter::prove(
++                                p,
++                                x.st,
++                                &all,
++                                &lds_order.unordered,
++                                cs.threads,
++                                tid,
++                            );
++                            if std::env::var_os("PLUTO_WAVE_WHY").is_some()
++                                && let Err(why) = &proved
++                            {
++                                eprintln!("WAVE32-LDS why={why:?}");
++                            }
++                            if proved.is_ok() {
++                                lds_ok = true;
++                                lds_disjoint = true;
++                            }
++                        }
+                         if !lds_ok {
+                             // (the blocks whose LDS accesses not every lane runs: with the
+                             // branches around them taken wave-wide they get their barriers)
+@@ -1830,7 +1862,7 @@
+                         }
+                         if lds_ok {
+                             wave = 32;
+-                            split_lds = s.lds_dwords > 0 && group > 32;
++                            split_lds = s.lds_dwords > 0 && group > 32 && !lds_disjoint;
+                             if crosses {
+                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
+                                 // numbers go through two exchange dwords past the program's LDS

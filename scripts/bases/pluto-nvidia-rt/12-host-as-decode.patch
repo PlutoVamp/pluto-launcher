@@ -1,0 +1,324 @@
+diff --git a/crates/pluto-hle/src/modules/host_as.rs b/crates/pluto-hle/src/modules/host_as.rs
+index 9c5b3e9..63e3152 100644
+--- a/crates/pluto-hle/src/modules/host_as.rs
++++ b/crates/pluto-hle/src/modules/host_as.rs
+@@ -48,10 +48,28 @@ use std::time::Instant;
+ /// the case ignored).
+ pub const BUILDER_DLL: &str = "xboxbvhbuilder.dll";
+ 
+-/// `PLUTO_RT_HOST_AS=1`: the hook is on.
++/// `PLUTO_RT_HOST_AS=1`: the hook is on. `=2` is the hook and the
++/// one-shot dump ([`dumping`]): the same pass-through, one look more.
+ fn on() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "1" || v == "2"))
++}
++
++/// `PLUTO_RT_HOST_AS=2`: the hook is on and the first three batched
++/// calls are dumped, one shot, to settle the geometry description's
++/// layout. The S1a arm (F-0118) found the fields past a geometry entry's
++/// kind reading as something else than this module's guess: every entry
++/// landed in the `index format` doubt, triangles and boxes read 0, and
++/// the bytes the guess implied ran to 14-81 TB/s — a size no stride and
++/// vertex count could name, the title's addresses being what its windows
++/// say they are (6-40 GB each). So the slot the guess read as the vertex
++/// stride holds an address-scale value, and the entry's fields sit in
++/// another order than the PC build description's. Rather than guess
++/// again, the dump hands the next arm the bytes: numbers and hex words
++/// only, no string of the title's ever enters the log.
++fn dumping() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "2"))
+ }
+ 
+ /// A build description's kinds: a list of instances (top level), or
+@@ -438,12 +456,12 @@ mod hook {
+     //! The pass-through wrappers and the resolver that installs them.
+ 
+     use std::ffi::c_void;
+-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+ 
+     use pluto_loader::{ImportResolver, Provenance, Resolution};
+     use pluto_pe::ImportSymbol;
+ 
+-    use super::{BUILDER_DLL, on};
++    use super::{BUILDER_DLL, dumping, on};
+ 
+     /// The builder's methods, as the title imports them (its C++ names,
+     /// mangled): the single build, the batched build and the structure
+@@ -553,6 +571,133 @@ mod hook {
+         Some(unsafe { read(at as *const u8) })
+     }
+ 
++    /// The batched calls dumped so far ([`dump_batched`]'s one shot).
++    static DUMPED: AtomicU32 = AtomicU32::new(0);
++
++    /// `bytes` as 8-byte little-endian hex words, four to a line, the
++    /// row's offset beside them: every field of the shapes in question
++    /// is 4 or 8 bytes, so the words name their own boundaries. Numbers
++    /// only — the log takes none of the title's strings.
++    fn words_lines(bytes: &[u8], indent: &str, tag: &str) -> String {
++        let mut out = String::new();
++        for (row, chunk) in bytes.chunks(32).enumerate() {
++            let words = chunk
++                .chunks(8)
++                .map(|word| {
++                    let mut whole = [0u8; 8];
++                    whole[..word.len()].copy_from_slice(word);
++                    format!("{:#018x}", u64::from_le_bytes(whole))
++                })
++                .collect::<Vec<_>>();
++            out.push_str(&format!(
++                "{indent}{tag} +{:#06x}: {}\n",
++                row * 32,
++                words.join(" ")
++            ));
++        }
++        out
++    }
++
++    /// The dump of one batched call's own words: which of the one shot it
++    /// is, the `count` it named, and its element array's first bytes.
++    /// Pure — the bytes are given, nothing is read here.
++    fn dump_text(which: u32, count: u32, elements: &[u8]) -> String {
++        format!(
++            "dump {which} of 3, a batched call: count {count}; its elements, 8-byte words:\n{}",
++            words_lines(elements, "  ", "elements")
++        )
++    }
++
++    /// The dump of the first geometry entry one bottom-level description
++    /// names: the description's own words first — the shape the counting
++    /// already trusts — then how the entry was found, its address, and
++    /// its first bytes. Pure — the bytes are given.
++    fn entry_text(
++        element: u32,
++        desc: &super::BuildDesc,
++        entry_at: u64,
++        by_pointer: bool,
++        entry: &[u8],
++    ) -> String {
++        let how = if by_pointer {
++            "a pointer's pointee"
++        } else {
++            "an array element"
++        };
++        format!(
++            "element {element}: bottom-level, flags {:#x}, names {} geometries (layout {}, \
++             list at {:#x}), dest {:#x}, source {:#x}, scratch {:#x}; its geometry entry 0, \
++             {how}, at {:#x}, 8-byte words:\n{}",
++            desc.flags,
++            desc.count,
++            desc.layout,
++            desc.list,
++            desc.dest,
++            desc.source,
++            desc.scratch,
++            entry_at,
++            words_lines(entry, "  ", "entry")
++        )
++    }
++
++    /// One shot ([`super::dumping`]): dumps the first three batched calls
++    /// that carry descriptions — each call's count, its element array's
++    /// first 256 bytes, and the first 256 bytes of the geometry entry a
++    /// bottom-level description in it names — as numbers and hex words
++    /// only, so the next arm settles the entry's layout from the bytes.
++    /// `true`: this call was one of the three. A call with no elements,
++    /// a wild count or a spent shot dumps nothing and spends no slot.
++    /// Nothing is written, refused or altered: the reads are the same
++    /// ones the callee makes moments later, save the 256 bytes past
++    /// them — the look this dump exists for, three calls once, in the
++    /// one arm that asked for it.
++    fn dump_batched(count: u32, elements: *const u8) -> bool {
++        if !dumping() || elements.is_null() || count == 0 || count > super::DECODE_CAP {
++            return false;
++        }
++        let which = DUMPED.fetch_add(1, Relaxed);
++        if which >= 3 {
++            return false;
++        }
++        // The elements' first 256 bytes — all of them when fewer than
++        // that — the same array the callee walks.
++        // SAFETY: the call's own callee reads the same elements.
++        let take = (80 * count as usize).min(256);
++        let bytes = unsafe { std::slice::from_raw_parts(elements, take) };
++        tracing::info!(
++            "host structures dump (PLUTO_RT_HOST_AS=2): {}",
++            dump_text(which + 1, count, bytes)
++        );
++        for k in 0..count as usize {
++            // SAFETY: the same element the callee reads.
++            let desc = unsafe { read::<super::BuildDesc>(elements.add(80 * k)) };
++            if desc.kind != super::BOTTOM || desc.count == 0 || desc.list == 0 {
++                continue;
++            }
++            let (entry_at, by_pointer) = match desc.layout {
++                super::ARRAY => (desc.list, false),
++                // SAFETY: the callee dereferences the same pointer.
++                super::POINTERS => {
++                    let pointed = unsafe { (desc.list as *const u64).read_unaligned() };
++                    if pointed == 0 {
++                        continue;
++                    }
++                    (pointed, true)
++                }
++                _ => continue,
++            };
++            // SAFETY: the entry the callee itself reads first; the bytes
++            // past it are the look this dump exists for.
++            let entry = unsafe { std::slice::from_raw_parts(entry_at as *const u8, 256) };
++            tracing::info!(
++                "host structures dump (PLUTO_RT_HOST_AS=2): {}",
++                entry_text(k as u32, &desc, entry_at, by_pointer, entry)
++            );
++            break;
++        }
++        true
++    }
++
+     /// Counts one wrapped call (of [`NAMES`][`i`]) and the `count` build
+     /// descriptions it carries at `at`, `stride` bytes apart — the single
+     /// build's description alone, the batched call's elements (a
+@@ -618,6 +763,10 @@ mod hook {
+         // The batched call's element: the 48-byte description first, then
+         // the call's own 32 bytes (a post-build count and pointer, an
+         // options stream) — 80 in all.
++        // The one-shot look first (`PLUTO_RT_HOST_AS=2`): the bytes that
++        // settle the geometry entry's layout, before the counting reads
++        // them its own way.
++        dump_batched(count, elements);
+         note_call(1, count, elements, 80);
+         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8) =
+             // SAFETY: as above.
+@@ -664,7 +813,7 @@ mod hook {
+     #[cfg(test)]
+     mod tests {
+         use super::*;
+-        use super::super::{ARRAY, BOTTOM, BuildDesc, TOP, sums};
++        use super::super::{ARRAY, BOTTOM, BuildDesc, DECODE_CAP, POINTERS, TOP, sums};
+         use pluto_pe::ImportSymbol;
+ 
+         fn name(n: &str) -> ImportSymbol {
+@@ -816,6 +965,119 @@ mod hook {
+             let s = sums(std::mem::take);
+             assert_eq!(s.doubt_batch, 2);
+         }
++
++        /// A synthetic batched call for the dump's tests: one element
++        /// that names two geometry entries, in an array of five (the
++        /// dump's 256-byte look stays inside it). All of it is this
++        /// test's own making — no game data.
++        fn synthetic_call() -> ([u8; 80], BuildDesc, [u8; 56 * 5]) {
++            // Synthetic geometry entries, seven 8-byte words each, their
++            // words numbered so the dumped hex names each offset.
++            let mut entries = [0u8; 56 * 5];
++            for (k, word) in entries.chunks_exact_mut(8).enumerate() {
++                word.copy_from_slice(&(k as u64).to_le_bytes());
++            }
++            let desc = BuildDesc {
++                dest: 0x5800_4000,
++                kind: BOTTOM,
++                flags: 0x20,
++                count: 2,
++                layout: ARRAY,
++                list: entries.as_ptr() as u64,
++                source: 0,
++                scratch: 0x5800_5000,
++            };
++            let mut elements = [0u8; 80];
++            // SAFETY: a local description of our own, no game data.
++            elements[..48].copy_from_slice(unsafe {
++                std::slice::from_raw_parts(std::ptr::from_ref(&desc).cast(), 48)
++            });
++            (elements, desc, entries)
++        }
++
++        /// The one-shot dump (`PLUTO_RT_HOST_AS=2`): the first three
++        /// batched calls that carry descriptions each spend one shot; a
++        /// fourth dumps nothing; and a call with no elements, a count of
++        /// nothing or a wild count spends no shot at all. A pointer list
++        /// is followed to its pointee, an array read where it lies.
++        #[test]
++        fn the_dump_fires_for_the_first_three_batched_calls_only() {
++            DUMPED.store(0, Relaxed);
++            let (elements, _desc, _entries) = synthetic_call();
++            for _ in 0..3 {
++                assert!(
++                    dump_batched(1, elements.as_ptr()),
++                    "a call with elements dumps"
++                );
++            }
++            assert!(
++                !dump_batched(1, elements.as_ptr()),
++                "the fourth call dumps nothing"
++            );
++            // A call without elements, or with a count the cap refuses,
++            // spends none of the three shots.
++            DUMPED.store(0, Relaxed);
++            assert!(!dump_batched(1, std::ptr::null()), "no elements, no dump");
++            assert!(
++                !dump_batched(0, elements.as_ptr()),
++                "nothing named, no dump"
++            );
++            assert!(
++                !dump_batched(DECODE_CAP + 1, elements.as_ptr()),
++                "a wild count, no dump"
++            );
++            assert!(
++                dump_batched(1, elements.as_ptr()),
++                "the calls above spent no shot"
++            );
++            // A pointer list: the entry the first pointer names is read
++            // where the pointer says, not where the list lies.
++            DUMPED.store(0, Relaxed);
++            let mut pointers = [0u8; 8];
++            pointers.copy_from_slice(&(_entries.as_ptr() as u64).to_le_bytes());
++            let mut by_pointer = _desc;
++            by_pointer.layout = POINTERS;
++            by_pointer.list = pointers.as_ptr() as u64;
++            let mut elements = elements;
++            // SAFETY: as above, a local description of our own.
++            elements[..48].copy_from_slice(unsafe {
++                std::slice::from_raw_parts(std::ptr::from_ref(&by_pointer).cast(), 48)
++            });
++            assert!(
++                dump_batched(1, elements.as_ptr()),
++                "a pointer list dumps too"
++            );
++        }
++
++        /// The dump's text is numbers and hex words only, and names what
++        /// it holds: which shot, the count the call named, the
++        /// description's own words, the entry's address, how it was
++        /// found, and the entry's words themselves.
++        #[test]
++        fn the_dump_text_names_the_count_the_addresses_and_the_words() {
++            let (elements, desc, entries) = synthetic_call();
++            let elements_text = dump_text(2, 7, &elements);
++            assert!(elements_text.contains("dump 2 of 3"), "{elements_text}");
++            assert!(elements_text.contains("count 7"), "{elements_text}");
++            // The description's own first words, as the dump sees them:
++            // where the built structure goes, then kind and flags.
++            assert!(
++                elements_text.contains("0x0000000058004000"),
++                "{elements_text}"
++            );
++            assert!(
++                elements_text.contains("0x0000002000000001"),
++                "{elements_text}"
++            );
++            let text = entry_text(0, &desc, desc.list, false, &entries);
++            assert!(text.contains("element 0"), "{text}");
++            assert!(text.contains("names 2 geometries"), "{text}");
++            assert!(text.contains("an array element"), "{text}");
++            assert!(text.contains(&format!("at {:#x}", desc.list)), "{text}");
++            assert!(text.contains("0x0000000000000003"), "{text}");
++            let pointed = entry_text(0, &desc, 0x5800_5678, true, &entries);
++            assert!(pointed.contains("a pointer's pointee"), "{pointed}");
++        }
+     }
+ }
+ 

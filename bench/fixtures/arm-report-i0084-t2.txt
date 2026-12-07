@@ -1,0 +1,32 @@
+== performance (66 frame reports over 332 s)
+  fps                   24.4 median, 19.7 low (p10), 14.8 worst 5 s
+  ms/frame              41.1   30 fps = 33.3
+  preparing (CPU)       24.5 ms
+    copies              11.8 ms, 37 MB
+    textures            1.6 ms, 20 MB
+  on the GPU            2.5 ms
+  copying back          11.4 ms, 11 MB
+  card queue busy       96 % of the time something of ours queued   submitting thread waited 2.4 ms/frame for the card
+== shaders and pipelines
+  shader cache          4751 from the cache, 0 translated this run   0 translated while measured
+  host pipelines        2303 made, 2229 loaded from the cache, 4538 started early
+    made while measured 3   each a possible hitch
+  being made            0 median, 0 most   pipelines compiling; their draws wait
+  first binds           510 while measured   pipelines met for the first time
+  draws dropped         595/frame without a host pipeline, 792 left out on purpose (ray tracing)
+  untranslatable        7 shaders: 18d957e62926ed3e, 407eca669212d400, 57f1b81de55c2842, 5e3dd99e0f067aee, 6871d6e4b3ac9a10, 6b82bc7d22016cb5, ae0deeafe219c15c   wave64 programs, no wave32 lowering
+  unmade pipelines      method 0x1c8: 16384 calls, method 0x218: 2048 calls   the title goes without them
+  title's own fallbacks 29 FSR passes the title builds again (its prebuilt ones are refused)
+== queues
+  textures waiting      4006 median, 12750 most   not on the card yet: grey, old or black stand-ins
+  upload queue          74 due, oldest 5396 frames, 324 at most waiting for memory
+  texture room          no room 37 of 65 looks   last: 6638 MB in use + 0 MB kept for targets against 6395 MB
+  submission queue      7.0 in line median, 47 most
+== ray tracing (title memory by address)
+  structure memory      5 pages (0 MB), 4 copies
+  dispatches            16/frame read by address, 0/frame build structures
+  pages missing         0/frame had no copy, 0/frame turned down   read as zeros: wrong or black ray-traced light
+== warnings while measured
+     86  WARN pluto_gpu::draw: a texture picked by index changed after its upload with nothing to tell of it: uploaded 
+      1  WARN pluto_gpu::descriptor::host: buffer view not on an element of its host copy offset=N element=N
+      1  WARN pluto_gpu::descriptor::host: unordered buffer view not on an element of its host copy offset=N element=N

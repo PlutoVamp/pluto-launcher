@@ -1,0 +1,116 @@
+<section class="section">
+  <p class="kicker">Xbox Series game on Linux · NVIDIA · public alpha · GPL-3.0-or-later</p>
+  <h1>Pluto Launcher</h1>
+  <p class="lead">
+    Play an Xbox Series game you own on Linux, on an NVIDIA card. One setup command, then one click in your app menu.
+    It runs the game through Proton and an open-source compatibility layer, tuned for one PC with an RTX 5070 (12 GB).
+    You bring your own copy of the game and <span class="mono">d3dcompiler_47.dll</span>; no game files are in the repository.
+  </p>
+  <div class="action-row">
+    {{DOWNLOAD_CTA}}
+    <a class="btn btn-primary" href="{{BASE}}/architecture/">Install it</a>
+    <a class="btn" href="{{BASE}}/capabilities/">What it can do</a>
+    <a class="btn" href="{{BASE}}/ledger/">Read the experiment ledger →</a>
+    <a class="btn" href="https://github.com/PlutoVamp/pluto-launcher" target="_blank" rel="noopener">Source on GitHub</a>
+    {{SUPPORT_CTA}}
+  </div>
+
+  <div class="callout">
+    <h3>{{ALPHA_LABEL}}</h3>
+    <p>{{ALPHA_PROFILE}}.</p>
+    <p>{{ALPHA_SOAK}} <span class="mono muted">{{ALPHA_SOAK_SOURCE}}</span></p>
+    <p>{{ALPHA_CAVEAT}} <span class="mono muted">{{ALPHA_CAVEAT_SOURCE}}</span></p>
+  </div>
+
+  <div class="spec-strip">
+    <strong>Test PC:</strong> {{TESTBED}} <span class="muted">({{TESTBED_SOURCE}})</span>
+  </div>
+</section>
+
+<section class="section" id="clean-room">
+  <h2>Clean room, and where it stops</h2>
+  <p class="muted">What is claimed, and what enforces it. The full text is in the README.</p>
+  <ul class="checklist">
+    <li><strong>No game material is stored here.</strong> The asset policy bars the game's files and assets, its executable or any part of it, and anything derived from them. A pre-commit hook rejects staged files by type, size, binary signature and long encoded runs; it is switched on in the maintainer's checkout. The policy allows only build hashes, short byte signatures that locate a function, per-build offsets of hooked functions under names we chose, and small interoperability constants we wrote, with one named exception: the BCPack constant tables that upstream ships.</li>
+    <li><strong>Behaviour is described in words first.</strong> Hooks are written against a description of what the title does, with a test that can fail, and nothing copied from a binary-annotation project. This is kept by review, not by a tool.</li>
+    <li><strong>The runtime is not clean-room.</strong> It is built by applying our patches to GPL-3.0 sources (foxhound, upstream), so the patched tree and every binary built from it are derivative works and stay GPL-3.0.</li>
+  </ul>
+</section>
+
+<section class="section">
+  <h2>Where the project stands</h2>
+  <p class="muted">Gates in order, as of {{STATUS_AS_OF}}. Each row names the file it is read from.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Gate</th>
+          <th>Status</th>
+          <th>What is measured</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{GATE_ROWS}}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section">
+  <h2>{{FRAME_TITLE}}</h2>
+  <div class="split-60-40">
+    <div>
+      <p>{{FRAME_TEXT}}</p>
+      <p class="muted">Lowering graphics settings does not move it. The benchmark harness (<span class="mono">bench/</span>) measures paired runs, with the pass and fail rule written before the run, and records every arm in the experiment ledger.</p>
+    </div>
+    <div class="panel panel-accent">
+      <h3>Level-camera gate, shipped default, 720p</h3>
+      <ul class="readout-list">
+        {{FRAME_ROWS}}
+      </ul>
+      <p class="mono muted">{{FRAME_SOURCE}}</p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <h2>Tried and dropped</h2>
+  <p class="muted">Ideas tested under a gate written first, and discarded when they made things worse. <span class="mono">{{REJECTED_SOURCE}}</span> · <a href="{{BASE}}/ledger/">All {{TOTAL_RUNS}} public runs →</a></p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Lever</th>
+          <th>Verdict</th>
+          <th>Measured reason</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{REJECTED_ROWS}}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section">
+  <h2>Latest public runs</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Timestamp (UTC)</th>
+          <th>Arm</th>
+          <th>Verdict</th>
+          <th class="num">Secs</th>
+          <th class="num">FPS median</th>
+          <th class="num">p50 ms</th>
+          <th class="num">p95 ms</th>
+          <th class="num">VRAM MB</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{PREVIEW_ROWS}}
+      </tbody>
+    </table>
+  </div>
+</section>

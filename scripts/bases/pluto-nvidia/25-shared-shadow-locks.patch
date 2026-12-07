@@ -1,0 +1,284 @@
+From 929b17182d5e5ae7d7532ee728ec3bc053bc5d8d Mon Sep 17 00:00:00 2001
+From: CreepyTobi
+Date: Fri, 27 Nov 2026 20:34:31 +0100
+Subject: [PATCH] Port upstream Belobug-AMD #443: List threads no longer
+ queue behind exact and loose copies being made; same page mappings are not
+ redone (opt-in)
+
+shadow::exact(): hits take a shared lock, the sweep of kept copies
+comes only once the map has doubled since the last one (it ran on every
+miss), and the host buffer is made outside the lock. shadow::loose():
+the window is chosen under the shared lock with tails or a finer grid
+too, and a new window is made outside the lock. Upstream (12 GB NVIDIA):
+list threads' waits on EXACT 20.5% -> ~0-3%, on LOOSE 11-16% -> ~0-1%.
+
+xmem::change() passing over a page asked to show what it shows already
+is opt-in here (PLUTO_MAP_SAME=1; upstream on by default, but not
+measured in the game).
+
+(pluto-linux-av 7372c76)
+
+Co-Authored-By: Claude Opus 5.5
+Claude-Session: https://claude.ai/code/session_011E3imKzjNhFo4qDM5vuLSv
+---
+ crates/pluto-gpu/src/shadow.rs       | 96 ++++++++++++++++++++------
+ crates/pluto-hle/src/modules/xmem.rs | 54 ++++++++++++++-
+ 2 files changed, 125 insertions(+), 25 deletions(-)
+
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index 5676bb3a..5c51e56f 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -5539,14 +5539,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
+         }
+     };
+     // The window is there already (nearly always): readers share the lock.
+-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
++    // With tails or a finer grid the window to take is chosen among those
++    // there; that choice is made under the shared lock too (it was made
++    // only under the write lock, which every list thread then queued for:
++    // 16.5% of their time in profile belobug-9), and the write lock is
++    // taken only to make a window.
++    {
+         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+-        if let Some(shadow) = map.get(&named) {
++        let key = if unsized_ask && tails() {
++            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
++            longest_tail(there, address, end)
++        } else if any && fine() && !unsized_ask {
++            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
++            holder(there, address, end).or(Some(named))
++        } else {
++            Some(named)
++        };
++        if let Some(shadow) = key.and_then(|key| map.get(&key)) {
+             note(shadow);
+             return Some(shadow.clone());
+         }
+     }
+-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+     let (start, len) = if unsized_ask && tails() {
+         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+@@ -5563,13 +5577,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
+         note(shadow);
+         return Some(shadow.clone());
+     }
++    // The window is made without the lock (driver calls: every reader
++    // queued behind them, 15.6% of the list threads in profile belobug-10)
++    // and put in after, unless another thread put the same one in meanwhile.
++    drop(map);
++    let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
++        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++        if let Some(theirs) = map.get(&(start, len)) {
++            note(theirs);
++            return Some(theirs.clone());
++        }
++        note(&shadow);
++        map.insert((start, len), shadow.clone());
++        Some(shadow)
++    };
+     // In place, if asked for and the window's memory can be opened: the
+     // window is the title's own memory, with nothing to copy.
+     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+-        note(&shadow);
+-        map.insert((start, len), shadow.clone());
+-        return Some(shadow);
++        return finish(shadow);
+     }
+     // One buffer in the card's memory, filled by the CPU through the bus.
+     if let Some((buffer, data)) = window_mapped_for(len) {
+@@ -5580,9 +5606,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
+         shadow.window = true;
+         shadow.mapped = true;
+         let shadow = Arc::new(shadow);
+-        note(&shadow);
+-        map.insert((start, len), shadow.clone());
+-        return Some(shadow);
++        return finish(shadow);
+     }
+     let (buffer, data) = host()?.shared_buffer(len)?;
+     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+@@ -5618,15 +5642,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
+     if shadow.card.is_some() {
+         carded(&shadow);
+     }
+-    note(&shadow);
+-    map.insert((start, len), shadow.clone());
+-    Some(shadow)
++    finish(shadow)
+ }
+ 
+ /// Copies of single buffer views' own bytes ([`exact`]), by (start,
+ /// bytes), each with the asking that last took it; and the askings so far.
+ #[allow(clippy::type_complexity)]
+-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
++static EXACT: RwLock<BTreeMap<(u64, u64), (Arc<Shadow>, AtomicU64)>> = RwLock::new(BTreeMap::new());
++
++/// The askings of [`exact`] so far (its clock for "not asked for lately").
++static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
++
++/// The size of [`EXACT`]'s map at which its next sweep comes.
++static EXACT_SWEEP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+ /// Since the last frame line: askings for such copies, and copies made.
+ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -5658,28 +5686,50 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+         return None;
+     }
+     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+-    let (tick, map) = &mut *guard;
+-    *tick += 1;
+-    let now = *tick;
+-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+-        *used = now;
++    let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
++    // Found (nearly always): under the shared lock, so that list threads
++    // asking at once do not queue (6.7% of their time in profile belobug-10).
++    {
++        let map = EXACT.read().unwrap_or_else(|e| e.into_inner());
++        if let Some((shadow, used)) = map.get(&(address, len)) {
++            used.store(now, Ordering::Relaxed);
++            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
++            return Some(shadow.clone());
++        }
++    }
++    let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
++    if let Some((shadow, used)) = map.get(&(address, len)) {
++        used.store(now, Ordering::Relaxed);
+         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+         return Some(shadow.clone());
+     }
+-    if map.len() >= MANY {
++    // The sweep looks at every copy kept (two COM calls each) under the
++    // lock every list thread takes here: done on every miss, with ~2,700
++    // kept, it was a fifth of the list threads' time (profile belobug-6).
++    // Now only once the map has doubled since the last sweep.
++    if map.len() >= EXACT_SWEEP_AT.load(Ordering::Relaxed).max(MANY) {
+         // Held by the map alone (no list), its buffer by the copy alone (no
+         // slot shows it), and not asked for lately.
+         map.retain(|_, (shadow, used)| {
+-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
++            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || used.load(Ordering::Relaxed) + LATELY > now
+         });
++        EXACT_SWEEP_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
+     }
++    // The host buffer is made without the lock (a driver call), and the
++    // map asked again after: a thread that made the same copy meanwhile wins.
++    drop(map);
+     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+     // SAFETY: a live buffer.
+     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+-    map.insert((address, len), (shadow.clone(), now));
++    let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
++    if let Some((theirs, used)) = map.get(&(address, len)) {
++        used.store(now, Ordering::Relaxed);
++        theirs.used.store(crate::host::moment(), Ordering::Relaxed);
++        return Some(theirs.clone());
++    }
++    map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
+     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+     OWN_MADE.fetch_add(1, Ordering::Relaxed);
+     Some(shadow)
+@@ -5696,7 +5746,7 @@ pub(crate) fn exact_line(frames: f64) {
+     if asked == 0 {
+         return;
+     }
+-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
++    let kept = EXACT.read().unwrap_or_else(|e| e.into_inner()).len();
+     tracing::info!(
+         "buffer views off their copy's elements (they were refused and read zeros; PLUTO_VIEW_BYTES=0 refuses them again): \
+          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+diff --git a/crates/pluto-hle/src/modules/xmem.rs b/crates/pluto-hle/src/modules/xmem.rs
+index 287bfc48..b079f482 100644
+--- a/crates/pluto-hle/src/modules/xmem.rs
++++ b/crates/pluto-hle/src/modules/xmem.rs
+@@ -1614,6 +1614,22 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
+ /// Pages changed under the locks at once.
+ const GROUP: usize = 64;
+ 
++/// Whether [`change`] passes over pages asked to show what they show
++/// already (`PLUTO_MAP_SAME=1`; off by default here: upstream had not
++/// measured it in the game yet).
++fn map_same_skip() -> bool {
++    #[cfg(test)]
++    return true;
++    #[cfg(not(test))]
++    {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("PLUTO_MAP_SAME").is_some_and(|v| v != "0"))
++    }
++}
++
++/// Pages passed over by [`change`] since the start ([`map_same_skip`]).
++pub(crate) static MAP_SAME: AtomicU64 = AtomicU64::new(0);
++
+ /// How many threads map a group of pages side by side (`PLUTO_MAP_THREADS`;
+ /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
+ /// mapping takes little of the time, [`WIDE`] while the title streams as fast
+@@ -1704,10 +1720,11 @@ impl Drop for Busy {
+             static SAID: AtomicU64 = AtomicU64::new(0);
+             if asked_threads().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                 tracing::info!(
+-                    "title pages are mapped by {} (PLUTO_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls",
++                    "title pages are mapped by {} (PLUTO_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls; pages asked to show what they showed already, passed over so far: {}",
+                     if is { "several threads" } else { "the caller alone" },
+                     all as f64 / 1e6,
+-                    window.as_secs_f64() * 1e3
++                    window.as_secs_f64() * 1e3,
++                    MAP_SAME.load(Ordering::Relaxed)
+                 );
+             }
+         }
+@@ -1756,6 +1773,24 @@ impl Op {
+ /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
+ /// held.
+ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
++    // A page asked to show what it shows already (same section, same page
++    // of it, a view of that page alone): nothing to unmap or map. Mapping
++    // it again would also make it read-write, losing the write guards on
++    // it, and every such pair of calls queues for the kernel's lock with
++    // the guards' protection changes (the title's main thread spent ~32% of
++    // its time in mapping calls, profiles belobug-11/12).
++    // `PLUTO_MAP_SAME=1`; unset or 0: mapped again, as before.
++    if map_same_skip() {
++        let before = ops.len();
++        ops.retain(|op| {
++            let Some(want) = &op.slice else { return true };
++            !matches!(physical.views.get(&op.at), Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
++        });
++        MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
++        if ops.is_empty() {
++            return true;
++        }
++    }
+     for op in &mut ops {
+         let there = physical
+             .views
+@@ -3464,6 +3499,21 @@ mod tests {
+                 assert_eq!(first(k).read(), 5);
+             }
+         }
++        // The same mappings asked for again: nothing to change, the pages
++        // are passed over (when mapped side by side) and still alias.
++        let same_before = MAP_SAME.load(Ordering::Relaxed);
++        assert!(map_aliases(&[(to, from, half)]));
++        if side_by_side() > 1 {
++            assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + (N / 2) as u64);
++        }
++        for k in 0..N / 2 {
++            // SAFETY: mapped read-write.
++            unsafe {
++                assert_eq!(first(N + k).read(), first(k).read());
++                first(N + k).write(9);
++                assert_eq!(first(k).read(), 9);
++            }
++        }
+         // An address twice: the last one counts; page 0 unmaps.
+         let to = [at(0), at(1), at(0), at(2), at(3), at(0)];
+         let what = [pages[5], pages[6], 0, 0, pages[7], pages[8]];

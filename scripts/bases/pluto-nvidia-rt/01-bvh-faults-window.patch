@@ -1,0 +1,56 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -169,8 +169,11 @@
+     free: Vec<(usize, usize)>,
+     /// Copies of title buffers the builder may store in.
+     open: std::collections::HashSet<usize>,
+-    /// Pages taken from faults.
++    /// Pages taken from faults (since `faulted_from` with
++    /// `PLUTO_BVH_FAULTS_WINDOW`, else since the start).
+     faulted: usize,
++    /// The frame the `faulted` count started at.
++    faulted_from: u64,
+     /// Per host view heap (by address): the first slot of its run, and how
+     /// many copies have their view there.
+     heaps: HashMap<usize, (u32, u32)>,
+@@ -250,6 +253,7 @@
+             free: Vec::new(),
+             open: Default::default(),
+             faulted: 0,
++            faulted_from: 0,
+             heaps: HashMap::new(),
+             frame: u64::MAX,
+             refused: Default::default(),
+@@ -674,6 +678,12 @@
+             return;
+         }
+         pages.sort_unstable();
++        if let Some(window) = faults_window()
++            && self.frame.wrapping_sub(self.faulted_from) >= window
++        {
++            self.faulted_from = self.frame;
++            self.faulted = 0;
++        }
+         let mut made = 0;
+         for &page in &pages {
+             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+@@ -819,6 +829,18 @@
+     *ON.get_or_init(|| std::env::var_os("PLUTO_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+ }
+ 
++/// `PLUTO_BVH_FAULTS_WINDOW=<frames>`: the 2,048-page total of
++/// [`FAULTS_ALL`] counts again every that many frames instead of once per run
++/// (off). Once the total was reached, no page a ray faulted on was ever brought
++/// again: C1 (2026-12-06) reached it about 150 s into play. The 128 a frame
++/// of [`FAULTS`] stays.
++fn faults_window() -> Option<u64> {
++    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("PLUTO_BVH_FAULTS_WINDOW").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n > 0)
++    })
++}
++
+ /// Whether a dispatch of the builder is its program of a structure's size:
+ /// one thread, the structure's address and what to store (1: the compacted
+ /// size) as constants, a small title buffer to store into.

@@ -1,0 +1,18 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -11152,10 +11152,12 @@
+             // SAFETY: a window handle and a buffer of that length.
+             let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+             buffer.truncate(n.max(0) as usize);
+-            self.caption = Some(buffer);
++            let _ = buffer; // the title's own window text is not shown
++            let caption = format!("Pluto Launcher \u{2022} {}", crate::console::current().name());
++            self.caption = Some(caption.encode_utf16().collect());
+         }
+         let Some(caption) = &self.caption else { return };
+-        let text = format!(" | Pluto {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
++        let text = format!(" | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+         text.push(0);
+         // Setting the text waits for the window's thread (a title thread,

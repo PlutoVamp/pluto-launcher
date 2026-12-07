@@ -1,0 +1,602 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -18,6 +18,8 @@
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+ 
++mod submit_ring;
++
+ /// Resource states without the console's own bits (compression hints from
+ /// bit 25 up), which the host rejects.
+ pub(crate) fn pc_state(state: u32) -> u32 {
+@@ -3078,10 +3080,24 @@
+ }
+ 
+ /// The relay value for diagnostics, matching run.sh's default.
++/// When Pluto's startup-safe relay guard is active, reports the live numeric
++/// stage (`"1"` before the post-drain transition, `"2"` afterwards).
+ fn relay_label() -> String {
++    if let Some(stage) = submit_ring::startup_safe_label(relay_base_stage2()) {
++        return stage.to_string();
++    }
+     std::env::var("PLUTO_RELAY").unwrap_or_else(|_| "2".to_string())
+ }
+ 
++/// Static stage-2 eligibility before Pluto's startup-safe guard is applied.
++fn relay_base_stage2() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    // Stage 2 unless `PLUTO_RELAY=1` asks for the first one (the default
++    // since the walls of the first room were found drawn in every run with
++    // this set and in fewer than half without it).
++    *ON.get_or_init(|| relay() && std::env::var_os("PLUTO_RELAY").is_none_or(|v| v == "2"))
++}
++
+ /// The relay's second stage (`PLUTO_RELAY=2`): a submission that reads
+ /// title memory a flight's shaders may write (a title buffer copy, a fill
+ /// of upload memory, a texture) waits only until the flights that declared
+@@ -3089,11 +3105,29 @@
+ /// [`late_most`] lists in the air it waits until there are fewer. At `1`
+ /// both wait for everything.
+ fn relay_exact() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    // Stage 2 unless `PLUTO_RELAY=1` asks for the first one (the default
+-    // since the walls of the first room were found drawn in every run with
+-    // this set and in fewer than half without it).
+-    *ON.get_or_init(|| relay() && std::env::var_os("PLUTO_RELAY").is_none_or(|v| v == "2"))
++    submit_ring::relay_exact_with_base(relay_base_stage2())
++}
++
++/// Pluto A3: capture real submission metadata into the bounded ring immediately
++/// before `ExecuteCommandLists`. Only called when `PLUTO_SUBMIT_RING_LOG` is on.
++fn log_submit(fence: &ID3D12Fence, lists: &[Option<ID3D12CommandList>], fence_sig: u64) {
++    let cmdbuf = lists
++        .iter()
++        .find_map(|l| l.as_ref().map(|c| c.as_raw() as usize))
++        .unwrap_or(0);
++    // SAFETY: plain fence completed-value query (only when switch is enabled).
++    let fence_done = unsafe { fence.GetCompletedValue() };
++    submit_ring::record_and_maybe_echo(submit_ring::SubmitEntry {
++        seq: 0,
++        stage: if relay_exact() { 2 } else { 1 },
++        desc_heap: 0,
++        lists: u32::try_from(lists.len()).unwrap_or(u32::MAX),
++        sparse_ops: 0,
++        cmdbuf,
++        fence_sig,
++        fence_done,
++        vram_pct: 0,
++    });
+ }
+ 
+ /// Whether the pieces the relay fetches from the card's memory come over the
+@@ -5824,6 +5858,10 @@
+             if !flights.is_empty() {
+                 // SAFETY: a plain query.
+                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
++                    if submit_ring::enabled() {
++                        // SAFETY: plain fence completed-value query on device-removed path.
++                        submit_ring::flush_on_device_removed("relay_land", unsafe { self.fence.GetCompletedValue() });
++                    }
+                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                     fail(format_args!(
+                         "host GPU device removed after {} submissions sent ahead (PLUTO_RELAY={}) of {} lists{}{}",
+@@ -6496,6 +6534,20 @@
+         // and the ranges shaders write are per host copy, not per submission.
+         let mut stage = crate::timeline::span("submit: the submission lock");
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        if submit_ring::startup_safe_pending(relay_base_stage2()) {
++            let frame = crate::frame::current();
++            if submit_ring::startup_safe_should_promote(frame) {
++                // Pluto A3: drain remaining startup stage-1 flights before
++                // latching stage 2 so card_steps and relay_wait never see a
++                // mid-flight transition.
++                self.settle(&mut submitted, WHY_SYNC);
++                submit_ring::startup_safe_commit_promote();
++                tracing::info!(
++                    frame,
++                    "Pluto startup-safe relay promoted from stage 1 to stage 2 after post-drain boundary"
++                );
++            }
++        }
+         // Upscalings these lists recorded, in submission order: the next
+         // present tags the latest (frame generation).
+         for run in runs {
+@@ -6783,6 +6835,9 @@
+                 cuts.sort_unstable();
+                 cuts.dedup();
+             }
++            if submit_ring::enabled() {
++                log_submit(&self.fence, &lists, *submitted);
++            }
+             // SAFETY: closed lists; the fence is ours.
+             let signalled = unsafe {
+                 let mut from = 0;
+@@ -6798,6 +6853,10 @@
+             self.card_sent();
+             stage.next("submit: noting what is in the air");
+             if let Err(e) = signalled {
++                if submit_ring::enabled() {
++                    // SAFETY: plain fence completed-value query on signal failure path.
++                    submit_ring::flush_on_device_removed("submit_signal", unsafe { self.fence.GetCompletedValue() });
++                }
+                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+             }
+             split.part(5);
+@@ -6846,6 +6905,9 @@
+         };
+         for (i, group) in groups.iter().enumerate() {
+             *submitted += 1;
++            if submit_ring::enabled() {
++                log_submit(&self.fence, group, *submitted);
++            }
+             let started = std::time::Instant::now();
+             // SAFETY: closed lists; the fence and event are ours.
+             unsafe {
+@@ -6928,6 +6990,10 @@
+         }
+         // SAFETY: a plain query.
+         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
++            if submit_ring::enabled() {
++                // SAFETY: plain fence completed-value query on device-removed path.
++                submit_ring::flush_on_device_removed("submit", unsafe { self.fence.GetCompletedValue() });
++            }
+             fail(format_args!(
+                 "host GPU device removed after a submission of {} lists{}{}",
+                 runs.len(),
+diff --git a/crates/pluto-gpu/src/host/submit_ring.rs b/crates/pluto-gpu/src/host/submit_ring.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pluto-gpu/src/host/submit_ring.rs
+@@ -0,0 +1,451 @@
++//! Pluto startup fault diagnostics: bounded 16-entry host submission ring
++//! (`PLUTO_SUBMIT_RING_LOG`) and startup-only stage-1 relay guard
++//! (`PLUTO_RELAY_STARTUP_SAFE`).
++//!
++//! Both switches are default-OFF. When unset, the submit path performs only a
++//! cached `OnceLock` read with zero allocations, zero locks, and zero extra
++//! D3D12 queries. When enabled, ring recording runs continuously into a fixed
++//! inline 16-entry buffer (zero heap allocation on push) while live stderr
++//! echoing is gated to the configured startup sequence window (default 64).
++//!
++//! Field status for `[PLUTO-SUBMIT]` lines:
++//! - Real values read directly on the submit path: `seq`, `stage`, `lists`,
++//!   `cmdbuf` (raw COM pointer of the first host `ID3D12CommandList`),
++//!   `fence_sig`, `fence_done` (`ID3D12Fence::GetCompletedValue`).
++//! - Explicit zero placeholders (not cheaply available on the submit path; no
++//!   extra DXGI ioctl or vkd3d probe is added): `desc_heap` (vkd3d-side),
++//!   `sparse_ops` (not tracked on `Host::submit`), `vram_pct` (not cached on
++//!   `Host`, and querying `QueryVideoMemoryInfo` per submit would alter
++//!   startup timing).
++
++use std::io::{self, BufWriter, Write};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++/// Fixed ring depth matching Pluto's pre-world fault dump contract.
++pub(super) const RING_CAPACITY: usize = 16;
++
++/// Default live stderr echo cap when `PLUTO_SUBMIT_RING_LOG=1`.
++pub(super) const DEFAULT_LIVE_ECHO_LIMIT: u64 = 64;
++
++/// Default frame threshold when `PLUTO_RELAY_STARTUP_SAFE=1`.
++/// `frame::current()` counts frame waits begun (including splash/loading
++/// screens); setting `PLUTO_RELAY_STARTUP_SAFE=<N>` with `N > 1` overrides
++/// this threshold without recompiling.
++pub(super) const DEFAULT_STARTUP_SAFE_FRAMES: u64 = 16;
++
++/// One recorded host graphics-queue submission.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(super) struct SubmitEntry {
++    pub(super) seq: u64,
++    pub(super) stage: u8,
++    pub(super) desc_heap: u8,
++    pub(super) lists: u32,
++    pub(super) sparse_ops: u32,
++    pub(super) cmdbuf: usize,
++    pub(super) fence_sig: u64,
++    pub(super) fence_done: u64,
++    pub(super) vram_pct: u8,
++}
++
++impl SubmitEntry {
++    const EMPTY: Self = Self {
++        seq: 0,
++        stage: 0,
++        desc_heap: 0,
++        lists: 0,
++        sparse_ops: 0,
++        cmdbuf: 0,
++        fence_sig: 0,
++        fence_done: 0,
++        vram_pct: 0,
++    };
++
++    pub(super) fn write_line<W: Write>(&self, w: &mut W) -> io::Result<()> {
++        writeln!(
++            w,
++            "[PLUTO-SUBMIT] seq={} stage={} desc_heap={} lists={} sparse_ops={} cmdbuf=0x{:x} fence_sig={} fence_done={} vram_pct={}",
++            self.seq,
++            self.stage,
++            self.desc_heap,
++            self.lists,
++            self.sparse_ops,
++            self.cmdbuf,
++            self.fence_sig,
++            self.fence_done,
++            self.vram_pct,
++        )
++    }
++}
++
++/// Inline fixed-size 16-entry ring buffer (overwrites oldest entry on wrap,
++/// zero heap allocation).
++struct SubmitRing {
++    entries: [SubmitEntry; RING_CAPACITY],
++    next_seq: u64,
++    write_idx: usize,
++    len: usize,
++}
++
++impl SubmitRing {
++    const fn new() -> Self {
++        Self {
++            entries: [SubmitEntry::EMPTY; RING_CAPACITY],
++            next_seq: 0,
++            write_idx: 0,
++            len: 0,
++        }
++    }
++
++    fn push(&mut self, mut entry: SubmitEntry) -> SubmitEntry {
++        self.next_seq = self.next_seq.saturating_add(1);
++        entry.seq = self.next_seq;
++        self.entries[self.write_idx] = entry;
++        self.write_idx = (self.write_idx + 1) % RING_CAPACITY;
++        if self.len < RING_CAPACITY {
++            self.len += 1;
++        }
++        entry
++    }
++
++    fn snapshot(&self) -> ([SubmitEntry; RING_CAPACITY], usize) {
++        let mut out = [SubmitEntry::EMPTY; RING_CAPACITY];
++        let start = if self.len < RING_CAPACITY { 0 } else { self.write_idx };
++        let mut i = 0;
++        while i < self.len {
++            out[i] = self.entries[(start + i) % RING_CAPACITY];
++            i += 1;
++        }
++        (out, self.len)
++    }
++}
++
++/// Parse `PLUTO_SUBMIT_RING_LOG`: unset/`""`/`"0"` disables logging, `"1"`
++/// enables continuous ring recording with live stderr echo up to `seq <= 64`,
++/// and any integer `N >= 2` sets the live echo cap to `N`.
++fn parse_submit_ring_limit(raw: Option<&str>) -> Option<u64> {
++    let trimmed = raw?.trim();
++    match trimmed {
++        "" | "0" => None,
++        "1" => Some(DEFAULT_LIVE_ECHO_LIMIT),
++        other => other.parse::<u64>().ok().filter(|&n| n >= 2),
++    }
++}
++
++/// Parse `PLUTO_RELAY_STARTUP_SAFE`: unset/`""`/`"0"` disables the guard,
++/// `"1"` enables stage 1 until `DEFAULT_STARTUP_SAFE_FRAMES` frames have begun,
++/// and any integer `N >= 2` overrides the frame threshold to `N`.
++fn parse_startup_safe_threshold(raw: Option<&str>) -> Option<u64> {
++    let trimmed = raw?.trim();
++    match trimmed {
++        "" | "0" => None,
++        "1" => Some(DEFAULT_STARTUP_SAFE_FRAMES),
++        other => other.parse::<u64>().ok().filter(|&n| n >= 2),
++    }
++}
++
++fn live_echo_limit() -> Option<u64> {
++    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let raw = std::env::var("PLUTO_SUBMIT_RING_LOG").ok();
++        parse_submit_ring_limit(raw.as_deref())
++    })
++}
++
++/// Monotonic post-drain latch for Pluto's startup-safe stage-1 -> stage-2 guard.
++struct StartupSafeLatch {
++    threshold: Option<u64>,
++    promoted: AtomicBool,
++}
++
++impl StartupSafeLatch {
++    const fn new(threshold: Option<u64>) -> Self {
++        Self {
++            threshold,
++            promoted: AtomicBool::new(false),
++        }
++    }
++
++    #[inline]
++    fn relay_exact(&self, base_stage2: bool) -> bool {
++        if !base_stage2 {
++            return false;
++        }
++        if self.threshold.is_none() {
++            return true;
++        }
++        self.promoted.load(Ordering::Acquire)
++    }
++
++    #[inline]
++    fn label(&self, base_stage2: bool) -> Option<&'static str> {
++        if !base_stage2 || self.threshold.is_none() {
++            return None;
++        }
++        Some(if self.promoted.load(Ordering::Acquire) { "2" } else { "1" })
++    }
++
++    #[inline]
++    fn pending(&self, base_stage2: bool) -> bool {
++        base_stage2 && self.threshold.is_some() && !self.promoted.load(Ordering::Acquire)
++    }
++
++    #[inline]
++    fn should_promote(&self, frame: u64) -> bool {
++        self.threshold.is_some_and(|n| frame >= n) && !self.promoted.load(Ordering::Acquire)
++    }
++
++    #[inline]
++    fn commit_promote(&self) {
++        self.promoted.store(true, Ordering::Release);
++    }
++}
++
++fn startup_safe() -> &'static StartupSafeLatch {
++    static LATCH: OnceLock<StartupSafeLatch> = OnceLock::new();
++    LATCH.get_or_init(|| {
++        let raw = std::env::var("PLUTO_RELAY_STARTUP_SAFE").ok();
++        StartupSafeLatch::new(parse_startup_safe_threshold(raw.as_deref()))
++    })
++}
++
++/// Global bounded ring protected by a `Mutex` only touched when
++/// `PLUTO_SUBMIT_RING_LOG` is enabled.
++static SUBMIT_RING: Mutex<SubmitRing> = Mutex::new(SubmitRing::new());
++
++/// Fast-path check for `PLUTO_SUBMIT_RING_LOG`. When false, callers avoid
++/// all locking, formatting, and fence queries.
++#[inline]
++pub(super) fn enabled() -> bool {
++    live_echo_limit().is_some()
++}
++
++fn record_into_ring<W: Write>(
++    ring: &Mutex<SubmitRing>,
++    live_limit: Option<u64>,
++    entry: SubmitEntry,
++    make_writer: impl FnOnce() -> W,
++) -> Option<SubmitEntry> {
++    let limit = live_limit?;
++    let recorded = {
++        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
++        guard.push(entry)
++    };
++    if recorded.seq <= limit {
++        let mut writer = BufWriter::new(make_writer());
++        let _ = recorded.write_line(&mut writer);
++        let _ = writer.flush();
++    }
++    Some(recorded)
++}
++
++fn dump_ring_to<W: Write>(
++    ring: &Mutex<SubmitRing>,
++    is_enabled: bool,
++    site: &str,
++    fence_done: u64,
++    make_writer: impl FnOnce() -> W,
++) -> usize {
++    if !is_enabled {
++        return 0;
++    }
++    let (entries, len) = {
++        let guard = ring.lock().unwrap_or_else(|e| e.into_inner());
++        guard.snapshot()
++    };
++    let mut writer = BufWriter::new(make_writer());
++    let _ = writeln!(
++        writer,
++        "[PLUTO-SUBMIT-DUMP] site={site} entries={len} fence_done={fence_done}"
++    );
++    for entry in &entries[..len] {
++        let _ = entry.write_line(&mut writer);
++    }
++    let _ = writer.flush();
++    len
++}
++
++/// Record a host submission immediately before `ExecuteCommandLists`.
++/// Always updates the 16-entry ring while enabled; echoes a flushed stderr line
++/// while `seq <= live_limit`.
++pub(super) fn record_and_maybe_echo(entry: SubmitEntry) {
++    let limit = live_echo_limit();
++    if limit.is_none() {
++        return;
++    }
++    let stderr = io::stderr();
++    let _ = record_into_ring(&SUBMIT_RING, limit, entry, || stderr.lock());
++}
++
++/// Flush the last <= 16 recorded submissions and current `fence_done` counter
++/// to stderr before Pluto emits a device-removed failure message.
++pub(super) fn flush_on_device_removed(site: &str, fence_done: u64) {
++    if !enabled() {
++        return;
++    }
++    let stderr = io::stderr();
++    let _ = dump_ring_to(&SUBMIT_RING, true, site, fence_done, || stderr.lock());
++}
++
++/// Effective `relay_exact()` value accounting for `PLUTO_RELAY_STARTUP_SAFE`.
++#[inline]
++pub(super) fn relay_exact_with_base(base_stage2: bool) -> bool {
++    startup_safe().relay_exact(base_stage2)
++}
++
++/// Numeric relay stage label (`"1"` or `"2"`) when startup-safe guard is active;
++/// `None` when unset or when stage 2 was not requested (preserving legacy label).
++#[inline]
++pub(super) fn startup_safe_label(base_stage2: bool) -> Option<&'static str> {
++    startup_safe().label(base_stage2)
++}
++
++/// True only when startup-safe mode is active and has not yet promoted to stage 2.
++#[inline]
++pub(super) fn startup_safe_pending(base_stage2: bool) -> bool {
++    startup_safe().pending(base_stage2)
++}
++
++/// True when `frame` has reached the configured startup-safe frame threshold.
++#[inline]
++pub(super) fn startup_safe_should_promote(frame: u64) -> bool {
++    startup_safe().should_promote(frame)
++}
++
++/// Monotonically latch stage 2 after `Host::settle` has drained startup flights.
++#[inline]
++pub(super) fn startup_safe_commit_promote() {
++    startup_safe().commit_promote();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sample_entry(idx: u64) -> SubmitEntry {
++        SubmitEntry {
++            seq: 0,
++            stage: 1,
++            desc_heap: 0,
++            lists: (idx % 7 + 1) as u32,
++            sparse_ops: 0,
++            cmdbuf: 0x1000_0000usize + (idx as usize) * 0x10,
++            fence_sig: idx + 100,
++            fence_done: idx + 98,
++            vram_pct: 0,
++        }
++    }
++
++    #[test]
++    fn ring_wraps_at_16_entries_and_dumps_tail_past_live_window() {
++        let ring = Mutex::new(SubmitRing::new());
++        let mut live_out = Vec::new();
++        for i in 1..=240u64 {
++            let recorded = record_into_ring(&ring, Some(DEFAULT_LIVE_ECHO_LIMIT), sample_entry(i), || &mut live_out);
++            assert_eq!(recorded.map(|e| e.seq), Some(i));
++        }
++        let live_text = String::from_utf8(live_out).unwrap();
++        let live_lines: Vec<&str> = live_text.lines().collect();
++        assert_eq!(live_lines.len(), DEFAULT_LIVE_ECHO_LIMIT as usize);
++        assert!(live_lines[0].starts_with("[PLUTO-SUBMIT] seq=1 stage=1 desc_heap=0 "));
++        assert!(live_lines[63].starts_with("[PLUTO-SUBMIT] seq=64 stage=1 desc_heap=0 "));
++
++        let (snap, len) = ring.lock().unwrap().snapshot();
++        assert_eq!(len, RING_CAPACITY);
++        for (offset, entry) in snap[..len].iter().enumerate() {
++            assert_eq!(entry.seq, 225 + offset as u64);
++        }
++
++        let mut dump_out = Vec::new();
++        let dumped = dump_ring_to(&ring, true, "relay_land", 338, || &mut dump_out);
++        assert_eq!(dumped, RING_CAPACITY);
++        let dump_text = String::from_utf8(dump_out).unwrap();
++        let dump_lines: Vec<&str> = dump_text.lines().collect();
++        assert_eq!(dump_lines.len(), RING_CAPACITY + 1);
++        assert_eq!(
++            dump_lines[0],
++            "[PLUTO-SUBMIT-DUMP] site=relay_land entries=16 fence_done=338"
++        );
++        assert_eq!(
++            dump_lines[1],
++            "[PLUTO-SUBMIT] seq=225 stage=1 desc_heap=0 lists=2 sparse_ops=0 cmdbuf=0x10000e10 fence_sig=325 fence_done=323 vram_pct=0"
++        );
++        assert_eq!(
++            dump_lines[16],
++            "[PLUTO-SUBMIT] seq=240 stage=1 desc_heap=0 lists=3 sparse_ops=0 cmdbuf=0x10000f00 fence_sig=340 fence_done=338 vram_pct=0"
++        );
++    }
++
++    #[test]
++    fn disabled_switch_writes_nothing_and_does_not_touch_ring() {
++        assert_eq!(parse_submit_ring_limit(None), None);
++        assert_eq!(parse_submit_ring_limit(Some("")), None);
++        assert_eq!(parse_submit_ring_limit(Some("0")), None);
++        assert_eq!(parse_submit_ring_limit(Some("abc")), None);
++        assert_eq!(parse_submit_ring_limit(Some("1")), Some(DEFAULT_LIVE_ECHO_LIMIT));
++        assert_eq!(parse_submit_ring_limit(Some("128")), Some(128));
++
++        let ring = Mutex::new(SubmitRing::new());
++        let mut writer_called = false;
++        let recorded = record_into_ring(&ring, None, sample_entry(1), || {
++            writer_called = true;
++            io::sink()
++        });
++        assert!(recorded.is_none());
++        assert!(!writer_called);
++        assert_eq!(ring.lock().unwrap().snapshot().1, 0);
++
++        let dumped = dump_ring_to(&ring, false, "submit", 0, || {
++            writer_called = true;
++            io::sink()
++        });
++        assert_eq!(dumped, 0);
++        assert!(!writer_called);
++    }
++
++    #[test]
++    fn startup_safe_flips_monotonically_at_threshold_and_stays_stage_2() {
++        assert_eq!(parse_startup_safe_threshold(None), None);
++        assert_eq!(parse_startup_safe_threshold(Some("")), None);
++        assert_eq!(parse_startup_safe_threshold(Some("0")), None);
++        assert_eq!(parse_startup_safe_threshold(Some("1")), Some(DEFAULT_STARTUP_SAFE_FRAMES));
++        assert_eq!(parse_startup_safe_threshold(Some("5")), Some(5));
++
++        // Disabled switch preserves base stage 2 with no pending drain.
++        let off = StartupSafeLatch::new(None);
++        assert!(off.relay_exact(true));
++        assert!(!off.relay_exact(false));
++        assert!(!off.pending(true));
++        assert_eq!(off.label(true), None);
++
++        // Configured threshold N = 5 stays stage 1 until frame >= 5 AND
++        // commit_promote() runs after drain, then stays stage 2 monotonically.
++        let latch = StartupSafeLatch::new(Some(5));
++        for f in 0..5 {
++            assert!(!latch.relay_exact(true));
++            assert_eq!(latch.label(true), Some("1"));
++            assert!(latch.pending(true));
++            assert!(!latch.should_promote(f));
++        }
++
++        // At threshold, promotion is requested but relay_exact stays false until
++        // the caller drains flights and commits the latch.
++        assert!(latch.should_promote(5));
++        assert!(!latch.relay_exact(true));
++        latch.commit_promote();
++
++        assert!(latch.relay_exact(true));
++        assert_eq!(latch.label(true), Some("2"));
++        assert!(!latch.pending(true));
++        assert!(!latch.should_promote(5));
++        // Monotonic: remains stage 2 even if queried with an earlier frame value.
++        assert!(!latch.should_promote(0));
++        assert!(latch.relay_exact(true));
++
++        // Explicit stage 1 base configuration never promotes to stage 2.
++        let stage1_only = StartupSafeLatch::new(Some(5));
++        assert!(!stage1_only.pending(false));
++        assert!(!stage1_only.relay_exact(false));
++        assert_eq!(stage1_only.label(false), None);
++    }
++}

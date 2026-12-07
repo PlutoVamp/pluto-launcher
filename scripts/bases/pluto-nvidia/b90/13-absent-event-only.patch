@@ -1,0 +1,52 @@
+From: Pluto Launcher (fixed cache.1 = epoch from 2026-11-30-virtualquery-cache-draft.patch)
+Subject: [PATCH] pluto-gpu: add PLUTO_ABSENT_EVENT_ONLY=1 (default OFF)
+
+Under Wine/Proton, `watch::uncommitted_end` flushes `UNCOMMITTED` every 8
+frames (`presented() / 8`), triggering `VirtualQuery` (`NtQueryVirtualMemory`)
+calls across worker threads on `ntdll.so`'s global VM lock.
+
+With `PLUTO_ABSENT_EVENT_ONLY=1` (default OFF):
+- Skip the 8-frame `cache.0.clear()` while still updating `cache.1 = epoch`
+  on first use so `cache.1 == epoch` allows `UNCOMMITTED` to populate.
+- Call `forget_uncommitted` in `title_memory_unmapping` alongside
+  `title_memory_allocated` and `title_memory_remapped`.
+
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -2744,6 +2744,11 @@ fn absent_cache() -> bool {
+     *ON.get_or_init(|| std::env::var_os("PLUTO_ABSENT_CACHE").is_none_or(|v| v != "0"))
+ }
+ 
++fn absent_event_only() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_ABSENT_EVENT_ONLY").is_some_and(|v| v == "1"))
++}
++
+ /// Drops the remembered uncommitted regions that touch blocks `[first, last)`.
+ fn forget_uncommitted(first: usize, last: usize) {
+     let mut cache = UNCOMMITTED.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2764,11 +2769,13 @@ fn uncommitted_end(block: usize) -> usize {
+     if !absent_cache() {
+         return uncommitted_end_asked(block);
+     }
+-    let epoch = crate::queue::presented() / 8;
++    let epoch = if absent_event_only() { 0 } else { crate::queue::presented() / 8 };
+     {
+         let mut cache = UNCOMMITTED.lock().unwrap_or_else(|e| e.into_inner());
+         if cache.1 != epoch {
+-            cache.0.clear();
++            if !absent_event_only() {
++                cache.0.clear();
++            }
+             cache.1 = epoch;
+         }
+         if let Some((_, &end)) = cache.0.range(..=block).next_back()
+@@ -3377,6 +3384,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
+ /// before the unmapping would leave the address guarded, clean and known by
+ /// its bits ([`PUBLISHED`]) with no view behind it.
+ pub fn title_memory_unmapping(at: usize, len: usize) {
++    forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+     crate::texback::remapped(at, len);
+     let mut g = title_memory_changed(at, len);
+     if CHANGING.get().0 && len != 0 {

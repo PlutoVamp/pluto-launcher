@@ -1,0 +1,97 @@
+diff --git a/crates/pluto-gpu/src/descriptor.rs b/crates/pluto-gpu/src/descriptor.rs
+index 0def293..f04ed5e 100644
+--- a/crates/pluto-gpu/src/descriptor.rs
++++ b/crates/pluto-gpu/src/descriptor.rs
+@@ -742,7 +742,14 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
+ /// Nothing while no heap page changed.
+ #[cfg(windows)]
+ pub(crate) fn sync_line(frames: f64) {
+-    let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
++    let [twins, moved, lost, exact, off_dword] = [0, 1, 2, 3, 4].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
++    if exact > 0 || off_dword > 0 {
++        tracing::info!(
++            exact,
++            off_dword,
++            "raw twins made from their own dword, not on 16 bytes (PLUTO_TWIN_EXACT=1), and twins not on a dword (moved or null), since the last line"
++        );
++    }
+     if twins > 0 {
+         tracing::info!(
+             "raw twins of buffer views made per frame (PLUTO_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index f2aad97..67cf31a 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -4412,8 +4412,26 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
+ 
+ /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
+ /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
+-/// these that could not be moved there (null).
+-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++/// these that could not be moved there (null), and those made exact
++/// ([`twin_exact`]), and those that do not begin on a dword either (never exact).
++pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++
++/// Whether raw twins of buffer views that do not begin on 16 bytes, but do on
++/// a dword, begin at the view's own dword instead of being null views
++/// (`PLUTO_TWIN_EXACT=1`; off unless set in this build, on by default in
++/// crashbashash's upstream `c871a79c` + `91291fff`). Read once.
++///
++/// Null, such a twin reads zeros: the tree culling
++/// (`InstanceCulling:CS_Tree_BatchCull`) runs in two dispatches a frame and the
++/// second one's batch list begins right after the first one's 4-byte entries,
++/// so in every frame whose split left it off 16 bytes its trees were not drawn
++/// (whole trees and palms dropping out for single frames). Views of 16-bit or
++/// byte values that begin inside a dword stay as before (moved or null): an
++/// exact twin would begin up to 3 bytes early (speckled faces).
++fn twin_exact() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_TWIN_EXACT").is_some_and(|v| v == "1"))
++}
+ 
+ /// Moves the raw view at `at`, a slot of our heaps the card does not see,
+ /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
+@@ -4470,6 +4488,9 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
+     let dwords = u32::try_from((end - from) / 4).ok()?;
+     if from != start {
+         TWINS[1].fetch_add(1, Relaxed);
++        if (start - from) % 4 != 0 {
++            TWINS[4].fetch_add(1, Relaxed);
++        }
+     }
+     Some((from / 4, dwords, (start - from) as u32))
+ }
+@@ -4565,7 +4586,15 @@ fn buffer_srv(
+                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                 shadow.buffer.GetGPUVirtualAddress() + first * 4
+             };
+-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
++            if by > 0 && by % 4 == 0 && twin_exact() {
++                // The raw twin from the view's own first dword (on 4 bytes, not
++                // 16), not a null view ([`twin_exact`]).
++                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
++                desc.Anonymous.Buffer.NumElements = count - by / 4;
++                // SAFETY: a live buffer and a slot of our heap.
++                unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin) };
++            } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 null_buffer_view(twin);
+             }
+@@ -4689,7 +4718,15 @@ fn buffer_uav(
+                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                 shadow.buffer.GetGPUVirtualAddress() + first * 4
+             };
+-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
++            if by > 0 && by % 4 == 0 && twin_exact() {
++                // The raw twin from the view's own first dword (on 4 bytes, not
++                // 16), not a null view ([`twin_exact`]).
++                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
++                desc.Anonymous.Buffer.NumElements = count - by / 4;
++                // SAFETY: a live buffer and a slot of our heap.
++                unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin) };
++            } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 null_buffer_view(twin);
+             }

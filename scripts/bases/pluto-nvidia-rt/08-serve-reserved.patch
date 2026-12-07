@@ -1,0 +1,331 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -106,6 +106,13 @@ const BACK: u64 = 256 << 10;
+ /// pages there are in the first seconds (run light-4).
+ const FAULTS: usize = 128;
+ const FAULTS_ALL: usize = 2048;
++/// Pages served card-only ([`serve_reserved_on`]), at most of one frame and
++/// in all: memory the title reserved and never committed, given an arena
++/// page whose bytes stay on the card. The frame's bound keeps a wrong
++/// decode from taking the run's worth in a single frame; the run's bound
++/// (256 MiB) keeps the arenas from filling with pages nothing ever wrote.
++const CARD_FRAME: u64 = 64;
++const CARD_ALL: usize = 4096;
+ /// Frames over which every page is looked at once.
+ const SWEEP: usize = 128;
+ /// Pages the turned-down ledger and the given-back set keep, at most; the
+@@ -200,6 +207,14 @@ impl PagerWindows {
+         at >= self.gpu && at - self.gpu < self.size
+     }
+ 
++    /// Whether `at` lies in the cpu window: the address space the title
++    /// maps its memory at, committing page by page as it streams a chunk
++    /// in — a page of it Windows calls reserved is one it never filled,
++    /// not a wild address.
++    fn cpu_has(&self, at: usize) -> bool {
++        at >= self.cpu && at - self.cpu < self.size
++    }
++
+     /// The cpu-window address `at` stands for: the memory behind a
+     /// gpu-window address, a fixed delta away.
+     fn cpu_of(&self, at: usize) -> usize {
+@@ -274,6 +289,17 @@ struct Memory {
+     /// Pages that were held once and given back: one of them turned down
+     /// later was served before (a stale arena, perhaps).
+     given_back: std::collections::HashSet<u64>,
++    /// Pages served card-only ([`serve_reserved_on`]): held in an arena,
++    /// read as zeros on first use, never copied in and never copied back.
++    /// A set of their own rather than a mark of [`Held`]: the word has to
++    /// live while the page has no record (a map that could not get a
++    /// place is asked for again), and `possible` asks of it before any
++    /// record is made.
++    card_only: std::collections::HashSet<u64>,
++    /// The frame the per-frame cap of [`CARD_FRAME`] counts from, and how
++    /// many pages were accepted in it.
++    card_frame: u64,
++    card_new_frame: u64,
+     /// Pages a structure build named as its written destination, since
+     /// the last report, at most [`KEPT`] of them; the rest are only
+     /// counted ([`Memory::named`]).
+@@ -343,6 +369,12 @@ struct Stats {
+     /// address: the two sets together name the sum of their lengths
+     /// less this.
+     named_both: u64,
++    /// Pages accepted card-only ([`serve_reserved_on`]) since the last
++    /// report, and those the caps turned away instead: the frame's
++    /// [`CARD_FRAME`] first, the run's [`CARD_ALL`].
++    card_new: u64,
++    card_frame_refused: u64,
++    card_all_refused: u64,
+     back: u64,
+     /// Pages looked at, bytes that changed, packed structures sent.
+     looked: u64,
+@@ -407,6 +439,11 @@ impl Memory {
+             refused: Default::default(),
+             turned: HashMap::new(),
+             given_back: Default::default(),
++            card_only: Default::default(),
++            // u64::MAX, like `frame`: the counter is reset at the first page
++            // accepted, whatever frame that is.
++            card_frame: u64::MAX,
++            card_new_frame: 0,
+             named_written: Default::default(),
+             named_upload: Default::default(),
+             sampled: Vec::new(),
+@@ -444,20 +481,36 @@ impl Memory {
+         if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+             return false;
+         }
++        // A page already served card-only is never asked of the OS again
++        // ([`serve_reserved_on`], the switch off: never): it is held, or
++        // will be when a place is free.
++        if serve_reserved_on() && self.card_only.contains(&page) {
++            return true;
++        }
+         let at = (page * PAGE) as usize;
+         let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+         let ours = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+         if !ours {
+-            self.refused.insert(page);
+-            self.stats.unknown += 1;
+-            if committed {
+-                self.stats.unwatched += 1;
+-            }
+             // Whether the raw address lies in the title's gpu window: the
+             // memory behind it the title maps at the cpu window, a fixed
+             // delta away ([`pager_windows`], the one read of the title's
+             // own globals this module does).
+             let windows = pager_windows();
++            // A page the title reserved and never committed, inside one of
++            // its own windows, is tried as card-only first
++            // ([`serve_reserved_on`], the switch off: never): an accepted
++            // page is served, not turned down, and nothing of its bytes
++            // is read.
++            if serve_reserved_on() && self.serve_reserved(page, at, windows) {
++                // Served, like any page that became possible.
++                self.served(page);
++                return true;
++            }
++            self.refused.insert(page);
++            self.stats.unknown += 1;
++            if committed {
++                self.stats.unwatched += 1;
++            }
+             let in_gpu = windows.is_some_and(|w| w.gpu_has(at));
+             if in_gpu {
+                 self.stats.inside += 1;
+@@ -539,6 +592,59 @@ impl Memory {
+         }
+     }
+ 
++    /// A page `possible` was about to turn down, tried as card-only
++    /// ([`serve_reserved_on`]): memory the title reserved inside one of
++    /// its own address windows and never committed — the pages the
++    /// structures' walk reads point into (the C1 arms of 2026-12-06:
++    /// reserved in both windows, committed 3.5 % of them, no CPU writer,
++    /// not what a build names, no wrong decode) — which the GPU alone
++    /// writes, as it does on the console. Served: held in an arena when
++    /// `map` gets a place, read as zeros on first use, never copied in,
++    /// never copied back. A page already refused this frame never
++    /// reaches here (`possible` turned it down at the door), so each page
++    /// is asked of Windows once a frame at most. Free pages and pages
++    /// outside both windows are never card-only; a page our books name in
++    /// a title buffer is not either — it would be served through that
++    /// buffer's copy, its bytes copied in. Past the caps of [`CARD_FRAME`]
++    /// and [`CARD_ALL`] the page is turned down as today.
++    fn serve_reserved(&mut self, page: u64, at: usize, windows: Option<PagerWindows>) -> bool {
++        let Some(w) = windows else { return false };
++        // Inside one of the title's windows: an address it handed around,
++        // not a wild one the walk computed.
++        if !(w.gpu_has(at) || w.cpu_has(at)) {
++            return false;
++        }
++        // Reserved, not free and not committed: one VirtualQuery, no byte
++        // of the page read.
++        if !matches!(crate::texture::os_state(at as *const u8), crate::texture::OsState::Reserved) {
++            return false;
++        }
++        // A page a title buffer of ours covers would be served through
++        // that buffer's copy ([`Memory::map`]), its bytes copied in: not
++        // card-only, turned down as today.
++        if crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
++            || crate::shadow::small_buffer_in(page * PAGE, PAGE, BACK)
++        {
++            return false;
++        }
++        if self.card_frame != self.frame {
++            self.card_frame = self.frame;
++            self.card_new_frame = 0;
++        }
++        if self.card_new_frame >= CARD_FRAME {
++            self.stats.card_frame_refused += 1;
++            return false;
++        }
++        if self.card_only.len() >= CARD_ALL {
++            self.stats.card_all_refused += 1;
++            return false;
++        }
++        self.card_only.insert(page);
++        self.card_new_frame += 1;
++        self.stats.card_new += 1;
++        true
++    }
++
+     /// A structure build named `page` as `kind`, before `map` was asked
+     /// for it: kept at most [`KEPT`] places of the set of that kind,
+     /// like the turned-down ledger; past that only counted. A page
+@@ -673,6 +779,16 @@ impl Memory {
+         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+         self.order.push(page);
+         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
++        // A page served card-only is never copied in: its arena page is
++        // made zeros here (a place given back holds the bytes of the
++        // structure it had), and those zeros go up, or the card would
++        // show whatever its buffer was made with.
++        if serve_reserved_on() && self.card_only.contains(&page) {
++            let base = at - self.copies[copy].span().0 as usize;
++            // SAFETY: a page of an arena of ours, under the mutex.
++            unsafe { std::ptr::write_bytes(at as *mut u8, 0, PAGE as usize) };
++            self.copies[copy].resend(base, base + PAGE as usize);
++        }
+         // Also a page that lands without `possible` being asked, at a
+         // submission.
+         self.served(page);
+@@ -782,6 +898,39 @@ impl Memory {
+             return;
+         }
+         let started = std::time::Instant::now();
++        // A page served card-only is never copied in, and is left out of
++        // the ask too: one reserved page inside a range makes the kernel
++        // refuse the write-watch ask of the whole of it, and every page
++        // of the range would be taken as written
++        // ([`serve_reserved_on`], the switch off: one ask, as today).
++        if serve_reserved_on() && (first..end).any(|page| self.card_only.contains(&page)) {
++            let mut at = first;
++            while at < end {
++                if self.card_only.contains(&at) {
++                    // Marked looked, like a page taken, so the once-a-frame
++                    // shortcut holds; nothing of it is read.
++                    if let Some(held) = self.pages.get_mut(&at) {
++                        held.looked = frame;
++                    }
++                    at += 1;
++                    continue;
++                }
++                let from = at;
++                while at < end && !self.card_only.contains(&at) {
++                    at += 1;
++                }
++                self.bring_run(from, at, frame);
++            }
++        } else {
++            self.bring_run(first, end, frame);
++        }
++        self.stats.micros += started.elapsed().as_micros() as u64;
++    }
++
++    /// [`bring`] of a run no page of which is card-only: the write watch
++    /// is asked of the whole run, and what the title wrote since the pages
++    /// were taken goes into the arenas.
++    fn bring_run(&mut self, first: u64, end: u64, frame: u64) {
+         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+         for page in first..end {
+             let Some(held) = self.pages.get_mut(&page) else {
+@@ -816,12 +965,17 @@ impl Memory {
+                 shadow.resend(base, base + PAGE as usize);
+             }
+         }
+-        self.stats.micros += started.elapsed().as_micros() as u64;
+     }
+ 
+     /// The bytes of a packed structure title memory has at `address` by now,
+     /// and its first two dwords.
+     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
++        // A page served card-only is never read of its bytes: no packed
++        // structure is asked of it ([`serve_reserved_on`], the switch off:
++        // never).
++        if serve_reserved_on() && self.card_only.contains(&(address / PAGE)) {
++            return None;
++        }
+         if address & 0xFF != 0 {
+             return None;
+         }
+@@ -908,6 +1062,12 @@ impl Memory {
+     /// a submission; `whole`: sent whether they differ from those last taken
+     /// or not.
+     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
++        // A page served card-only is never copied in: its arena page keeps
++        // the zeros it was given at [`hold`], and what the GPU wrote there
++        // stays on the card ([`serve_reserved_on`], the switch off: never).
++        if serve_reserved_on() && self.card_only.contains(&page) {
++            return;
++        }
+         let Some(held) = self.pages.get(&page) else { return };
+         let shadow = &self.copies[held.copy];
+         let base = held.at - shadow.span().0 as usize;
+@@ -1102,6 +1262,20 @@ impl Memory {
+                 w.delta().unsigned_abs()
+             );
+         }
++        // The pages served card-only this window ([`serve_reserved_on`]),
++        // on the line only when the switch is on: with it off the line is
++        // byte for byte today's.
++        let served_card_only = if serve_reserved_on() {
++            format!(
++                "; served card-only: {} new, {} held, {} frame-cap and {} total-cap refusals",
++                s.card_new,
++                self.card_only.len(),
++                s.card_frame_refused,
++                s.card_all_refused
++            )
++        } else {
++            String::new()
++        };
+         tracing::info!(
+             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+@@ -1112,7 +1286,7 @@ impl Memory {
+              of the pages turned down {:.0} % free, {:.0} % reserved, {:.0} % committed (of a sample), and {:.0} % inside a span we know; \
+              GPU window {}: {:.0} % of the pages turned down inside it; of those reserved, translated {:.0} % committed, {:.0} % watched, {:.0} % known; \
+              of the pages turned down, named by a build: {:.0} % as a written destination, {:.0} % as an instance address, {:.0} % by either \
+-             ({} pages named, {} not kept: a table was full)",
++             ({} pages named, {} not kept: a table was full){}",
+             self.pages.len(),
+             (self.pages.len() as u64 * PAGE) >> 20,
+             self.arenas.len(),
+@@ -1155,7 +1329,8 @@ impl Memory {
+             100.0 * named_inst as f64 / distinct.max(1) as f64,
+             100.0 * named_either as f64 / distinct.max(1) as f64,
+             named_pages,
+-            s.named_unkept
++            s.named_unkept,
++            served_card_only
+         );
+         // The decode shape of the pages the sample asked about: a wrong
+         // decode of a good address (a node pointer read with the wrong
+@@ -1320,6 +1495,24 @@ fn faults_window() -> Option<u64> {
+     })
+ }
+ 
++/// `PLUTO_RT_SERVE_RESERVED=1`: a page `possible` turns down that lies
++/// inside one of the title's address windows and that Windows calls
++/// reserved — never committed, nothing on the host writes it — is served
++/// card-only (off): an arena page, read as zeros on first use, never
++/// copied in, never copied back, never write-watched, so the builder's
++/// stores into it stay on the card as they do on the console. The pages
++/// the structures' walk reads point into are that memory (the C1 arms of
++/// 2026-12-06: reserved in both windows, committed 3.5 % of them, no
++/// CPU writer, not what a build names, no wrong decode), and every
++/// access turned down is lost. At most [`CARD_FRAME`] new pages a frame
++/// and [`CARD_ALL`] in all; free pages and pages outside both windows
++/// are turned down as today. Never a default: a C2 result feeds the C1
++/// picture row and the owner's review.
++fn serve_reserved_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_SERVE_RESERVED").is_some_and(|v| v == "1"))
++}
++
+ /// The title's two address windows, read from its own globals until
+ /// found (at most once every few seconds) and then kept: the first page
+ /// `possible` turns down, or the first report, does the first read. This is the one place

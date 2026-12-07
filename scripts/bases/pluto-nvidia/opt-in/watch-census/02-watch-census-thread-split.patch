@@ -1,0 +1,74 @@
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -455,9 +455,17 @@
+ const CENSUS_WRITES_INTO: usize = 2;
+ const CENSUS_GUARD: usize = 3;
+ const CENSUS_OTHER: usize = 4;
+-const CENSUS_SITES: usize = 5;
++const CENSUS_GUARD_WORKER: usize = 5;
++const CENSUS_SITES: usize = 6;
+ const CENSUS_FIELDS: usize = 8;
+ 
++thread_local! {
++    /// Whether this thread has run an `ask_once` kernel ask: the submitting
++    /// thread. Guard work on it blocks the frame; on any other thread it is
++    /// worker time. Read only while the census is on.
++    static CENSUS_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
+ /// `PLUTO_WATCH_CENSUS=1` (default OFF): counts `GetWriteWatch` and `guard`
+ /// calls/microseconds per site and checks whether returned OS pages were
+ /// already dirty in the guard fault set. Counting only; zero behavior change.
+@@ -527,19 +535,20 @@
+ }
+ 
+ fn census_record_guard(us: u64, pages: Option<u64>) {
++    let site = if CENSUS_ASKED.with(|asked| asked.get()) { CENSUS_GUARD } else { CENSUS_GUARD_WORKER };
+     match pages {
+         Some(n) => {
+-            census_add(CENSUS_GUARD, 0, 1);
+-            census_add(CENSUS_GUARD, 1, us);
++            census_add(site, 0, 1);
++            census_add(site, 1, us);
+             if n == 0 {
+-                census_add(CENSUS_GUARD, 2, 1);
++                census_add(site, 2, 1);
+             } else {
+-                census_add(CENSUS_GUARD, 3, n);
++                census_add(site, 3, n);
+             }
+         }
+         None => {
+-            census_add(CENSUS_GUARD, 6, 1);
+-            census_add(CENSUS_GUARD, 7, us);
++            census_add(site, 6, 1);
++            census_add(site, 7, us);
+         }
+     }
+     census_maybe_log();
+@@ -571,12 +580,13 @@
+     tracing::info!(
+         "watch census ({secs:.1}s): os_pages={os} already_known={known} ({pct:.1}%) new_pages={new} | \
+          ask_ahead={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) ask_rest={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) \
+-         writes_into={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) guard={} ({:.1}ms, 0p={}, pages={}, fail={}/{:.1}ms) \
+-         other={} ({:.1}ms)",
++         writes_into={} ({:.1}ms, 0p={}, fail={}/{:.1}ms) guard_submit={} ({:.1}ms, 0p={}, pages={}, fail={}/{:.1}ms) \
++         guard_worker={} ({:.1}ms, 0p={}, pages={}, fail={}/{:.1}ms) other={} ({:.1}ms)",
+         v[0][0], ms(v[0][1]), v[0][2], v[0][6], ms(v[0][7]),
+         v[1][0], ms(v[1][1]), v[1][2], v[1][6], ms(v[1][7]),
+         v[2][0], ms(v[2][1]), v[2][2], v[2][6], ms(v[2][7]),
+         v[3][0], ms(v[3][1]), v[3][2], v[3][3], v[3][6], ms(v[3][7]),
++        v[5][0], ms(v[5][1]), v[5][2], v[5][3], v[5][6], ms(v[5][7]),
+         v[4][0], ms(v[4][1]),
+     );
+ }
+@@ -599,6 +609,9 @@
+         }
+         let mut granularity = 0;
+         let census_started = census_on().then(std::time::Instant::now);
++        if census_started.is_some() && matches!(site, CENSUS_ASK_AHEAD | CENSUS_ASK_REST) {
++            CENSUS_ASKED.with(|asked| asked.set(true));
++        }
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+         // SAFETY: the answer buffer holds `count` entries.

@@ -1,0 +1,90 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 749ca49..6845d14 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -8726,7 +8726,9 @@ impl Batch {
+             crate::watch::ask_ahead(&ranges);
+         }
+         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
++        // PLUTO_REFRESH_PROBE_US: a few spans and no texture due are tried here first.
++        let small = !many && due.is_empty();
++        crate::shadow::probe_each(spans.len() + due.len(), small, move |i| {
+             // The textures first: they are the longer pieces.
+             let Some(i) = i.checked_sub(due.len()) else {
+                 due[i].refresh();
+@@ -8780,7 +8782,8 @@ impl Batch {
+         }
+         let started = std::time::Instant::now();
+         let before = PREPARING[0].load(Ordering::Relaxed);
+-        crate::shadow::wide_each(due.len(), move |i| {
++        let small = due.len() <= 256;
++        crate::shadow::probe_each(due.len(), small, move |i| {
+             let (shadow, from, to) = &due[i];
+             if !shadow.nothing_new(*from, *to - *from) {
+                 Self::update(shadow, *from, *to);
+@@ -8888,7 +8891,8 @@ impl Batch {
+             if light {
+                 // A number to a free thread, not a job to each copy.
+                 let refreshes = std::mem::take(&mut self.refreshes);
+-                crate::shadow::wide_each(refreshes.len(), move |i| {
++                let small = refreshes.len() <= FEW;
++                crate::shadow::probe_each(refreshes.len(), small, move |i| {
+                     let (shadow, from, to) = &refreshes[i];
+                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index 07219c9..b1d9739 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -1931,6 +1931,50 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static)
+     wide(jobs);
+ }
+ 
++/// `PLUTO_REFRESH_PROBE_US=<us>` (1..5000; unset/0: off, as before), from
++/// Kemerd's upstream d47ba06 (`host/lean.rs::spread`): a small flush of
++/// refreshes is worked on the calling (submitting) thread alone until the
++/// probe has run out, and only what is left goes to [`wide_each`]. A flush of
++/// a few dozen spans then costs no wake of the kept threads and no wait for
++/// the last of them. Same refreshes, same bytes, only which thread calls them.
++fn refresh_probe() -> Option<std::time::Duration> {
++    static PROBE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
++    *PROBE.get_or_init(|| {
++        let us: u64 = std::env::var("PLUTO_REFRESH_PROBE_US").ok()?.trim().parse().ok()?;
++        (us > 0).then(|| std::time::Duration::from_micros(us.min(5_000)))
++    })
++}
++
++/// Since the last frame-rate line: flushes done on the calling thread alone,
++/// flushes that went on to the threads after the probe.
++pub(crate) static PROBED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// [`wide_each`], tried on this thread first under [`refresh_probe`] when
++/// `small` (the caller's flush is a light one). Without the switch, or with
++/// `small` false or fewer than two to do, exactly [`wide_each`].
++pub(crate) fn probe_each(n: usize, small: bool, work: impl Fn(usize) + Send + Sync + 'static) {
++    let Some(probe) = refresh_probe().filter(|_| small && n >= 2) else {
++        wide_each(n, work);
++        return;
++    };
++    let started = std::time::Instant::now();
++    let mut i = 0;
++    while i < n {
++        work(i);
++        i += 1;
++        if i < n && started.elapsed() >= probe {
++            break;
++        }
++    }
++    if i >= n {
++        PROBED[0].fetch_add(1, Ordering::Relaxed);
++        return;
++    }
++    PROBED[1].fetch_add(1, Ordering::Relaxed);
++    let here = i;
++    wide_each(n - here, move |k| work(here + k));
++}
++
+ /// About this many bytes to a piece of work for [`wide`].
+ const WIDE_JOB: usize = 1 << 20;
+ 

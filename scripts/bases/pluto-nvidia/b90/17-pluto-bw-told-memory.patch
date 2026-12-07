@@ -1,0 +1,437 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+ 
+ mod submit_ring;
++mod bw_telemetry;
+ 
+ /// Resource states without the console's own bits (compression hints from
+ /// bit 25 up), which the host rejects.
+@@ -10698,7 +10699,8 @@
+         }
+         frame_times_line(&mut self.intervals);
+         let drawn = crate::draw::drawn();
+-        let frames = f64::from(self.frames);
++        let frame_count = self.frames;
++        let frames = f64::from(frame_count);
+         let fps = frames / elapsed.as_secs_f64();
+         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+         let draws = (drawn - self.drawn) as f64 / frames;
+@@ -10707,11 +10709,28 @@
+         let [cpu, gpu] = [0, 1].map(|i| {
+             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+         });
++        // Capture raw window bytes once so the frame stats and optional
++        // [PLUTO-BW] line report the exact same traffic.
++        let preparing_raw = [0, 1, 2, 3].map(|i| PREPARING[i].swap(0, Ordering::Relaxed));
++        let copy_back_raw = [0, 1, 2, 3].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed));
++        if bw_telemetry::enabled() {
++            let mut bw_buf = [0u8; 512];
++            let win_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
++            let bw_line = bw_telemetry::sample_and_format(
++                &mut bw_buf,
++                win_ms,
++                u64::from(frame_count),
++                preparing_raw[1],
++                copy_back_raw[1],
++                vram_budget_cap(),
++            );
++            tracing::info!("{bw_line}");
++        }
+         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
+             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
+-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
++            preparing_raw[i] as f64 / scale / frames
+         });
+         let [back_ms, back_mb, card_ms, hand_ms] = [0, 1, 2, 3].map(|i| {
+             let scale = if i == 1 { 1e6 } else { 1e3 };
+-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
++            copy_back_raw[i] as f64 / scale / frames
+         });
+@@ -11747,5 +11766,6 @@
+         // (`PLUTO_VRAM_BUDGET_MB`: no more than that is taken as the budget)
+         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+         FIRST_BUDGET.compare_exchange(0, budget, Ordering::Relaxed, Ordering::Relaxed).ok();
++        bw_telemetry::record_video_memory(budget, own.CurrentUsage);
+         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+     }
+diff --git a/crates/pluto-gpu/src/host/bw_telemetry.rs b/crates/pluto-gpu/src/host/bw_telemetry.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pluto-gpu/src/host/bw_telemetry.rs
+@@ -0,0 +1,275 @@
++//! Per-window bandwidth and memory telemetry (`[PLUTO-BW]`), default-OFF
++//! behind `PLUTO_PLUTO_BW=1`.
++//!
++//! `up_bytes` and `down_bytes` are the raw bytes the layer itself moved in
++//! this window (`PREPARING[1]` title memory copies and `COPY_BACK[1]`
++//! differed bytes copied back), not the card's total PCIe traffic. The
++//! offline join subtracts them from NVML PCIe counters to separate our own
++//! copy traffic from implicit VRAM paging.
++
++use std::fmt;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Latest `[budget, current_usage]` bytes returned by [`super::Host::video_memory`],
++/// cached so the frame meter can report them without another `QueryVideoMemoryInfo`.
++static LAST_VM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
++
++/// Runtime gate (`PLUTO_PLUTO_BW=1`). Default OFF so unflagged runs emit
++/// no `[PLUTO-BW]` lines and add no logging or query work.
++pub(crate) fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        matches!(
++            std::env::var("PLUTO_PLUTO_BW").as_deref().map(str::trim),
++            Ok("1")
++        )
++    })
++}
++
++/// Cache the `[budget, current_usage]` bytes just queried in `Host::video_memory`.
++pub(crate) fn record_video_memory(budget: u64, current_usage: u64) {
++    LAST_VM[0].store(budget, Ordering::Relaxed);
++    LAST_VM[1].store(current_usage, Ordering::Relaxed);
++}
++
++/// Snapshot of one `Meter::frame` window formatted into a `[PLUTO-BW]` line.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct BwSample {
++    pub(crate) win_ms: u64,
++    pub(crate) frames: u64,
++    /// Bytes of title memory copied up by the layer (`PREPARING[1]`), not total PCIe traffic.
++    pub(crate) up_bytes: u64,
++    /// Differed bytes copied back into title memory by the layer (`COPY_BACK[1]`), not total PCIe traffic.
++    pub(crate) down_bytes: u64,
++    pub(crate) vram_used_mb: u64,
++    pub(crate) vram_budget_mb: u64,
++    pub(crate) budget_cap_mb: u64,
++    pub(crate) heap_full: u64,
++    pub(crate) heap_reupload_full: u64,
++    pub(crate) heap_in_free_space: u64,
++    pub(crate) told_dedicated_mb: u64,
++    pub(crate) told_shared_mb: u64,
++}
++
++fn vram_pct(used_mb: u64, budget_mb: u64) -> f64 {
++    if budget_mb == 0 {
++        0.0
++    } else {
++        (used_mb as f64) * 100.0 / (budget_mb as f64)
++    }
++}
++
++struct StackBuf<'a> {
++    buf: &'a mut [u8],
++    len: usize,
++}
++
++impl fmt::Write for StackBuf<'_> {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        let bytes = s.as_bytes();
++        let end = self.len.saturating_add(bytes.len());
++        if end > self.buf.len() {
++            return Err(fmt::Error);
++        }
++        self.buf[self.len..end].copy_from_slice(bytes);
++        self.len = end;
++        Ok(())
++    }
++}
++
++/// Pure, zero-allocation formatter for a `[PLUTO-BW]` window line.
++pub(crate) fn write_bw_line(out: &mut impl fmt::Write, s: &BwSample) -> fmt::Result {
++    write!(
++        out,
++        concat!(
++            "[PLUTO-BW] win_ms={} frames={} up_bytes={} down_bytes={} ",
++            "vram_used_mb={} vram_budget_mb={} vram_pct={:.1} budget_cap_mb={} ",
++            "heap_full={} heap_reupload_full={} heap_in_free_space={} ",
++            "told_dedicated_mb={} told_shared_mb={}"
++        ),
++        s.win_ms,
++        s.frames,
++        s.up_bytes,
++        s.down_bytes,
++        s.vram_used_mb,
++        s.vram_budget_mb,
++        vram_pct(s.vram_used_mb, s.vram_budget_mb),
++        s.budget_cap_mb,
++        s.heap_full,
++        s.heap_reupload_full,
++        s.heap_in_free_space,
++        s.told_dedicated_mb,
++        s.told_shared_mb,
++    )
++}
++
++/// Format a `[PLUTO-BW]` line into a caller-owned stack buffer without heap allocation.
++pub(crate) fn format_bw_line_buf<'a>(buf: &'a mut [u8; 512], s: &BwSample) -> &'a str {
++    let len = {
++        let mut w = StackBuf {
++            buf: &mut buf[..],
++            len: 0,
++        };
++        let _ = write_bw_line(&mut w, s);
++        w.len
++    };
++    std::str::from_utf8(&buf[..len]).unwrap_or("")
++}
++
++/// Collect cached VRAM, cumulative heap counters (loaded, never swapped), and
++/// title-visible memory sizes, then format into `buf`.
++pub(crate) fn sample_and_format<'a>(
++    buf: &'a mut [u8; 512],
++    win_ms: u64,
++    frames: u64,
++    up_bytes: u64,
++    down_bytes: u64,
++    budget_cap_bytes: Option<u64>,
++) -> &'a str {
++    let vram_budget_mb = LAST_VM[0].load(Ordering::Relaxed) >> 20;
++    let vram_used_mb = LAST_VM[1].load(Ordering::Relaxed) >> 20;
++    let (told_dedicated, told_shared) = crate::console::current().reported_memory();
++    let sample = BwSample {
++        win_ms,
++        frames,
++        up_bytes,
++        down_bytes,
++        vram_used_mb,
++        vram_budget_mb,
++        budget_cap_mb: budget_cap_bytes.map_or(0, |b| b >> 20),
++        heap_full: crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
++        heap_reupload_full: crate::draw::HEAP_TEXTURES_REUPLOADED_FULL.load(Ordering::Relaxed),
++        heap_in_free_space: crate::draw::HEAP_TEXTURES_IN_FREE_SPACE.load(Ordering::Relaxed),
++        told_dedicated_mb: (told_dedicated as u64) >> 20,
++        told_shared_mb: (told_shared as u64) >> 20,
++    };
++    format_bw_line_buf(buf, &sample)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn format_bw_line(s: &BwSample) -> String {
++        let mut buf = [0u8; 512];
++        format_bw_line_buf(&mut buf, s).to_owned()
++    }
++
++    #[test]
++    fn formats_exact_prefix_and_field_order() {
++        let line = format_bw_line(&BwSample {
++            win_ms: 1012,
++            frames: 27,
++            up_bytes: 901_800_000,
++            down_bytes: 294_300_000,
++            vram_used_mb: 10_760,
++            vram_budget_mb: 12_227,
++            budget_cap_mb: 0,
++            heap_full: 14,
++            heap_reupload_full: 5,
++            heap_in_free_space: 2,
++            told_dedicated_mb: 0,
++            told_shared_mb: 7_776,
++        });
++        assert!(line.starts_with("[PLUTO-BW] win_ms="));
++        assert_eq!(
++            line,
++            concat!(
++                "[PLUTO-BW] win_ms=1012 frames=27 up_bytes=901800000 down_bytes=294300000 ",
++                "vram_used_mb=10760 vram_budget_mb=12227 vram_pct=88.0 budget_cap_mb=0 ",
++                "heap_full=14 heap_reupload_full=5 heap_in_free_space=2 ",
++                "told_dedicated_mb=0 told_shared_mb=7776"
++            )
++        );
++    }
++
++    #[test]
++    fn handles_win_ms_zero() {
++        let line = format_bw_line(&BwSample {
++            win_ms: 0,
++            frames: 1,
++            up_bytes: 4096,
++            down_bytes: 1024,
++            vram_used_mb: 6_000,
++            vram_budget_mb: 12_000,
++            budget_cap_mb: 10_240,
++            heap_full: 0,
++            heap_reupload_full: 0,
++            heap_in_free_space: 0,
++            told_dedicated_mb: 10_240,
++            told_shared_mb: 3_584,
++        });
++        assert!(line.starts_with("[PLUTO-BW] win_ms=0 frames=1 "));
++        assert!(line.contains(" vram_pct=50.0 budget_cap_mb=10240 "));
++    }
++
++    #[test]
++    fn handles_frames_zero_and_zero_budget() {
++        let line = format_bw_line(&BwSample {
++            win_ms: 1000,
++            frames: 0,
++            up_bytes: 0,
++            down_bytes: 0,
++            vram_used_mb: 0,
++            vram_budget_mb: 0,
++            budget_cap_mb: 0,
++            heap_full: 0,
++            heap_reupload_full: 0,
++            heap_in_free_space: 0,
++            told_dedicated_mb: 0,
++            told_shared_mb: 7_776,
++        });
++        assert_eq!(
++            line,
++            concat!(
++                "[PLUTO-BW] win_ms=1000 frames=0 up_bytes=0 down_bytes=0 ",
++                "vram_used_mb=0 vram_budget_mb=0 vram_pct=0.0 budget_cap_mb=0 ",
++                "heap_full=0 heap_reupload_full=0 heap_in_free_space=0 ",
++                "told_dedicated_mb=0 told_shared_mb=7776"
++            )
++        );
++    }
++
++    #[test]
++    fn handles_unset_budget_cap_zero() {
++        let line = format_bw_line(&BwSample {
++            win_ms: 1005,
++            frames: 30,
++            up_bytes: 1_000_000,
++            down_bytes: 500_000,
++            vram_used_mb: 8_000,
++            vram_budget_mb: 12_227,
++            budget_cap_mb: 0,
++            heap_full: 3,
++            heap_reupload_full: 1,
++            heap_in_free_space: 0,
++            told_dedicated_mb: 10_240,
++            told_shared_mb: 3_584,
++        });
++        assert!(line.contains(" budget_cap_mb=0 "));
++        assert!(line.ends_with(" told_dedicated_mb=10240 told_shared_mb=3584"));
++    }
++
++    #[test]
++    fn handles_u64_max_bytes_without_truncation() {
++        let line = format_bw_line(&BwSample {
++            win_ms: u64::MAX,
++            frames: u64::MAX,
++            up_bytes: u64::MAX,
++            down_bytes: u64::MAX,
++            vram_used_mb: u64::MAX,
++            vram_budget_mb: u64::MAX,
++            budget_cap_mb: u64::MAX,
++            heap_full: u64::MAX,
++            heap_reupload_full: u64::MAX,
++            heap_in_free_space: u64::MAX,
++            told_dedicated_mb: u64::MAX,
++            told_shared_mb: u64::MAX,
++        });
++        assert!(line.starts_with("[PLUTO-BW] win_ms=18446744073709551615 "));
++        assert!(line.contains(" up_bytes=18446744073709551615 down_bytes=18446744073709551615 "));
++        assert!(line.contains(" vram_pct=100.0 "));
++        assert!(line.ends_with(" told_shared_mb=18446744073709551615"));
++    }
++}
+diff --git a/crates/pluto-gpu/src/console.rs b/crates/pluto-gpu/src/console.rs
+--- a/crates/pluto-gpu/src/console.rs
++++ b/crates/pluto-gpu/src/console.rs
+@@ -1,6 +1,7 @@
+ //! Which console the title runs on. Titles pick settings (resolution,
+ //! memory budgets) by it, so the user chooses; Series X unless told.
+ 
++use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ const GIB: usize = 1 << 30;
+@@ -26,6 +27,14 @@
+         }
+     }
+ 
++    /// Memory split reported to the title in the adapter description:
++    /// `(dedicated_video_memory, shared_system_memory)` in bytes.
++    /// Default-OFF override via `PLUTO_TOLD_MEMORY_MB=<dedicated>,<shared>`;
++    /// unset or malformed input falls back to `self.title_memory()`.
++    pub fn reported_memory(self) -> (usize, usize) {
++        told_memory_override().unwrap_or_else(|| self.title_memory())
++    }
++
+     pub const fn name(self) -> &'static str {
+         match self {
+             Console::SeriesX => "Xbox Series X",
+@@ -48,3 +57,59 @@
+         Console::SeriesX
+     }
+ }
++
++fn parse_told_memory_mb(raw: &str) -> Option<(usize, usize)> {
++    let (dedicated_s, shared_s) = raw.split_once(',')?;
++    let dedicated_mb = dedicated_s.trim().parse::<usize>().ok()?;
++    let shared_mb = shared_s.trim().parse::<usize>().ok()?;
++    let dedicated = dedicated_mb.checked_mul(1usize << 20)?;
++    let shared = shared_mb.checked_mul(1usize << 20)?;
++    Some((dedicated, shared))
++}
++
++fn told_memory_override() -> Option<(usize, usize)> {
++    static OVERRIDE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
++    *OVERRIDE.get_or_init(|| {
++        let raw = match std::env::var("PLUTO_TOLD_MEMORY_MB") {
++            Ok(v) => v,
++            Err(std::env::VarError::NotPresent) => return None,
++            Err(std::env::VarError::NotUnicode(_)) => {
++                tracing::warn!(
++                    "ignoring non-UTF-8 PLUTO_TOLD_MEMORY_MB; using console profile figures"
++                );
++                return None;
++            }
++        };
++        match parse_told_memory_mb(&raw) {
++            Some((dedicated, shared)) => {
++                tracing::info!(
++                    dedicated_mb = dedicated >> 20,
++                    shared_mb = shared >> 20,
++                    "adapter memory split overridden (PLUTO_TOLD_MEMORY_MB)"
++                );
++                Some((dedicated, shared))
++            }
++            None => {
++                tracing::warn!(
++                    value = %raw,
++                    "ignoring invalid PLUTO_TOLD_MEMORY_MB (expected <dedicated>,<shared> in MiB)"
++                );
++                None
++            }
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unset_told_memory_override_returns_profile_figures() {
++        if std::env::var_os("PLUTO_TOLD_MEMORY_MB").is_some() {
++            return;
++        }
++        assert_eq!(Console::SeriesS.reported_memory(), Console::SeriesS.title_memory());
++        assert_eq!(Console::SeriesX.reported_memory(), Console::SeriesX.title_memory());
++    }
++}
+diff --git a/crates/pluto-gpu/src/dxgi.rs b/crates/pluto-gpu/src/dxgi.rs
+--- a/crates/pluto-gpu/src/dxgi.rs
++++ b/crates/pluto-gpu/src/dxgi.rs
+@@ -151,7 +151,7 @@
+     }
+     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
+     // not measured; revisit once memory is emulated.
+-    let (gpu_optimal, standard) = crate::console::current().title_memory();
++    let (gpu_optimal, standard) = crate::console::current().reported_memory();
+     let description = AdapterDescription {
+         name,
+         vendor: AMD,

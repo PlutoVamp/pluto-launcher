@@ -1,0 +1,10 @@
+# Everything a run writes: logs, screenshots, key scripts, memory logs.
+*
+!runners/
+!fixtures/
+!fixtures/*.json
+!.gitignore
+!*.sh
+!*.py
+!README.md
+!fixtures/arm-report-*.txt

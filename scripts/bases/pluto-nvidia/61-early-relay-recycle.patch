@@ -1,0 +1,205 @@
+# Patch 61 (2026-11-28, OpenCode): opt-in early reuse of landed relay host lists.
+# Source: Bebrik229's NVIDIA-Hybrid fork 371526fb43744ddd0f30d80a2868de0a17a97650
+# ("Allow early reuse of completed relay command lists (opt-in)", PR #21),
+# ported upstream from TaynanGT/Vice-Tay 0c9600fc55b8fed051b9182db3a2c800b5cd58fe
+# (adapted from kyokyotosh's 6700XT fork f1733477dd84afa6bd4a96ca1615a19235fae666).
+# Hand-adapted: upstream host.rs has extra helpers, so its diff fails at
+# host.rs:6627; our lines differ (land helper patch 51, relay spin patch 52,
+# prelude/scratch pooling patch 23). Also folded in the upstream safety
+# follow-up dbcf08a98957f44672173f3e8c27470f4d996015 ("Keep a landed list's
+# scratch chunks and unpooled lists through the retirement lag"): our patch
+# 23 shares scratch chunks at reset by default, so without that follow-up a
+# just-landed recording's scratch memory would be handed to the next list
+# before the bury lag. No shader or translator change: no re-warm.
+# Switch: PLUTO_RECYCLE_LANDED_EARLY=1 only (default OFF, exactly upstream).
+# With it off, landed lists are reset and pooled after `bury_lag` flights as
+# before. With it on, all settled flights are reset and pooled at once and
+# what their recordings named (descriptor slots, upload memory, host objects,
+# scratch chunks) is retired through `bury_lag` on its own.
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -1440,6 +1440,22 @@
+     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+ >;
+ 
++/// Objects kept through the retirement lag after a completed command list is
++/// reused (`PLUTO_RECYCLE_LANDED_EARLY=1`, patch 61). The list's allocator
++/// and recording are reset at once; everything its commands named waits out
++/// the lag in the retirement queue instead, just as it did with the list.
++pub(crate) struct LandedObjects {
++    _deferred: Deferred,
++    _states: States,
++    _twins: std::collections::HashMap<usize, TwinUse>,
++    _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
++    /// The scratch chunks the recording filled: with our patch 23 these are
++    /// shared through [`SPARE`] at a reset, so they must wait out the lag
++    /// before the next list can take them (upstream follow-up dbcf08a).
++    /// Left with the list when lists keep their own (`PLUTO_SCRATCH_POOL=0`).
++    _scratch: Scratch,
++}
++
+ /// What a list does with a depth texture that has a colour twin
+ /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
+ /// in submission order, so a list cannot know which side an earlier list
+@@ -3535,15 +3551,85 @@
+ }
+ 
+ /// Resets the host lists of settled flights and keeps them for reuse, as
+-/// a queue does for the lists it ran (`crate::list::recycle`).
++/// a queue does for the lists it ran (`crate::list::recycle`), [`bury_lag`]
++/// flights after they landed. `PLUTO_RECYCLE_LANDED_EARLY=1` (off by
++/// default, experimental): the lists are reset and reused as soon as they
++/// land, and what their commands named waits out the lag on its own
++/// (`crate::list::recycle_landed`; patch 61).
+ fn land() {
++    static RECYCLE_EARLY: OnceLock<bool> = OnceLock::new();
++    let recycle_early = *RECYCLE_EARLY.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_RECYCLE_LANDED_EARLY").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("landed host lists are reset and reused at once; what they named retires after the bury lag (PLUTO_RECYCLE_LANDED_EARLY=1, patch 61)");
++        }
++        on
++    });
+     let landed: Vec<_> = {
+         let mut line = line();
+-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
++        let n = landed_past_lag(line.landed.len(), if recycle_early { 0 } else { bury_lag() as usize });
+         line.landed.drain(..n).collect()
+     };
+     for (lists, order) in landed {
+-        crate::list::recycle(lists, &order);
++        if recycle_early {
++            crate::list::recycle_landed(lists, &order);
++        } else {
++            crate::list::recycle(lists, &order);
++        }
++    }
++}
++
++/// How many of `landed` flights, oldest first, are past the newest `lag`.
++fn landed_past_lag(landed: usize, lag: usize) -> usize {
++    landed.saturating_sub(lag)
++}
++
++#[cfg(test)]
++mod landed_tests {
++    #[test]
++    fn flights_past_the_lag_are_recycled_and_all_of_them_without_one() {
++        assert_eq!(super::landed_past_lag(5, 3), 2);
++        assert_eq!(super::landed_past_lag(3, 64), 0);
++        assert_eq!(super::landed_past_lag(5, 0), 5);
++    }
++
++    #[test]
++    fn landed_objects_outlive_the_command_list_reset() {
++        let Some(host) = super::host() else {
++            return;
++        };
++        let mut list = host.new_list().expect("host list");
++        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
++        list.keep(&buffer);
++        list.close();
++        host.execute(&[&list]);
++
++        let held = list.take_landed_objects();
++        assert_eq!(held._deferred.kept.len(), 1);
++        assert!(list.deferred().kept.is_empty());
++        list.reset();
++        assert_eq!(held._deferred.kept.len(), 1);
++        assert!(list.deferred().kept.is_empty());
++    }
++
++    /// The scratch memory a landed list's commands read stays out of the
++    /// spare chunks until what the list held is dropped (dbcf08a).
++    #[test]
++    fn landed_scratch_is_not_shared_before_the_lag() {
++        let Some(host) = super::host() else {
++            return;
++        };
++        if !super::scratch_pool() {
++            return;
++        }
++        let mut list = host.new_list().expect("host list");
++        list.scratch(64).expect("scratch memory");
++        assert!(list.scratch_kept() > 0);
++        let held = list.take_landed_objects();
++        assert_eq!(list.scratch_kept(), 0);
++        assert_eq!(held._scratch.chunks.len(), 1);
++        list.reset();
++        assert_eq!(held._scratch.chunks.len(), 1);
+     }
+ }
+ 
+@@ -6770,6 +6856,25 @@
+         }
+     }
+ 
++    /// Moves the completed recording's resource references into the
++    /// retirement queue before the list and allocator are reset (patch 61).
++    /// With the early switch on this is how what a landed list named keeps
++    /// living until the bury lag is over, even though the list is reused at
++    /// once.
++    pub(crate) fn take_landed_objects(&mut self) -> LandedObjects {
++        LandedObjects {
++            _deferred: std::mem::take(self.deferred.get_mut().unwrap_or_else(|e| e.into_inner())),
++            _states: std::mem::take(self.states.get_mut().unwrap_or_else(|e| e.into_inner())),
++            _twins: std::mem::take(self.twins.get_mut().unwrap_or_else(|e| e.into_inner())),
++            _coming: self.coming.get_mut().unwrap_or_else(|e| e.into_inner()).take(),
++            _scratch: if scratch_pool() {
++                std::mem::take(self.scratch.get_mut().unwrap_or_else(|e| e.into_inner()))
++            } else {
++                Scratch::default()
++            },
++        }
++    }
++
+     /// Only after the list's last submission finished (every one is waited
+     /// for).
+     pub(crate) fn reset(&self) {
+--- a/crates/pluto-gpu/src/list.rs
++++ b/crates/pluto-gpu/src/list.rs
+@@ -368,6 +368,44 @@
+     }
+ }
+ 
++/// [`recycle`] for lists that have only just landed
++/// (`PLUTO_RECYCLE_LANDED_EARLY=1`, patch 61): the lists the card ran are
++/// reset and kept for [`fresh_list`] at once, and what their commands named
++/// (descriptor slots, upload memory, the objects the recording held) is
++/// retired on its own, as late as it would have gone with the list. A list
++/// that is not kept is retired too: nothing of a landed flight is freed
++/// before the lag. Upstream follow-up dbcf08a keeps scratch chunks and
++/// unpooled hosts behind the lag as well (our patch 23 pools scratch chunks
++/// by default, so without it the next list would take memory a landed
++/// recording still names).
++#[cfg(windows)]
++pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
++    for (i, mut detached) in lists.into_iter().enumerate() {
++        if !pools() || !ran.contains(&i) {
++            crate::host::retire(detached);
++            continue;
++        }
++        crate::host::retire((
++            std::mem::take(&mut detached._state),
++            std::mem::take(&mut detached._uploads),
++            detached.host.take_landed_objects(),
++        ));
++        let host = detached.host;
++        host.reset();
++        let bytes = host.scratch_kept();
++        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
++            idle.0.push(Idle(host, bytes));
++            idle.1 += bytes;
++        } else {
++            // A full pool gives the host's prelude back in `reset` (patch
++            // 23), but the host itself waits out the lag with the recording.
++            drop(idle);
++            crate::host::retire(host);
++        }
++    }
++}
++
+ /// A wait for a memory value recorded into list `this`, with waits cut
+ /// into lists (`crate::queue::cuts`). On the console the queue runs the
+ /// list up to the wait, stands there until the value is in memory, and

@@ -1,0 +1,398 @@
+diff --git a/crates/pluto-hle/src/modules/host_as.rs b/crates/pluto-hle/src/modules/host_as.rs
+index 63e3152..62e5cca 100644
+--- a/crates/pluto-hle/src/modules/host_as.rs
++++ b/crates/pluto-hle/src/modules/host_as.rs
+@@ -29,12 +29,14 @@
+ //! words: one 48-byte build description per structure (where the built
+ //! structure goes, its kind and flags, how many descriptions in what
+ //! layout at what address, a structure to update, scratch), and one
+-//! 56-byte geometry description (kind and flags, then the triangles'
+-//! vertex buffer address, stride and count, index buffer address,
+-//! format and count, and a 3x4 transform's address — or, for boxes, the
+-//! array's count, address and stride in the same words). The sums are
+-//! one `host structures:` line per 10 s of calls, the style of the
+-//! memory report lines.
++//! 56-byte geometry description in the standard shape the numbers-only
++//! dump settled (F-0120): kind and flags, then — for triangles — a 3x4
++//! transform's address, the index and vertex formats, how many indices
++//! and vertices, the index buffer's address, the vertex buffer's, and
++//! the stride between vertices; for boxes, the same words hold the
++//! array's count, address and stride. The sums are one `host
++//! structures:` line per 10 s of calls, the style of the memory report
++//! lines.
+ //!
+ //! The approach (which exports carry descriptions, their shapes, and
+ //! the pass-through of the rest) is rewritten from the GPL-3 sibling
+@@ -85,16 +87,22 @@ const POINTERS: u32 = 1;
+ /// A geometry description's kinds: triangles, or axis-aligned boxes.
+ const TRIANGLES: u32 = 0;
+ const BOXES: u32 = 1;
+-/// The index formats the descriptions name, as the PC API's numbers: no
+-/// indices, a 16- or 32-bit index list, or the typeless spellings the
+-/// title uses for a packed byte-coded triangle stream — a stream the
+-/// console's builder takes and no index list at all, whose unpacking is
+-/// the next stage's work and is only counted here.
++/// The index formats the descriptions name, as the API's numbers: no
++/// indices, or a 16- or 32-bit index list in any of its spellings —
++/// typeless, SNORM and uint. The title's own lists name the typeless
++/// 16-bit spelling (the numbers-only dump, F-0120): an ordinary index
++/// list, counted as 16-bit indices here, not the packed stream the
++/// first decode guessed from mis-read offsets.
+ const INDEX_NONE: u32 = 0;
+-const INDEX_16: u32 = 57;
+-const INDEX_32: u32 = 42;
+ const INDEX_16_TYPELESS: u32 = 53;
++const INDEX_16_SNORM: u32 = 56;
++const INDEX_16: u32 = 57;
+ const INDEX_32_TYPELESS: u32 = 39;
++const INDEX_32: u32 = 42;
++/// The vertex format the title's geometry names: three 32-bit floats,
++/// the one spelling the dump saw. Nothing is gated on it — the stride
++/// and the counts carry what the description implies.
++const VERTEX_3X32F: u32 = 6;
+ 
+ /// The most descriptions one call is decoded against — a guard against a
+ /// wild count, not a limit the title reaches (its builds name a few
+@@ -127,13 +135,16 @@ struct BuildDesc {
+ }
+ const _: () = assert!(std::mem::size_of::<BuildDesc>() == 48);
+ 
+-/// One geometry description as the builder takes it (56 bytes): kind and
+-/// flags, then — for triangles — the vertex buffer's first address and
+-/// stride, vertex count, the index buffer's first address, format and
+-/// count, and a 3x4 transform's address; for boxes, the same words the
+-/// vertex buffer and format occupy hold the array's count, first address
+-/// and stride ([`GeometryDesc::boxes`]). The vertex format is not decoded
+-/// (the stride and count carry what the description implies).
++/// One geometry description as the builder takes it (56 bytes): the
++/// standard PC geometry description, its offsets settled from the
++/// numbers-only dump (F-0120) after the first decode's guess read the
++/// slots in another order. Kind and flags first, then — for triangles
++/// — a 3x4 transform's address, the index and vertex formats, how many
++/// indices and vertices, the index buffer's first address, the vertex
++/// buffer's, and the stride between its vertices; for boxes, the same
++/// words hold the array's count, first address and stride
++/// ([`GeometryDesc::boxes`]). The vertex format is not decoded (the
++/// stride and count carry what the description implies).
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+ struct GeometryDesc {
+@@ -141,37 +152,47 @@ struct GeometryDesc {
+     kind: u32,
+     /// Geometry flags; bit 0: opaque.
+     flags: u32,
+-    /// Triangles: the vertex buffer's first address. Boxes: how many.
+-    vertex_at: u64,
+-    /// Triangles: the vertex stride. Boxes: the array's first address.
+-    vertex_stride: u64,
+-    /// Triangles: the vertex format. Boxes: the array's stride.
++    /// Triangles: a 3x4 transform's address (0: none). Boxes: how many.
++    transform_at: u64,
++    /// Triangles: the index format ([`INDEX_*`]). Boxes: the array's
++    /// first address, low word.
++    index_format: u32,
++    /// Triangles: the vertex format ([`VERTEX_3X32F`]). Boxes: the
++    /// array's first address, high word.
+     vertex_format: u32,
+-    /// Triangles: how many vertices. Boxes: unused.
++    /// Triangles: how many indices. Boxes: the array's stride, low word.
++    index_count: u32,
++    /// Triangles: how many vertices. Boxes: the array's stride, high word.
+     vertex_count: u32,
+-    /// Triangles: the index buffer's first address (0: none).
++    /// Triangles: the index buffer's first address. Boxes: unused.
+     index_at: u64,
+-    /// Triangles: the index format. Boxes: unused.
+-    index_format: u32,
+-    /// Triangles: how many indices. Boxes: unused.
+-    index_count: u32,
+-    /// Triangles: a 3x4 transform's address (0: none). Boxes: unused.
+-    transform_at: u64,
++    /// Triangles: the vertex buffer's first address. Boxes: unused.
++    vertex_at: u64,
++    /// Triangles: the stride between vertices. Boxes: unused.
++    vertex_stride: u64,
+ }
+ const _: () = assert!(std::mem::size_of::<GeometryDesc>() == 56);
+ 
+ impl GeometryDesc {
+     /// The box array the description names: how many, the first address,
+-    /// the stride between boxes.
++    /// the stride between boxes — in the words the same union's boxes
++    /// spelling holds at the triangles' slots: the count where the
++    /// transform's address sits, the first address and the stride each
++    /// across the two words the formats and the counts occupy.
+     fn boxes(&self) -> (u64, u64, u64) {
+-        (self.vertex_at, self.vertex_stride, u64::from(self.vertex_format))
++        let pair = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
++        (
++            self.transform_at,
++            pair(self.index_format, self.vertex_format),
++            pair(self.index_count, self.vertex_count),
++        )
+     }
+ }
+ 
+-/// The bytes one index of `format` takes (asked of [`INDEX_16`] and
+-/// [`INDEX_32`] only).
++/// The bytes one index of `format` takes (asked of the spellings
++/// [`note_triangles`] accepts only).
+ const fn index_bytes(format: u32) -> u64 {
+-    if format == INDEX_32 {
++    if matches!(format, INDEX_32 | INDEX_32_TYPELESS) {
+         4
+     } else {
+         2
+@@ -230,8 +251,6 @@ struct Sums {
+     doubt_geometry: u64,
+     /// an index format the decoder does not know.
+     doubt_index: u64,
+-    /// a typeless index buffer: a packed stream, not indices.
+-    doubt_packed: u64,
+     /// a stride no builder could read the same data at.
+     doubt_stride: u64,
+     /// a call's elements are not decoded: past the cap, or no list where
+@@ -324,14 +343,14 @@ fn note_triangles(sums: &mut Sums, g: &GeometryDesc, in_window: Option<&dyn Fn(u
+     match g.index_format {
+         // Without an index list the vertices name the triangles.
+         INDEX_NONE => sums.triangles += u64::from(g.vertex_count / 3),
+-        INDEX_16 | INDEX_32 => {
++        // Every accepted spelling is an ordinary index list — the
++        // title names the typeless 16-bit one (F-0120), and the sizes
++        // it implies are what a stride and counts name — so its
++        // triangles and bytes are implied, and its buffers judged.
++        INDEX_16_TYPELESS | INDEX_16_SNORM | INDEX_16 | INDEX_32_TYPELESS | INDEX_32 => {
+             sums.triangles += u64::from(g.index_count / 3);
+             sums.implied += u64::from(g.index_count) * index_bytes(g.index_format);
+         }
+-        // A typeless index buffer holds a packed byte-coded triangle
+-        // stream, not indices: doubted, and no triangles or index bytes
+-        // are implied by it. The geometry's addresses are still judged.
+-        INDEX_16_TYPELESS | INDEX_32_TYPELESS => sums.doubt_packed += 1,
+         _ => {
+             sums.doubt_index += 1;
+             doubted = true;
+@@ -414,7 +433,7 @@ fn line(s: &Sums, secs: f64) {
+          of {} geometries judged, {:.0} % name addresses the title's windows hold \
+          (vertex {:.0} %, index {:.0} % of the {} indexed), {} not judged while the windows were unknown; \
+          doubts: kind {}, layout {}, count {}, list {}, null geometry {}, geometry kind {}, \
+-         index format {}, packed stream {}, stride {}, batch count {}",
++         index format {}, stride {}, batch count {}",
+         per(s.top),
+         per(s.instances),
+         per(s.bottom),
+@@ -440,7 +459,6 @@ fn line(s: &Sums, secs: f64) {
+         s.doubt_null,
+         s.doubt_geometry,
+         s.doubt_index,
+-        s.doubt_packed,
+         s.doubt_stride,
+         s.doubt_batch
+     );
+@@ -527,10 +545,13 @@ mod hook {
+             rehydrate_batched2 as *const () as usize,
+             rehydrate_batched as *const () as usize,
+         ][i];
++        // The switch's own value, as set — not a fixed one: the dump arm
++        // (`=2`, patch 12) binds through this same line.
++        let value = std::env::var("PLUTO_RT_HOST_AS").unwrap_or_default();
+         tracing::info!(
+             name,
+             original = format_args!("{original:#x}"),
+-            "host structures (PLUTO_RT_HOST_AS=1): the title's builder import goes through ours, counted and passed on unchanged"
++            "host structures (PLUTO_RT_HOST_AS={value}): the title's builder import goes through ours, counted and passed on unchanged"
+         );
+         Some(ours)
+     }
+@@ -813,7 +834,11 @@ mod hook {
+     #[cfg(test)]
+     mod tests {
+         use super::*;
+-        use super::super::{ARRAY, BOTTOM, BuildDesc, DECODE_CAP, POINTERS, TOP, sums};
++        use super::super::{
++            ARRAY, BOTTOM, BuildDesc, DECODE_CAP, INDEX_16, INDEX_16_SNORM, INDEX_16_TYPELESS,
++            INDEX_32, INDEX_32_TYPELESS, POINTERS, Sums, TOP, TRIANGLES, VERTEX_3X32F, index_bytes,
++            note_geometry, sums,
++        };
+         use pluto_pe::ImportSymbol;
+ 
+         fn name(n: &str) -> ImportSymbol {
+@@ -1078,6 +1103,87 @@ mod hook {
+             let pointed = entry_text(0, &desc, 0x5800_5678, true, &entries);
+             assert!(pointed.contains("a pointer's pointee"), "{pointed}");
+         }
++
++        /// A synthetic 56-byte geometry entry in the settled layout
++        /// (F-0120), the bytes written by this test itself: type and
++        /// flags, a transform, the two formats, the two counts, the
++        /// index buffer's address, the vertex buffer's, the stride. No
++        /// game data — only the words the layout says sit where it says.
++        fn settled_entry(
++            index_format: u32,
++            index_count: u32,
++            vertex_count: u32,
++            index_at: u64,
++            vertex_at: u64,
++            stride: u64,
++        ) -> [u8; 56] {
++            let mut e = [0u8; 56];
++            e[0..4].copy_from_slice(&TRIANGLES.to_le_bytes());
++            e[4..8].copy_from_slice(&1u32.to_le_bytes());
++            // No transform: the word at 8 stays 0.
++            e[16..20].copy_from_slice(&index_format.to_le_bytes());
++            e[20..24].copy_from_slice(&VERTEX_3X32F.to_le_bytes());
++            e[24..28].copy_from_slice(&index_count.to_le_bytes());
++            e[28..32].copy_from_slice(&vertex_count.to_le_bytes());
++            e[32..40].copy_from_slice(&index_at.to_le_bytes());
++            e[40..48].copy_from_slice(&vertex_at.to_le_bytes());
++            e[48..56].copy_from_slice(&stride.to_le_bytes());
++            e
++        }
++
++        /// The settled layout (F-0120), read the way the hook reads a
++        /// real entry: synthetic bytes carrying each index spelling the
++        /// check accepts — the typeless and uint 16-bit ones the title
++        /// names, the SNORM one, and the 32-bit ones — decode as
++        /// ordinary index lists, triangles from the index count, bytes
++        /// as vertices x stride + indices x the index size, every
++        /// address in a window; and an entry with a transform counts its
++        /// 48 bytes.
++        #[test]
++        fn the_settled_layout_decodes_each_index_spelling() {
++            fn judge(at: u64) -> bool {
++                (0x1000_0000..0x2000_0000).contains(&at) || (0x3000_0000..0x4000_0000).contains(&at)
++            }
++            // (format, indices, vertices): the hand-counted wants below
++            // are 9 triangles and 592 implied bytes in all.
++            let spellings = [
++                (INDEX_16_TYPELESS, 9u32, 12u32),
++                (INDEX_16, 6, 9),
++                (INDEX_16_SNORM, 3, 6),
++                (INDEX_32_TYPELESS, 8, 8),
++                (INDEX_32, 5, 7),
++            ];
++            let mut entries = [0u8; 56 * 5];
++            let mut s = Sums::default();
++            for (k, &(format, indices, vertices)) in spellings.iter().enumerate() {
++                let e = settled_entry(
++                    format,
++                    indices,
++                    vertices,
++                    0x3000_0000 + 0x100 * k as u64,
++                    0x1000_0000 + 0x100 * k as u64,
++                    12,
++                );
++                entries[56 * k..56 * k + 56].copy_from_slice(&e);
++                // SAFETY: this test's own bytes, written just above.
++                let g = unsafe { read_geometry(entries.as_ptr() as u64, ARRAY, k as u64) }.unwrap();
++                note_geometry(&mut s, &g, Some(&judge));
++            }
++            assert_eq!(s.triangles, 9);
++            assert_eq!(s.implied, 592);
++            assert_eq!((s.judged, s.in_window, s.vertex_in, s.index_judged, s.index_in), (5, 5, 5, 5, 5));
++            assert_eq!((s.doubt_index, s.doubt_stride), (0, 0));
++
++            // The same bytes carrying a transform's address: its 48
++            // bytes are implied too.
++            let mut with_transform = settled_entry(INDEX_16, 6, 6, 0x3000_5000, 0x1000_5000, 12);
++            with_transform[8..16].copy_from_slice(&0x1000_8000u64.to_le_bytes());
++            // SAFETY: as above.
++            let g = unsafe { read_geometry(with_transform.as_ptr() as u64, ARRAY, 0) }.unwrap();
++            let mut s = Sums::default();
++            note_geometry(&mut s, &g, Some(&judge));
++            assert_eq!(s.implied, 6 * 12 + 6 * 2 + 48);
++        }
+     }
+ }
+ 
+@@ -1106,14 +1212,14 @@ mod tests {
+         GeometryDesc {
+             kind: TRIANGLES,
+             flags: 1,
+-            vertex_at,
+-            vertex_stride: stride,
+-            vertex_format: 45,
+-            vertex_count,
+-            index_at,
++            transform_at: 0,
+             index_format,
++            vertex_format: VERTEX_3X32F,
+             index_count,
+-            transform_at: 0,
++            vertex_count,
++            index_at,
++            vertex_at,
++            vertex_stride: stride,
+         }
+     }
+ 
+@@ -1193,17 +1299,18 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_packed_index_stream_is_doubted_but_still_judged_on_its_address() {
++    fn typeless_index_spellings_count_as_ordinary_16_bit_ones() {
+         let mut s = Sums::default();
+         let g = triangles(0x1000_0000, 16, 6, 0x3000_0000, INDEX_16_TYPELESS, 77);
+         note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
+             Some(g)
+         });
+-        assert_eq!(s.doubt_packed, 1);
+-        // No triangles or index bytes are implied by a packed stream;
+-        // the addresses are still the title's, and still judged.
+-        assert_eq!((s.triangles, s.implied), (0, 6 * 16));
+-        assert_eq!((s.judged, s.in_window, s.index_judged), (1, 1, 1));
++        // The title's own spelling (F-0120): an ordinary 16-bit index
++        // list — triangles and bytes implied, nothing doubted, the
++        // addresses judged with the rest.
++        assert_eq!((s.triangles, s.implied), (25, 6 * 16 + 77 * 2));
++        assert_eq!((s.judged, s.in_window, s.index_judged, s.index_in), (1, 1, 1, 1));
++        assert_eq!(s.doubt_index, 0);
+     }
+ 
+     #[test]
+@@ -1261,17 +1368,20 @@ mod tests {
+     #[test]
+     fn boxes_count_their_array_and_are_judged_on_its_address() {
+         let mut s = Sums::default();
+-        let mut inside = GeometryDesc {
++        // A boxes description, in the words the union's boxes spelling
++        // holds: how many where the transform sits, the array's address
++        // across the two formats' words, its stride across the counts'.
++        let inside = GeometryDesc {
+             kind: BOXES,
+             flags: 1,
+-            vertex_at: 4,
+-            vertex_stride: 0x3000_1000,
+-            vertex_format: 24,
++            transform_at: 4,
++            index_format: 0x3000_1000,
++            vertex_format: 0,
++            index_count: 24,
+             vertex_count: 0,
+             index_at: 0,
+-            index_format: 0,
+-            index_count: 0,
+-            transform_at: 0,
++            vertex_at: 0,
++            vertex_stride: 0,
+         };
+         note_build(&mut s, &build_desc(BOTTOM, 0, 3, ARRAY, 0x9000_0000), Some(&judge), |k| {
+             // One array the windows hold, one they do not, and one whose
+@@ -1279,12 +1389,12 @@ mod tests {
+             let mut g = inside;
+             match k {
+                 1 => {
+-                    g.vertex_at = 2;
+-                    g.vertex_stride = 0x9000_0000;
++                    g.transform_at = 2;
++                    g.index_format = 0x9000_0000;
+                 }
+                 2 => {
+-                    g.vertex_stride = 0x1000_4000;
+-                    g.vertex_format = 8;
++                    g.index_format = 0x1000_4000;
++                    g.index_count = 8;
+                 }
+                 _ => {}
+             }

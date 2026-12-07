@@ -1,0 +1,622 @@
+diff --git a/crates/pluto-formats/src/detile.rs b/crates/pluto-formats/src/detile.rs
+index 7d25c4c..c2b4cad 100644
+--- a/crates/pluto-formats/src/detile.rs
++++ b/crates/pluto-formats/src/detile.rs
+@@ -221,6 +221,92 @@ pub(crate) fn detile(
+     Ok(())
+ }
+ 
++/// Detiles only macro-block rows `by_start..by_end` of one thin-tiled 2D/array
++/// subresource from `tiled` into `linear`. Returns `Ok(None)` when the layout
++/// requires a whole-subresource detile (linear, thick, mip tail, or 3D), or
++/// `Ok(Some((y_elem_start, y_elem_end)))` on success.
++pub(crate) fn detile_macro_rows(
++    layout: &Layout,
++    tiled: &[u8],
++    mip: u32,
++    slice: u32,
++    linear: &mut [u8],
++    row_pitch: usize,
++    depth_pitch: usize,
++    by_start: usize,
++    by_end: usize,
++) -> Result<Option<(u32, u32)>, Error> {
++    let plan = validate_plan(
++        layout,
++        tiled.len(),
++        mip,
++        slice,
++        linear.len(),
++        row_pitch,
++        depth_pitch,
++        Direction::Detile,
++    )?;
++    if layout.thick || layout.desc.swizzle == Swizzle::LINEAR || plan.mip_info.tail.is_some() || plan.depth != 1 {
++        return Ok(None);
++    }
++    let Some((params, full_mx, full_my, full_w, full_h, strips_per_block)) =
++        prepare_thin_geometry(&plan, tiled.len(), linear.len(), Direction::Detile, use_avx2())
++    else {
++        return Ok(None);
++    };
++    let m = &plan.mip_info;
++    let bh = layout.block[1] as usize;
++    let blocks_y = (m.rows as usize).div_ceil(bh);
++    let by_start = by_start.min(blocks_y);
++    let by_end = by_end.min(blocks_y);
++    if by_start >= by_end {
++        return Ok(Some((0, 0)));
++    }
++    let y_start = (by_start * bh) as u32;
++    let y_end = ((by_end * bh) as u32).min(m.height);
++    let my_start = (by_start * strips_per_block).min(full_my);
++    let my_end = (by_end * strips_per_block).min(full_my);
++    let (s, _) = layout.split(plan.first_slice);
++    let tiled_plane_base = (u64::from(s) * layout.slice_size + m.offset) as usize;
++    if full_mx > 0 && my_start < my_end {
++        // SAFETY: bounds and disjointness were verified in `prepare_thin_geometry`.
++        unsafe {
++            params.run_strips(
++                tiled.as_ptr() as *mut u8,
++                linear.as_mut_ptr(),
++                tiled_plane_base,
++                0,
++                my_start,
++                my_end,
++            );
++        }
++    }
++    let base = u64::from(s) * layout.slice_size + m.offset;
++    if full_w < m.width && full_h > 0 {
++        let ry_end = y_end.min(full_h);
++        if y_start < ry_end {
++            let right_runs = build_column_runs(layout, m, full_w, m.width);
++            for y in y_start..ry_end {
++                let tiled_row = (base + layout.row(m, y, 0)) as usize;
++                let linear_row = y as usize * plan.row_pitch;
++                copy_runs_detile::<0>(&right_runs, tiled, linear, tiled_row, linear_row);
++            }
++        }
++    }
++    if full_h < m.height {
++        let by_y0 = y_start.max(full_h);
++        if by_y0 < y_end {
++            let bottom_runs = build_column_runs(layout, m, 0, m.width);
++            for y in by_y0..y_end {
++                let tiled_row = (base + layout.row(m, y, 0)) as usize;
++                let linear_row = y as usize * plan.row_pitch;
++                copy_runs_detile::<0>(&bottom_runs, tiled, linear, tiled_row, linear_row);
++            }
++        }
++    }
++    Ok(Some((y_start, y_end)))
++}
++
+ /// Tiles one subresource from `linear` into `tiled`.
+ pub(crate) fn tile(
+     layout: &Layout,
+@@ -2179,4 +2265,141 @@ mod pool_tests {
+             Err(Error::Invalid)
+         );
+     }
++
++    #[test]
++    fn partial_macro_rows_match_whole_detile_byte_for_byte() {
++        use crate::texture::Desc;
++        // `SW_64KB_S_T` and `SW_4KB_S_X` are XOR modes: this crate has no
++        // addressing for them (`Layout::addressable()` is false), so neither
++        // the whole detile nor the partial one can run. They are covered by
++        // `xor_swizzles_need_a_whole_texture_fallback` below, which checks the
++        // production fallback instead. These four are the addressable modes
++        // named in the G-M design; BC7 (`block=4`), RGBA8 (`block=1`), odd
++        // dimensions, every non-tail mip and both array slices are exercised.
++        let cases = [
++            (130, 130, 4, 4, 1, Swizzle::SW_256B_S),
++            (257, 193, 6, 4, 1, Swizzle::SW_4KB_S),
++            (512, 512, 8, 16, 4, Swizzle::SW_64KB_S),
++            (384, 320, 6, 8, 4, Swizzle::SW_64KB_D),
++        ];
++        for (w, h, mips, eb, block, swizzle) in cases {
++            let desc = Desc {
++                dimension: Dimension::Tex2d,
++                width: w,
++                height: h,
++                depth: 2,
++                mips,
++                element_bytes: eb,
++                block,
++                samples: 1,
++                swizzle,
++            };
++            let layout = Layout::new(&desc).expect("valid layout");
++            let tiled: Vec<u8> = (0..layout.size as usize)
++                .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
++                .collect();
++            for slice in 0..desc.depth {
++                for mip in 0..layout.first_tail_mip.min(desc.mips) {
++                    let m = &layout.mips[mip as usize];
++                    let row_pitch = (m.width as usize * eb as usize + 255) & !255;
++                    let depth_pitch = row_pitch * m.height as usize;
++                    let mut whole = vec![0u8; depth_pitch];
++                    layout.detile(&tiled, mip, slice, &mut whole, row_pitch, depth_pitch).unwrap();
++                    let mut partial = vec![0u8; depth_pitch];
++                    let blocks_y = (m.rows as usize).div_ceil(layout.block[1] as usize);
++                    for by in 0..blocks_y {
++                        let res = detile_macro_rows(&layout, &tiled, mip, slice, &mut partial, row_pitch, depth_pitch, by, by + 1).unwrap();
++                        assert!(res.is_some());
++                    }
++                    assert_eq!(partial, whole, "mismatch w={w} h={h} swizzle={swizzle:?} slice={slice} mip={mip}");
++                }
++            }
++        }
++    }
++
++    /// The two XOR swizzles of the G-M design are not addressable here. The
++    /// production code asks for a whole detile of them and keeps doing what it
++    /// did before (a warning that the texture was not detiled); a partial
++    /// detile must not enter the unsafe strip kernels for them.
++    #[test]
++    fn xor_swizzles_need_a_whole_texture_fallback() {
++        use crate::texture::Desc;
++        for (swizzle, eb, block) in [
++            (Swizzle::SW_64KB_S_T, 16u32, 4u32),
++            (Swizzle::SW_4KB_S_X, 4, 1),
++        ] {
++            let desc = Desc {
++                dimension: Dimension::Tex2d,
++                width: 256,
++                height: 256,
++                depth: 1,
++                mips: 1,
++                element_bytes: eb,
++                block,
++                samples: 1,
++                swizzle,
++            };
++            let layout = Layout::new(&desc).expect("valid layout");
++            assert!(!layout.addressable(), "{swizzle:?} is an XOR mode");
++            let tiled = vec![0u8; layout.size as usize];
++            let mut linear = vec![0u8; 4096];
++            assert_eq!(layout.detile(&tiled, 0, 0, &mut linear, 256, 256), Err(Error::Unsupported));
++            assert_eq!(
++                detile_macro_rows(&layout, &tiled, 0, 0, &mut linear, 256, 256, 0, 1),
++                Err(Error::Unsupported)
++            );
++        }
++    }
++
++    /// Models the asked-sequence race of review condition (1): rows 0..2 are
++    /// detiled, a write lands in the tiled bytes of macro-block row 2 while
++    /// that is happening (its asking number is newer than the snapshot the
++    /// detile took), and the next refresh detiles that row again. The staging
++    /// buffer must then hold exactly what a whole detile of the *final* tiled
++    /// bytes holds, byte for byte.
++    #[test]
++    fn a_write_landing_between_macro_rows_is_picked_up_by_the_next_partial_detile() {
++        use crate::texture::Desc;
++        let desc = Desc {
++            dimension: Dimension::Tex2d,
++            width: 300,
++            height: 260,
++            depth: 2,
++            mips: 3,
++            element_bytes: 4,
++            block: 1,
++            samples: 1,
++            swizzle: Swizzle::SW_4KB_S,
++        };
++        let layout = Layout::new(&desc).expect("valid layout");
++        let mut tiled: Vec<u8> = (0..layout.size as usize)
++            .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
++            .collect();
++        let (mip, slice) = (0, 1);
++        let m = &layout.mips[mip as usize];
++        let row_pitch = (m.width as usize * desc.element_bytes as usize + 255) & !255;
++        let depth_pitch = row_pitch * m.height as usize;
++        let blocks_y = (m.rows as usize).div_ceil(layout.block[1] as usize);
++        assert!(blocks_y > 3, "the case must have a row 2 to write into");
++        let mut partial = vec![0u8; depth_pitch];
++        for by in 0..blocks_y {
++            if by == 2 {
++                // The tiled bytes of one macro-block row, as the GPU code
++                // computes them from the mip's pitch and alignment.
++                let blocks_x = (m.pitch as usize).div_ceil(layout.block[0] as usize);
++                let row_bytes = blocks_x * layout.alignment as usize;
++                let base = (u64::from(slice) * layout.slice_size + m.offset) as usize + 2 * row_bytes;
++                for byte in &mut tiled[base..base + row_bytes] {
++                    *byte ^= 0xa5;
++                }
++            }
++            let (y0, y1) = detile_macro_rows(&layout, &tiled, mip, slice, &mut partial, row_pitch, depth_pitch, by, by + 1)
++                .unwrap()
++                .expect("addressable thin layout");
++            assert!(y1 > y0 || by + 1 == blocks_y, "row {by} covers texels");
++        }
++        let mut whole = vec![0u8; depth_pitch];
++        layout.detile(&tiled, mip, slice, &mut whole, row_pitch, depth_pitch).unwrap();
++        assert_eq!(partial, whole, "a row written during the detile must be re-detiled");
++    }
+ }
+diff --git a/crates/pluto-formats/src/texture.rs b/crates/pluto-formats/src/texture.rs
+index 73d0352..4f1c328 100644
+--- a/crates/pluto-formats/src/texture.rs
++++ b/crates/pluto-formats/src/texture.rs
+@@ -657,6 +657,22 @@ impl Layout {
+         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+     }
+ 
++    /// Partial detile of macro-block rows `by_start..by_end` for one thin-tiled
++    /// subresource; returns `Ok(None)` if a whole-subresource detile is needed.
++    pub fn detile_macro_rows(
++        &self,
++        tiled: &[u8],
++        mip: u32,
++        slice: u32,
++        linear: &mut [u8],
++        row_pitch: usize,
++        depth_pitch: usize,
++        by_start: usize,
++        by_end: usize,
++    ) -> Result<Option<(u32, u32)>, Error> {
++        crate::detile::detile_macro_rows(self, tiled, mip, slice, linear, row_pitch, depth_pitch, by_start, by_end)
++    }
++
+     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
+     pub fn tile(
+         &self,
+diff --git a/crates/pluto-gpu/src/copystat.rs b/crates/pluto-gpu/src/copystat.rs
+index 342ae87..e1ecb53 100644
+--- a/crates/pluto-gpu/src/copystat.rs
++++ b/crates/pluto-gpu/src/copystat.rs
+@@ -88,6 +88,9 @@ pub(crate) enum C {
+     /// Texture uploads recorded, and left out as unchanged.
+     TexUploads,
+     TexSkipped,
++    /// Of the uploads recorded, those whose subresources came from dirty-box
++    /// partial detiles (`PLUTO_DETILE_PARTIAL=1`); the rest were whole.
++    TexPartialUploads,
+     /// Held submissions a present ran although their waits were not met.
+     Forced,
+     /// Ranges named through unordered access views by shaders that cannot
+@@ -1260,6 +1263,19 @@ pub(crate) fn log(frames: f64) {
+         *last = (user, kernel);
+         (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
+     };
++    // G-M: the partial/whole hit rate is appended only when the default-OFF
++    // switch is on, so with it off this 5 s line is byte-identical to before.
++    // `TexUploads` is counted once per claimed texture upload, and
++    // `TexPartialUploads` once for each of those that used dirty boxes.
++    let partial_suffix = if crate::texture::partial_detile_on() {
++        let recorded = c[C::TexUploads as usize];
++        let partial = c[C::TexPartialUploads as usize];
++        let whole = (recorded - partial).max(0.0);
++        let pct = if recorded > 0.0 { partial / recorded * 100.0 } else { 0.0 };
++        format!("; texture uploads: {partial:.0} partial, {whole:.0} whole ({pct:.0}% partial)")
++    } else {
++        String::new()
++    };
+     tracing::info!(
+         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
+          until the first submission; {:.1} ms from the last submission to the present call; \
+@@ -1268,7 +1284,7 @@ pub(crate) fn log(frames: f64) {
+          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
+          submissions run at the present with their waits not met; waits for memory values: \
+          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
+-         ran alone that the next part could have run with",
++         ran alone that the next part could have run with{partial_suffix}",
+         ms(c[C::UntilRecordUs as usize]),
+         ms(c[C::UntilSubmitUs as usize]),
+         ms(c[C::TailUs as usize]),
+diff --git a/crates/pluto-gpu/src/texture.rs b/crates/pluto-gpu/src/texture.rs
+index 98dd52e..b3264d3 100644
+--- a/crates/pluto-gpu/src/texture.rs
++++ b/crates/pluto-gpu/src/texture.rs
+@@ -25,6 +25,53 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::host::{HostList, host};
+ use crate::object::This;
+ 
++pub(crate) fn partial_detile_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    // Deliberately a literal "1": an unset or mistyped variable leaves the
++    // old whole-texture path in place until an A/B has been run.
++    *ON.get_or_init(|| std::env::var_os("PLUTO_DETILE_PARTIAL").is_some_and(|v| v == "1"))
++}
++
++/// Whether a staging buffer may try a partial detile. A newly made staging
++/// (`complete == false`, as after `let_go_idle` / `unstage`) and a first check
++/// (`prev_asked == 0`) always need one whole detile first.
++fn partial_detile_allowed(complete: bool, on_demand: bool, thick: bool, linear: bool, prev_asked: u64) -> bool {
++    complete && !on_demand && !thick && !linear && prev_asked != 0
++}
++
++/// Write-watch pages newer than `prev_asked`, clamped to `start..start+size`
++/// and expressed as offsets from `start`; adjacent pages are merged. A write
++/// that lands while a detile is running has an asking number newer than the
++/// snapshot that detile took, so it is included in the next refresh.
++/// Returns the intervals and the sum of their byte lengths (for the >50 %
++/// whole-texture fallback).
++fn partial_dirty_intervals(start: usize, size: usize, prev_asked: u64, written: &[(usize, u64)]) -> (Vec<(usize, usize)>, usize) {
++    const PAGE: usize = 4096;
++    let end = start.saturating_add(size);
++    let mut intervals: Vec<(usize, usize)> = Vec::new();
++    let mut dirty_bytes = 0usize;
++    for &(page, asked) in written {
++        if asked <= prev_asked {
++            continue;
++        }
++        let p0 = page.saturating_mul(PAGE).max(start).min(end);
++        let p1 = page.saturating_mul(PAGE).saturating_add(PAGE).min(end);
++        if p0 >= p1 {
++            continue;
++        }
++        let (p0, p1) = (p0 - start, p1 - start);
++        dirty_bytes += p1 - p0;
++        if let Some(last) = intervals.last_mut()
++            && p0 <= last.1
++        {
++            last.1 = last.1.max(p1);
++        } else {
++            intervals.push((p0, p1));
++        }
++    }
++    (intervals, dirty_bytes)
++}
++
+ macro_rules! once {
+     ($($arg:tt)*) => {{
+         static ONCE: std::sync::Once = std::sync::Once::new();
+@@ -73,6 +120,11 @@ pub(crate) struct Staging {
+     /// of 1,120 textures in one frame of run 18.)
+     dirty: std::sync::atomic::AtomicBool,
+     uploaded: std::sync::atomic::AtomicBool,
++    /// True once a whole-texture detile has populated the entire staging buffer.
++    complete: std::sync::atomic::AtomicBool,
++    /// Optional per-subresource dirty texel boxes for the next upload
++    /// (`None` = whole-texture upload required).
++    dirty_boxes: Mutex<Option<Vec<Option<D3D12_BOX>>>>,
+     /// When a list last recorded a use of it (`crate::host::moment`).
+     used: std::sync::atomic::AtomicU64,
+     /// How many bytes of the texture's memory were mapped when a list last
+@@ -1078,7 +1130,21 @@ impl PreludeUpload {
+         let texture = &self.copy.texture;
+         // The staging buffer lives as long as `self.staging`, which the
+         // list's steps hold until it is reset.
++        let boxes = self.staging.dirty_boxes.lock().unwrap_or_else(|e| e.into_inner()).take();
++        // With the switch off `boxes` is always `None`: nothing is added and
++        // the copies below are exactly the old whole-texture ones.
++        #[cfg(feature = "diagnostics")]
++        if boxes.as_ref().is_some_and(|bs| bs.iter().any(Option::is_some)) {
++            crate::copystat::add(crate::copystat::C::TexPartialUploads, 1);
++        }
+         for (i, footprint) in self.staging.footprints.iter().enumerate() {
++            let src_box = match boxes.as_ref() {
++                Some(list_boxes) => match list_boxes.get(i).copied().flatten() {
++                    Some(b) => Some(b),
++                    None => continue,
++                },
++                None => None,
++            };
+             let to = D3D12_TEXTURE_COPY_LOCATION {
+                 // SAFETY: a borrowed pointer the location never releases.
+                 pResource: unsafe { std::mem::transmute_copy(texture) },
+@@ -1099,7 +1165,11 @@ impl PreludeUpload {
+                 },
+             };
+             // SAFETY: an open list; both locations name live resources.
+-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
++            unsafe {
++                let (dx, dy) = src_box.map_or((0, 0), |b| (b.left, b.top));
++                let box_ptr = src_box.as_ref().map(|b| b as *const D3D12_BOX);
++                list.CopyTextureRegion(&to, dx, dy, 0, &from, box_ptr);
++            }
+         }
+     }
+ }
+@@ -1549,12 +1619,16 @@ impl Staging {
+             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                 return 0;
+             }
++            let prev_asked = last.asked;
+             last.asked = now;
+             // Read through the copy, which stands unmapped pages: memory of
+             // big pools is too slow to ask page by page.
+             with_read(size, |read| {
+                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+-                self.detile(read);
++                if !self.try_detile_partial(read, start, size, prev_asked, &written) {
++                    *self.dirty_boxes.lock().unwrap_or_else(|e| e.into_inner()) = None;
++                    self.detile(read);
++                }
+             });
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+@@ -1808,6 +1882,7 @@ impl Staging {
+     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+     fn detile(&self, tiled: &[u8]) {
+         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
++        self.complete.store(false, std::sync::atomic::Ordering::Relaxed);
+         // Levels on demand: which levels are the title's is judged here,
+         // once, for what the staging buffer holds from now on. The step
+         // that gives levels their memory goes by this answer.
+@@ -1856,6 +1931,112 @@ impl Staging {
+                 return;
+             }
+         }
++        self.complete.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++
++    /// Partial detile over dirty write-watch pages (`PLUTO_DETILE_PARTIAL=1`).
++    /// Returns `true` when partial detile succeeded; `false` triggers whole-texture fallback.
++    fn try_detile_partial(&self, tiled: &[u8], start: usize, size: usize, prev_asked: u64, written: &[(usize, u64)]) -> bool {
++        use std::sync::atomic::Ordering::Relaxed;
++        if !partial_detile_on()
++            || !partial_detile_allowed(
++                self.complete.load(Relaxed),
++                self.on_demand,
++                self.layout.thick,
++                self.layout.desc.swizzle == pluto_formats::texture::Swizzle::LINEAR,
++                prev_asked,
++            )
++        {
++            return false;
++        }
++        let (intervals, dirty_bytes) = partial_dirty_intervals(start, size, prev_asked, written);
++        if intervals.is_empty() {
++            return true;
++        }
++        if dirty_bytes > size / 2 {
++            return false;
++        }
++        let overlaps = |a: usize, b: usize| intervals.iter().any(|&(x, y)| x < b && y > a);
++        let bw = self.layout.block[0] as usize;
++        let bh = self.layout.block[1] as usize;
++        let align = self.layout.alignment as usize;
++        let texel_block = self.layout.desc.block;
++        let mut boxes: Vec<Option<D3D12_BOX>> = vec![None; self.footprints.len()];
++        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
++            let (mip, slice) = self.part(i);
++            let m = &self.layout.mips[mip as usize];
++            // Thick layouts are excluded above, so a slice is a whole plane.
++            let slice_base = (u64::from(slice) * self.layout.slice_size + m.offset) as usize;
++            let f = footprint.Footprint;
++            let pitch = f.RowPitch as usize;
++            let len = (pitch * rows as usize * f.Depth as usize)
++                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
++            // SAFETY: the subresource's part of the mapped staging buffer.
++            let linear = unsafe { std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len) };
++            if m.tail.is_some() {
++                if !overlaps(slice_base, slice_base + align) {
++                    continue;
++                }
++                if self.layout.detile(tiled, mip, slice, linear, pitch, pitch * rows as usize).is_err() {
++                    return false;
++                }
++                boxes[i] = Some(D3D12_BOX { left: 0, top: 0, front: 0, right: f.Width, bottom: f.Height, back: 1 });
++                continue;
++            }
++            let blocks_x = (m.pitch as usize).div_ceil(bw);
++            let blocks_y = (m.rows as usize).div_ceil(bh);
++            let row_bytes = blocks_x * align;
++            let (mut min_y, mut max_y) = (u32::MAX, 0u32);
++            let mut by = 0;
++            while by < blocks_y {
++                if !overlaps(slice_base + by * row_bytes, slice_base + (by + 1) * row_bytes) {
++                    by += 1;
++                    continue;
++                }
++                let by0 = by;
++                while by < blocks_y && overlaps(slice_base + by * row_bytes, slice_base + (by + 1) * row_bytes) {
++                    by += 1;
++                }
++                match self.layout.detile_macro_rows(tiled, mip, slice, linear, pitch, pitch * rows as usize, by0, by) {
++                    Ok(Some((y0, y1))) if y0 < y1 => {
++                        min_y = min_y.min(y0);
++                        max_y = max_y.max(y1);
++                    }
++                    Ok(Some(_)) => {}
++                    _ => return false,
++                }
++            }
++            if min_y < max_y {
++                boxes[i] = Some(D3D12_BOX {
++                    left: 0,
++                    top: min_y * texel_block,
++                    front: 0,
++                    right: f.Width,
++                    bottom: (max_y * texel_block).min(f.Height),
++                    back: 1,
++                });
++            }
++        }
++        self.dirty.store(true, Relaxed);
++        let mut guard = self.dirty_boxes.lock().unwrap_or_else(|e| e.into_inner());
++        if self.uploaded.load(Relaxed) && let Some(prev) = guard.as_mut() && prev.len() == boxes.len() {
++            for (dst, src) in prev.iter_mut().zip(boxes) {
++                *dst = match (*dst, src) {
++                    (Some(a), Some(b)) => Some(D3D12_BOX {
++                        left: a.left.min(b.left),
++                        top: a.top.min(b.top),
++                        front: 0,
++                        right: a.right.max(b.right),
++                        bottom: a.bottom.max(b.bottom),
++                        back: 1,
++                    }),
++                    (a, b) => a.or(b),
++                };
++            }
++        } else {
++            *guard = Some(boxes);
++        }
++        true
+     }
+ }
+ 
+@@ -2311,6 +2492,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+         last: Mutex::default(),
+         dirty: std::sync::atomic::AtomicBool::new(true),
+         uploaded: std::sync::atomic::AtomicBool::new(false),
++        complete: std::sync::atomic::AtomicBool::new(false),
++        dirty_boxes: Mutex::new(None),
+         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+         expected: std::sync::atomic::AtomicU64::new(0),
+         on_demand,
+@@ -2463,7 +2646,7 @@ mod title_memory_tests {
+ /// [`claim_upload`] (ported from Belobug's Belobug-AMD fork 5d6bd84).
+ #[cfg(test)]
+ mod prelude_upload_tests {
+-    use super::claim_upload;
++    use super::{claim_upload, partial_detile_allowed, partial_dirty_intervals};
+     use std::sync::atomic::{AtomicBool, Ordering::Release};
+ 
+     /// The first upload is claimed, a second list of the submission skips,
+@@ -2514,6 +2697,50 @@ mod prelude_upload_tests {
+             assert_eq!(shown[slot], picture, "slot {slot} shows picture {} instead of {picture}", shown[slot]);
+         }
+     }
++
++    /// Review condition (1): a write whose asking number is newer than the
++    /// snapshot a detile was started from (it landed during that detile) must
++    /// be in the next refresh's dirty intervals; writes already covered by
++    /// the snapshot must not. Pages outside the texture are clamped away and
++    /// adjacent pages merge.
++    #[test]
++    fn a_write_during_a_detile_is_in_the_next_refresh() {
++        const PAGE: usize = 4096;
++        let (start, size, snapshot) = (0usize, 8 * PAGE, 100u64);
++        let (intervals, bytes) = partial_dirty_intervals(
++            start,
++            size,
++            snapshot,
++            &[(1, snapshot + 1), (2, snapshot - 1), (5, snapshot + 1), (6, snapshot + 2)],
++        );
++        assert_eq!(intervals, vec![(PAGE, 2 * PAGE), (5 * PAGE, 7 * PAGE)]);
++        assert_eq!(bytes, 3 * PAGE);
++        // Nothing newer than the snapshot: no detile, no dirty boxes.
++        assert_eq!(partial_dirty_intervals(start, size, snapshot, &[(1, snapshot), (2, snapshot)]), (vec![], 0));
++        // Pages before the start and past the end are clamped away.
++        let (offset, len) = (16 * PAGE, 8 * PAGE);
++        let (intervals, bytes) = partial_dirty_intervals(offset, len, 0, &[(15, 1), (16, 1), (23, 1), (24, 1)]);
++        assert_eq!(intervals, vec![(0, PAGE), (7 * PAGE, 8 * PAGE)]);
++        assert_eq!(bytes, 2 * PAGE);
++    }
++
++    /// Review condition (1): `let_go_idle` / `unstage` drop the staging
++    /// buffer. The next list makes a new one, whose `complete` starts false
++    /// and whose `last.asked` starts at 0, so a whole detile is required
++    /// before any partial detile can be used on it.
++    #[test]
++    fn a_remade_staging_needs_a_whole_detile_first() {
++        // A fresh staging after the sweep, with a write already recorded.
++        assert!(!partial_detile_allowed(false, false, false, false, 7));
++        // The first check of any staging has no asking snapshot yet.
++        assert!(!partial_detile_allowed(true, false, false, false, 0));
++        // After one whole detile and a later write, partial is allowed.
++        assert!(partial_detile_allowed(true, false, false, false, 7));
++        // The design's mandatory whole-texture fallbacks stay whole.
++        assert!(!partial_detile_allowed(true, true, false, false, 7));
++        assert!(!partial_detile_allowed(true, false, true, false, 7));
++        assert!(!partial_detile_allowed(true, false, false, true, 7));
++    }
+ }
+ 
+ /// How long this PC's card takes to make the allocations a staged texture needs, for

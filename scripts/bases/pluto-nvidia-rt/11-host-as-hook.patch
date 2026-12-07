@@ -1,0 +1,1188 @@
+diff --git a/apps/pluto/src/run.rs b/apps/pluto/src/run.rs
+index 5cb8436..86876a7 100644
+--- a/apps/pluto/src/run.rs
++++ b/apps/pluto/src/run.rs
+@@ -300,14 +300,22 @@ pub fn run(
+             println!("  missing      {}!{}", m.dll, m.symbol);
+         }
+     };
++    // The builder hook (`PLUTO_RT_HOST_AS=1`, I-0057 S1a) covers every
++    // binding of the builder's exports: the title's DLLs here, the
++    // executable below, and whatever the title loads itself later. With
++    // the switch off every import binds exactly as before.
++    let host_as = pluto_hle::modules::host_as::Interpose { inner: &with_dlls };
+     for (name, dll) in &dlls {
+-        show(name, dll.bind_imports(&with_dlls, policy)?);
++        show(name, dll.bind_imports(&host_as, policy)?);
+     }
+     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+     // The title's FidelityFX calls go through ours when DLSS or frame
+     // generation is on (bound as before otherwise).
+     let interposed = pluto_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+-    show(&exe_name, image.bind_imports(&interposed, policy)?);
++    // As above, the builder hook over the FidelityFX one (each claims
++    // its own DLL; the order between them is the same either way).
++    let host_as = pluto_hle::modules::host_as::Interpose { inner: &interposed };
++    show(&exe_name, image.bind_imports(&host_as, policy)?);
+     if execute {
+         let size = image.info().size_of_image as usize;
+         // SAFETY: the image stays mapped, and nothing of it has run yet.
+@@ -636,10 +644,13 @@ impl LateDlls {
+                     inner: &hle,
+                     dlls: &mapped,
+                 };
+-                let resolver = pluto_loader::WithTitleDlls {
++                let with_new = pluto_loader::WithTitleDlls {
+                     inner: &old,
+                     dlls: &new,
+                 };
++                // The builder hook here too, so a DLL the title loads
++                // itself binds the builder's exports through it as well.
++                let resolver = pluto_hle::modules::host_as::Interpose { inner: &with_new };
+                 for (name, dll) in &new {
+                     println!(
+                         "title dll      {name} at {:#x} (loaded by the title)",
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index b5f6ae3..62ec768 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -117,6 +117,11 @@ mod stall;
+ 
+ #[cfg(windows)]
+ pub use host::on_failure;
++/// The title's two address windows ([`memory`]'s read of its globals),
++/// for other crates to count addresses against: the host-structures
++/// builder hook in `pluto-hle`.
++#[cfg(windows)]
++pub use memory::{PagerWindows, pager_windows};
+ 
+ /// Whether `switch` is on now, if it is one of those `PLUTO_AB` turns on and
+ /// off while the title runs (`ab`).
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+index afaa548..4dd8f96 100644
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -199,7 +199,7 @@ struct Turned {
+ /// at `cpu`, and hands the GPU the same bytes at `gpu`, the two bases a
+ /// fixed delta apart.
+ #[derive(Clone, Copy)]
+-struct PagerWindows {
++pub struct PagerWindows {
+     cpu: usize,
+     size: usize,
+     gpu: usize,
+@@ -208,7 +208,7 @@ struct PagerWindows {
+ impl PagerWindows {
+     /// Whether `at` is an address the title hands the GPU: inside the gpu
+     /// window, which it never maps.
+-    fn gpu_has(&self, at: usize) -> bool {
++    pub fn gpu_has(&self, at: usize) -> bool {
+         at >= self.gpu && at - self.gpu < self.size
+     }
+ 
+@@ -216,7 +216,7 @@ impl PagerWindows {
+     /// maps its memory at, committing page by page as it streams a chunk
+     /// in — a page of it Windows calls reserved is one it never filled,
+     /// not a wild address.
+-    fn cpu_has(&self, at: usize) -> bool {
++    pub fn cpu_has(&self, at: usize) -> bool {
+         at >= self.cpu && at - self.cpu < self.size
+     }
+ 
+@@ -1837,14 +1837,16 @@ fn fault_kinds_on() -> bool {
+ 
+ /// The title's two address windows, read from its own globals until
+ /// found (at most once every few seconds) and then kept: the first page
+-/// `possible` turns down, or the first report, does the first read. This is the one place
++/// `possible` turns down, the first report, or the first wrapped builder
++/// call (the host-structures hook, `pluto_hle::modules::host_as`), does
++/// the first read. This is the one place
+ /// this module takes a value out of the title's own globals instead of
+ /// asking the OS about a page: three words, once — the bases and the
+ /// size its pager keeps for itself, which no OS ask can name — and
+ /// nothing is ever read of a page behind them. Nothing is served on
+ /// what they say, either: they are only printed, and the pages turned
+ /// down are counted against them.
+-fn pager_windows() -> Option<PagerWindows> {
++pub fn pager_windows() -> Option<PagerWindows> {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+     static FOUND: std::sync::OnceLock<PagerWindows> = std::sync::OnceLock::new();
+     // Seconds since the first try at the last try: the title may not have
+diff --git a/crates/pluto-hle/src/modules/host_as.rs b/crates/pluto-hle/src/modules/host_as.rs
+new file mode 100644
+index 0000000..f0790eb
+--- /dev/null
++++ b/crates/pluto-hle/src/modules/host_as.rs
+@@ -0,0 +1,1059 @@
++//! The title's ray-tracing structure builder, watched at its own exports
++//! (`PLUTO_RT_HOST_AS=1`, off by default; the host-structures plan,
++//! I-0057 stage S1a — the arm's gate: the hook fires, and most
++//! bottom-level geometry descriptions decode with vertex and index
++//! addresses inside the title's memory windows).
++//!
++//! The builder is a title-shipped DLL (`XboxBvhBuilder.dll`, the one the
++//! builder doc in `pluto_gpu::pipeline` names): the title's executable
++//! imports its methods, the loader maps the DLL with the title's own
++//! files, and the imports bind to its own exports. With the switch on,
++//! [`hook::Interpose`] — the same import-resolver seam
++//! `modules::fidelityfx` uses — takes over the bindings whose calls
++//! carry build descriptions: the wrapper counts what the call's
++//! descriptions say, read-only, and passes the call on to the title's
++//! own export unchanged. Nothing is served, refused or altered; on a
++//! description the decoder cannot make sense of the geometry counts
++//! under a named reason, and the call still goes through as it was.
++//! With the switch off the resolver returns exactly what its inner
++//! resolves, import for import.
++//!
++//! Why not an HLE-registry claim (the `modules::all` pattern): a registry
++//! module answering for the DLL would leave every export it does not
++//! list an unimplemented-import stub — refused, not passed through. The
++//! interpose resolves every import through the inner first and takes
++//! over only the exports it names, so the rest keep the title's own
++//! binding, and a build of the title with other exports still runs.
++//!
++//! What the descriptions say is the PC build API's shape, read here in
++//! words: one 48-byte build description per structure (where the built
++//! structure goes, its kind and flags, how many descriptions in what
++//! layout at what address, a structure to update, scratch), and one
++//! 56-byte geometry description (kind and flags, then the triangles'
++//! vertex buffer address, stride and count, index buffer address,
++//! format and count, and a 3x4 transform's address — or, for boxes, the
++//! array's count, address and stride in the same words). The sums are
++//! one `host structures:` line per 10 s of calls, the style of the
++//! memory report lines.
++//!
++//! The approach (which exports carry descriptions, their shapes, and
++//! the pass-through of the rest) is rewritten from the GPL-3 sibling
++//! fork's builder-watch module, credited in `CREDITS.md`.
++#![allow(clippy::not_unsafe_ptr_arg_deref)]
++// Title code calls the wrappers through its import table.
++use std::sync::Mutex;
++use std::time::Instant;
++
++/// The title-shipped builder DLL, lower-case (imports are compared with
++/// the case ignored).
++pub const BUILDER_DLL: &str = "xboxbvhbuilder.dll";
++
++/// `PLUTO_RT_HOST_AS=1`: the hook is on.
++fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "1"))
++}
++
++/// A build description's kinds: a list of instances (top level), or
++/// geometry (bottom level).
++const TOP: u32 = 0;
++const BOTTOM: u32 = 1;
++/// The build flag that updates `source` in place of building anew.
++const UPDATE: u32 = 0x20;
++/// A description list's layouts: an array of descriptions, or an array of
++/// pointers to them.
++const ARRAY: u32 = 0;
++const POINTERS: u32 = 1;
++/// A geometry description's kinds: triangles, or axis-aligned boxes.
++const TRIANGLES: u32 = 0;
++const BOXES: u32 = 1;
++/// The index formats the descriptions name, as the PC API's numbers: no
++/// indices, a 16- or 32-bit index list, or the typeless spellings the
++/// title uses for a packed byte-coded triangle stream — a stream the
++/// console's builder takes and no index list at all, whose unpacking is
++/// the next stage's work and is only counted here.
++const INDEX_NONE: u32 = 0;
++const INDEX_16: u32 = 57;
++const INDEX_32: u32 = 42;
++const INDEX_16_TYPELESS: u32 = 53;
++const INDEX_32_TYPELESS: u32 = 39;
++
++/// The most descriptions one call is decoded against — a guard against a
++/// wild count, not a limit the title reaches (its builds name a few
++/// hundred). Past it the call counts, and the count is named a doubt.
++const DECODE_CAP: u32 = 1 << 16;
++
++/// One build description as the builder takes it (48 bytes): where the
++/// built structure goes, the inputs (kind, flags, how many descriptions
++/// in what layout at what address), a structure to update, and scratch.
++/// The PC build API's shape, read in words here.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++struct BuildDesc {
++    /// The built structure's address.
++    dest: u64,
++    /// [`TOP`] or [`BOTTOM`].
++    kind: u32,
++    /// Build flags; [`UPDATE`] updates `source`.
++    flags: u32,
++    /// How many descriptions `list` holds.
++    count: u32,
++    /// [`ARRAY`] or [`POINTERS`].
++    layout: u32,
++    /// The descriptions: geometry (bottom level) or instances (top).
++    list: u64,
++    /// The structure an update builds on (flags [`UPDATE`]).
++    source: u64,
++    /// The build's scratch.
++    scratch: u64,
++}
++const _: () = assert!(std::mem::size_of::<BuildDesc>() == 48);
++
++/// One geometry description as the builder takes it (56 bytes): kind and
++/// flags, then — for triangles — the vertex buffer's first address and
++/// stride, vertex count, the index buffer's first address, format and
++/// count, and a 3x4 transform's address; for boxes, the same words the
++/// vertex buffer and format occupy hold the array's count, first address
++/// and stride ([`GeometryDesc::boxes`]). The vertex format is not decoded
++/// (the stride and count carry what the description implies).
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++struct GeometryDesc {
++    /// [`TRIANGLES`] or [`BOXES`].
++    kind: u32,
++    /// Geometry flags; bit 0: opaque.
++    flags: u32,
++    /// Triangles: the vertex buffer's first address. Boxes: how many.
++    vertex_at: u64,
++    /// Triangles: the vertex stride. Boxes: the array's first address.
++    vertex_stride: u64,
++    /// Triangles: the vertex format. Boxes: the array's stride.
++    vertex_format: u32,
++    /// Triangles: how many vertices. Boxes: unused.
++    vertex_count: u32,
++    /// Triangles: the index buffer's first address (0: none).
++    index_at: u64,
++    /// Triangles: the index format. Boxes: unused.
++    index_format: u32,
++    /// Triangles: how many indices. Boxes: unused.
++    index_count: u32,
++    /// Triangles: a 3x4 transform's address (0: none). Boxes: unused.
++    transform_at: u64,
++}
++const _: () = assert!(std::mem::size_of::<GeometryDesc>() == 56);
++
++impl GeometryDesc {
++    /// The box array the description names: how many, the first address,
++    /// the stride between boxes.
++    fn boxes(&self) -> (u64, u64, u64) {
++        (self.vertex_at, self.vertex_stride, u64::from(self.vertex_format))
++    }
++}
++
++/// The bytes one index of `format` takes (asked of [`INDEX_16`] and
++/// [`INDEX_32`] only).
++const fn index_bytes(format: u32) -> u64 {
++    if format == INDEX_32 {
++        4
++    } else {
++        2
++    }
++}
++
++/// The sums since the last line, behind one lock: the builder is called
++/// on the title's own threads, several at once.
++#[derive(Default)]
++struct Sums {
++    /// Calls of each wrapped export, [`hook::NAMES`]' order.
++    calls: [u64; 5],
++    /// When the window the line covers began (`None`: none has yet).
++    since: Option<Instant>,
++    /// Builds by kind.
++    top: u64,
++    bottom: u64,
++    /// Builds with the update flag.
++    updates: u64,
++    /// Top-level builds' instance descriptions, counted not read.
++    instances: u64,
++    /// Bottom-level geometry descriptions named (doubted ones included).
++    geometries: u64,
++    /// Of those, box ones.
++    boxes: u64,
++    /// Triangles the decoded triangle geometries imply.
++    triangles: u64,
++    /// Bytes the decoded descriptions imply: vertex and index buffers,
++    /// transforms, box arrays.
++    implied: u64,
++    /// Geometries judged against the title's windows: fully decoded, the
++    /// windows known — the denominator of the in-window share the gate
++    /// reads.
++    judged: u64,
++    /// Of the judged: every address the description names lies inside a
++    /// title window.
++    in_window: u64,
++    /// Of the judged triangle geometries: the vertex buffer's address
++    /// does; and of those with an index buffer, how many, and how many
++    /// that address does.
++    vertex_in: u64,
++    index_judged: u64,
++    index_in: u64,
++    /// Doubts, by reason (the call itself is never refused):
++    /// a build's kind is neither top nor bottom.
++    doubt_kind: u64,
++    /// a description list's layout is neither array nor pointers.
++    doubt_layout: u64,
++    /// a build names more geometries than the cap decodes.
++    doubt_count: u64,
++    /// a build names geometries with no list to read.
++    doubt_list: u64,
++    /// the list holds a null geometry pointer.
++    doubt_null: u64,
++    /// a geometry's kind is neither triangles nor boxes.
++    doubt_geometry: u64,
++    /// an index format the decoder does not know.
++    doubt_index: u64,
++    /// a typeless index buffer: a packed stream, not indices.
++    doubt_packed: u64,
++    /// a stride no builder could read the same data at.
++    doubt_stride: u64,
++    /// a call's elements are not decoded: past the cap, or no list where
++    /// it named some.
++    doubt_batch: u64,
++    /// Geometries not judged because the title's windows were not known
++    /// yet (a state, not a doubt in the descriptions).
++    windows_unknown: u64,
++}
++
++static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
++
++/// The sums under the one lock.
++fn sums<T>(f: impl FnOnce(&mut Sums) -> T) -> T {
++    let mut guard = SUMS.lock().unwrap_or_else(|e| e.into_inner());
++    f(guard.get_or_insert_with(Sums::default))
++}
++
++/// Counts one build description into `sums`, read-only: its kind and
++/// flags, and — for a bottom-level build whose list it can walk — every
++/// geometry description it names through `geometry` (the k-th, `None`
++/// where it cannot be read). A top-level build's instances are counted
++/// from the description alone; the instance descriptions are not read.
++/// `in_window` tells whether an address lies inside one of the title's
++/// memory windows (`None`: not known yet). Nothing is served, refused or
++/// altered on any of it.
++fn note_build(
++    sums: &mut Sums,
++    desc: &BuildDesc,
++    in_window: Option<&dyn Fn(u64) -> bool>,
++    mut geometry: impl FnMut(u64) -> Option<GeometryDesc>,
++) {
++    if desc.flags & UPDATE != 0 {
++        sums.updates += 1;
++    }
++    match desc.kind {
++        TOP => {
++            sums.top += 1;
++            sums.instances += u64::from(desc.count);
++        }
++        BOTTOM => {
++            sums.bottom += 1;
++            if desc.count > DECODE_CAP {
++                sums.doubt_count += 1;
++                return;
++            }
++            sums.geometries += u64::from(desc.count);
++            if desc.count == 0 {
++                return;
++            }
++            if desc.list == 0 {
++                sums.doubt_list += 1;
++                return;
++            }
++            if !matches!(desc.layout, ARRAY | POINTERS) {
++                sums.doubt_layout += 1;
++                return;
++            }
++            for k in 0..u64::from(desc.count) {
++                match geometry(k) {
++                    Some(g) => note_geometry(sums, &g, in_window),
++                    None => sums.doubt_null += 1,
++                }
++            }
++        }
++        _ => sums.doubt_kind += 1,
++    }
++}
++
++/// Counts one geometry description into `sums`, read-only: its triangles
++/// or its boxes, the bytes its buffers imply, and — where `in_window` is
++/// known — whether the title's windows hold the addresses it names.
++fn note_geometry(sums: &mut Sums, g: &GeometryDesc, in_window: Option<&dyn Fn(u64) -> bool>) {
++    match g.kind {
++        TRIANGLES => note_triangles(sums, g, in_window),
++        BOXES => note_boxes(sums, g, in_window),
++        _ => sums.doubt_geometry += 1,
++    }
++}
++
++/// A geometry description with a doubt is named but not fully decoded:
++/// it is not judged against the windows (the in-window share is of the
++/// fully decoded ones), and its triangles and bytes are not implied.
++fn note_triangles(sums: &mut Sums, g: &GeometryDesc, in_window: Option<&dyn Fn(u64) -> bool>) {
++    if g.vertex_count > 1 && g.vertex_stride == 0 {
++        sums.doubt_stride += 1;
++        return;
++    }
++    let mut doubted = false;
++    match g.index_format {
++        // Without an index list the vertices name the triangles.
++        INDEX_NONE => sums.triangles += u64::from(g.vertex_count / 3),
++        INDEX_16 | INDEX_32 => {
++            sums.triangles += u64::from(g.index_count / 3);
++            sums.implied += u64::from(g.index_count) * index_bytes(g.index_format);
++        }
++        // A typeless index buffer holds a packed byte-coded triangle
++        // stream, not indices: doubted, and no triangles or index bytes
++        // are implied by it. The geometry's addresses are still judged.
++        INDEX_16_TYPELESS | INDEX_32_TYPELESS => sums.doubt_packed += 1,
++        _ => {
++            sums.doubt_index += 1;
++            doubted = true;
++        }
++    }
++    sums.implied += u64::from(g.vertex_count) * g.vertex_stride;
++    if g.transform_at != 0 {
++        sums.implied += 48;
++    }
++    if doubted {
++        return;
++    }
++    let Some(judge) = in_window else {
++        sums.windows_unknown += 1;
++        return;
++    };
++    sums.judged += 1;
++    let vertex = judge(g.vertex_at);
++    sums.vertex_in += u64::from(vertex);
++    if g.index_format == INDEX_NONE {
++        sums.in_window += u64::from(vertex);
++        return;
++    }
++    sums.index_judged += 1;
++    let index = judge(g.index_at);
++    sums.index_in += u64::from(index);
++    sums.in_window += u64::from(vertex && index);
++}
++
++/// Box geometries: no triangles, and the array the description names is
++/// the data a host build would read — judged on its first address. A box
++/// is three floats per axis, 24 bytes; a smaller stride is doubted.
++fn note_boxes(sums: &mut Sums, g: &GeometryDesc, in_window: Option<&dyn Fn(u64) -> bool>) {
++    sums.boxes += 1;
++    let (count, at, stride) = g.boxes();
++    if count > 0 && stride < 24 {
++        sums.doubt_stride += 1;
++        return;
++    }
++    sums.implied += count.saturating_mul(stride);
++    let Some(judge) = in_window else {
++        sums.windows_unknown += 1;
++        return;
++    };
++    sums.judged += 1;
++    let inside = judge(at);
++    sums.in_window += u64::from(inside);
++}
++
++/// Inside the sums lock: whether 10 s of calls have passed since the last
++/// line, and with them the sums to log (`None`: the window still runs).
++/// The first call only starts the window; the sums are taken when due,
++/// the lock's copy starting a new one.
++fn due(s: &mut Sums) -> Option<(Sums, f64)> {
++    const SECS: f64 = 10.0;
++    let now = Instant::now();
++    // The window starts on the first call and is kept until due (replacing
++    // it on every call never let 10 s pass while the title builds each frame).
++    let since = *s.since.get_or_insert(now);
++    let elapsed = now.duration_since(since).as_secs_f64();
++    if elapsed < SECS {
++        return None;
++    }
++    let mut taken = std::mem::take(s);
++    taken.since = None;
++    Some((taken, elapsed))
++}
++
++/// The `host structures:` line: the sums of `secs` seconds of wrapped
++/// calls, per second, and the share the host-structures gate reads
++/// (I-0057 S1a: of the bottom-level geometry descriptions decoded, how
++/// many name vertex and index addresses the title's windows hold).
++fn line(s: &Sums, secs: f64) {
++    let per = |n: u64| n as f64 / secs;
++    let share = |n: u64, of: u64| 100.0 * n as f64 / of.max(1) as f64;
++    tracing::info!(
++        "host structures: per second {:.1} top-level builds naming {:.0} instances, {:.1} bottom-level \
++         ({:.0} updates) naming {:.0} geometries, {:.0} boxes, {:.0} triangles, {:.1} implied MB; \
++         calls: build {:.1}, batched {:.1}, copy {:.1}, rehydrate {:.1}; \
++         of {} geometries judged, {:.0} % name addresses the title's windows hold \
++         (vertex {:.0} %, index {:.0} % of the {} indexed), {} not judged while the windows were unknown; \
++         doubts: kind {}, layout {}, count {}, list {}, null geometry {}, geometry kind {}, \
++         index format {}, packed stream {}, stride {}, batch count {}",
++        per(s.top),
++        per(s.instances),
++        per(s.bottom),
++        per(s.updates),
++        per(s.geometries),
++        per(s.boxes),
++        per(s.triangles),
++        per(s.implied) / (1024.0 * 1024.0),
++        per(s.calls[0]),
++        per(s.calls[1]),
++        per(s.calls[2]),
++        per(s.calls[3] + s.calls[4]),
++        s.judged,
++        share(s.in_window, s.judged),
++        share(s.vertex_in, s.judged),
++        share(s.index_in, s.index_judged),
++        s.index_judged,
++        s.windows_unknown,
++        s.doubt_kind,
++        s.doubt_layout,
++        s.doubt_count,
++        s.doubt_list,
++        s.doubt_null,
++        s.doubt_geometry,
++        s.doubt_index,
++        s.doubt_packed,
++        s.doubt_stride,
++        s.doubt_batch
++    );
++}
++
++/// The resolver that takes the builder's imports over ([`hook`]'s, the
++/// fidelityfx interpose seam): what `run` binds every import through.
++#[cfg(windows)]
++pub use hook::Interpose;
++
++#[cfg(windows)]
++mod hook {
++    //! The pass-through wrappers and the resolver that installs them.
++
++    use std::ffi::c_void;
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++    use pluto_loader::{ImportResolver, Provenance, Resolution};
++    use pluto_pe::ImportSymbol;
++
++    use super::{BUILDER_DLL, on};
++
++    /// The builder's methods, as the title imports them (its C++ names,
++    /// mangled): the single build, the batched build and the structure
++    /// copy return nothing (the mangling's X), the two rehydrations of
++    /// an offline build a status long (its J) — the wrappers' returns
++    /// match, and the `this` pointer comes first (the x64 member
++    /// convention, which `extern "system"` is). Every other export binds
++    /// to the title's own DLL as before.
++    const BUILD: &str = "?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z";
++    const BATCHED: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
++    const COPY: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
++    const REHYDRATE_BATCHED2: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
++    const REHYDRATE_BATCHED: &str = "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z";
++
++    const NAMES: [&str; 5] = [BUILD, BATCHED, COPY, REHYDRATE_BATCHED2, REHYDRATE_BATCHED];
++
++    /// The title's own exports, kept for the wrappers to pass on to.
++    static ORIGINALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
++
++    /// Resolves through `inner`, then — with the switch on — takes over
++    /// the builder's exports that [`NAMES`] names, keeping what `inner`
++    /// bound them to (the title's own DLL) for the wrappers to pass on
++    /// to, unchanged. Every other import binds exactly as `inner`
++    /// resolved it; with the switch off, so does every one of these.
++    pub struct Interpose<'a> {
++        pub inner: &'a dyn ImportResolver,
++    }
++
++    impl ImportResolver for Interpose<'_> {
++        fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
++            let found = self.inner.resolve(dll, symbol);
++            if !on() || !dll.eq_ignore_ascii_case(BUILDER_DLL) {
++                return found;
++            }
++            match (&found, symbol) {
++                // The title's own export alone (`Provenance::Title` is the
++                // loader's word for the mapped title DLL's answer, the
++                // only source of it — nothing the host or our runtime
++                // resolves ever carries it): that one is kept for the
++                // wrapper to pass on to.
++                (
++                    &Resolution::Found { address, provenance: Provenance::Title },
++                    ImportSymbol::Name { name, .. },
++                ) => match wrap(name, address) {
++                    Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
++                    None => found,
++                },
++                _ => found,
++            }
++        }
++    }
++
++    /// Keeps the title's own export for the wrapper and gives ours, if
++    /// the import is one of [`NAMES`] (bound by name to the title's own
++    /// DLL; anything else is left as it was).
++    fn wrap(name: &str, original: usize) -> Option<usize> {
++        let i = NAMES.iter().position(|n| *n == name)?;
++        ORIGINALS[i].store(original, Relaxed);
++        let ours = [
++            build as *const () as usize,
++            batched as *const () as usize,
++            copy as *const () as usize,
++            rehydrate_batched2 as *const () as usize,
++            rehydrate_batched as *const () as usize,
++        ][i];
++        tracing::info!(
++            name,
++            original = format_args!("{original:#x}"),
++            "host structures (PLUTO_RT_HOST_AS=1): the title's builder import goes through ours, counted and passed on unchanged"
++        );
++        Some(ours)
++    }
++
++    /// The title's own export of [`NAMES`][`i`], as bound at startup.
++    fn original(i: usize) -> usize {
++        ORIGINALS[i].load(Relaxed)
++    }
++
++    /// Reads one description out of the title's memory, read-only — the
++    /// same bytes the call's own callee reads moments later.
++    ///
++    /// # Safety
++    /// `at` points at a `T` the title passed to the wrapped export.
++    unsafe fn read<T: Copy>(at: *const u8) -> T {
++        // SAFETY: as the caller says.
++        unsafe { at.cast::<T>().read_unaligned() }
++    }
++
++    /// The k-th geometry description a build names: an array element
++    /// (`layout` [`super::ARRAY`], 56 bytes each), or the k-th pointer's
++    /// pointee (`layout` [`super::POINTERS`]). `None`: a null pointer.
++    ///
++    /// # Safety
++    /// The build's list is the title's own, as the callee reads it; the
++    /// walk is capped ([`super::DECODE_CAP`]) before it starts.
++    unsafe fn read_geometry(list: u64, layout: u32, k: u64) -> Option<super::GeometryDesc> {
++        // SAFETY: as the caller says.
++        let at = if layout == 0 {
++            list + 56 * k
++        } else {
++            let pointed = unsafe { (list as *const u64).add(k as usize).read_unaligned() };
++            if pointed == 0 {
++                return None;
++            }
++            pointed
++        };
++        Some(unsafe { read(at as *const u8) })
++    }
++
++    /// Counts one wrapped call (of [`NAMES`][`i`]) and the `count` build
++    /// descriptions it carries at `at`, `stride` bytes apart — the single
++    /// build's description alone, the batched call's elements (a
++    /// description first, then the call's own words), the rehydrate
++    /// calls' descriptions alone — then logs a line if 10 s of calls
++    /// have passed. Nothing is written, refused or altered.
++    fn note_call(i: usize, count: u32, at: *const u8, stride: usize) {
++        let logged = super::sums(|s| {
++            s.calls[i] += 1;
++            if at.is_null() {
++                // A call that named elements but gave no list to read:
++                // counted as a doubt, not silently skipped (the original
++                // call reads the same nothing, and would fault on it).
++                if count > 0 {
++                    s.doubt_batch += 1;
++                }
++            } else if count <= super::DECODE_CAP {
++                // The title's windows, for the addresses the geometries
++                // name (`pluto_gpu`'s own read of its globals; `None`
++                // until it has found them, so no address is judged).
++                let windows = pluto_gpu::pager_windows();
++                let judge = windows
++                    .map(|w| move |address: u64| w.cpu_has(address as usize) || w.gpu_has(address as usize));
++                let judge: Option<&dyn Fn(u64) -> bool> =
++                    judge.as_ref().map(|f| f as &dyn Fn(u64) -> bool);
++                for k in 0..count as usize {
++                    // SAFETY: the call's own callee reads the same
++                    // elements; the first 48 bytes of each are the build
++                    // description.
++                    let desc = unsafe { read::<super::BuildDesc>(at.add(stride * k)) };
++                    super::note_build(s, &desc, judge, |k| unsafe {
++                        read_geometry(desc.list, desc.layout, k)
++                    });
++                }
++            } else {
++                // A count past the cap: named, not walked.
++                s.doubt_batch += 1;
++            }
++            super::due(s)
++        });
++        if let Some((taken, secs)) = logged {
++            super::line(&taken, secs);
++        }
++    }
++
++    extern "system" fn build(
++        this: *mut c_void,
++        list: *mut c_void,
++        desc: *const u8,
++        posts: u32,
++        post: *const c_void,
++    ) {
++        // One description, or none where the title passed none: the call
++        // counts either way.
++        note_call(0, u32::from(!desc.is_null()), desc, 48);
++        let f: extern "system" fn(*mut c_void, *mut c_void, *const u8, u32, *const c_void) =
++            // SAFETY: the title's export of this call's shape, as bound.
++            unsafe { std::mem::transmute(original(0)) };
++        f(this, list, desc, posts, post)
++    }
++
++    extern "system" fn batched(this: *mut c_void, list: *mut c_void, count: u32, elements: *const u8) {
++        // The batched call's element: the 48-byte description first, then
++        // the call's own 32 bytes (a post-build count and pointer, an
++        // options stream) — 80 in all.
++        note_call(1, count, elements, 80);
++        let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8) =
++            // SAFETY: as above.
++            unsafe { std::mem::transmute(original(1)) };
++        f(this, list, count, elements)
++    }
++
++    extern "system" fn copy(this: *mut c_void, list: *mut c_void, dest: u64, source: u64, mode: u32) {
++        // A copy carries no descriptions to decode; the call counts.
++        note_call(2, 0, std::ptr::null(), 0);
++        let f: extern "system" fn(*mut c_void, *mut c_void, u64, u64, u32) =
++            // SAFETY: as above.
++            unsafe { std::mem::transmute(original(2)) };
++        f(this, list, dest, source, mode)
++    }
++
++    extern "system" fn rehydrate_batched2(
++        this: *mut c_void,
++        list: *mut c_void,
++        count: u32,
++        descs: *const u8,
++        sizes: *const u64,
++    ) -> i32 {
++        note_call(3, count, descs, 48);
++        let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8, *const u64) -> i32 =
++            // SAFETY: as above.
++            unsafe { std::mem::transmute(original(3)) };
++        f(this, list, count, descs, sizes)
++    }
++
++    extern "system" fn rehydrate_batched(
++        this: *mut c_void,
++        list: *mut c_void,
++        count: u32,
++        descs: *const u8,
++    ) -> i32 {
++        note_call(4, count, descs, 48);
++        let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const u8) -> i32 =
++            // SAFETY: as above.
++            unsafe { std::mem::transmute(original(4)) };
++        f(this, list, count, descs)
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++        use super::super::{ARRAY, BOTTOM, BuildDesc, TOP, sums};
++        use pluto_pe::ImportSymbol;
++
++        fn name(n: &str) -> ImportSymbol {
++            ImportSymbol::Name { hint: 0, name: n.into() }
++        }
++
++        /// The inner resolves every import of the builder's DLL to a
++        /// stand-in of its own export: the five we name, and another.
++        struct StandIn;
++        impl ImportResolver for StandIn {
++            fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
++                if !dll.eq_ignore_ascii_case(BUILDER_DLL) {
++                    return Resolution::Missing;
++                }
++                let ImportSymbol::Name { name, .. } = symbol else {
++                    return Resolution::Missing;
++                };
++                match NAMES.iter().position(|n| *n == name.as_str()) {
++                    Some(i) => Resolution::Found { address: 0x1000 + i, provenance: Provenance::Title },
++                    None => Resolution::Found { address: 0x1234, provenance: Provenance::Title },
++                }
++            }
++        }
++
++        /// With the switch on, the five imports the title makes of the
++        /// builder go through ours, each keeping the stand-in's address
++        /// to pass on to, and another export of the same DLL binds
++        /// exactly as it was; with the switch off, every import binds
++        /// exactly as the inner resolved it — the patch's
++        /// nothing-changes-without-the-switch promise. The two modes run
++        /// as this test again in a process of their own, so each answer
++        /// is cached fresh (the pattern `modules::fidelityfx` uses for
++        /// its reset) and no other test sees the variable.
++        #[test]
++        fn the_switch_decides_whether_the_imports_go_through_ours() {
++            const CHILD: &str = "PLUTO_TEST_HOST_AS_CHILD";
++            const TEST: &str =
++                "modules::host_as::hook::tests::the_switch_decides_whether_the_imports_go_through_ours";
++            let Ok(mode) = std::env::var(CHILD) else {
++                for mode in ["0", "1"] {
++                    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
++                    child.args(["--exact", TEST]).env(CHILD, mode);
++                    // The child's answer comes from its environment alone.
++                    if mode == "1" {
++                        child.env("PLUTO_RT_HOST_AS", "1");
++                    } else {
++                        child.env_remove("PLUTO_RT_HOST_AS");
++                    }
++                    let out = child.output().unwrap();
++                    assert!(
++                        out.status.success(),
++                        "the switch {mode}: {}{}",
++                        String::from_utf8_lossy(&out.stdout),
++                        String::from_utf8_lossy(&out.stderr)
++                    );
++                }
++                return;
++            };
++            let interposed = Interpose { inner: &StandIn };
++            let own = |i: usize| {
++                [
++                    build as *const () as usize,
++                    batched as *const () as usize,
++                    copy as *const () as usize,
++                    rehydrate_batched2 as *const () as usize,
++                    rehydrate_batched as *const () as usize,
++                ][i]
++            };
++            let title = |i: usize| Resolution::Found { address: 0x1000 + i, provenance: Provenance::Title };
++            for i in 0..NAMES.len() {
++                let found = interposed.resolve(BUILDER_DLL, &name(NAMES[i]));
++                if mode == "1" {
++                    let Resolution::Found { address, provenance } = found else {
++                        panic!("the import {} found nothing", NAMES[i])
++                    };
++                    assert_eq!(provenance, Provenance::Hle, "the import {}", NAMES[i]);
++                    assert_eq!(address, own(i), "the import {} bound to the wrapper", NAMES[i]);
++                    assert_eq!(original(i), 0x1000 + i, "the import {}", NAMES[i]);
++                } else {
++                    assert_eq!(found, title(i), "the import {} with the switch off", NAMES[i]);
++                    assert_eq!(original(i), 0, "the import {} kept nothing with the switch off", NAMES[i]);
++                }
++            }
++            // Another export of the same DLL binds as it was, in both
++            // modes; another DLL entirely, too.
++            let other = interposed.resolve(BUILDER_DLL, &name("?SomethingElse@XboxBvhBuilder@@QEAAXXZ"));
++            assert_eq!(
++                other,
++                Resolution::Found { address: 0x1234, provenance: Provenance::Title },
++                "another export of the builder, the switch {mode}"
++            );
++            assert_eq!(
++                interposed.resolve("kernel32.dll", &name("Sleep")),
++                Resolution::Missing,
++                "another DLL, the switch {mode}"
++            );
++        }
++
++        /// A wrapped call passes its words on to the export the resolver
++        /// kept, unchanged: the stand-in adds one to their sum.
++        unsafe extern "system" fn adds_one(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
++            a + b + c + d + e + f + 1
++        }
++
++        #[test]
++        fn a_wrapped_call_passes_its_words_on_unchanged() {
++            ORIGINALS[0].store(adds_one as *const () as usize, Relaxed);
++            let f: extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 =
++                // SAFETY: the test stored a function of this shape.
++                unsafe { std::mem::transmute(original(0)) };
++            assert_eq!(f(1, 2, 3, 4, 5, 6), 1 + 2 + 3 + 4 + 5 + 6 + 1);
++        }
++
++        /// A batched call's elements are counted — the description first
++        /// in each — and a count past the cap is named a doubt, not
++        /// walked.
++        #[test]
++        fn a_batched_call_counts_its_elements() {
++            let one = BuildDesc {
++                dest: 0x5000_0000,
++                kind: BOTTOM,
++                flags: 0,
++                count: 0,
++                layout: ARRAY,
++                list: 0,
++                source: 0,
++                scratch: 0,
++            };
++            let mut elements = [0u8; 80 * 2];
++            // SAFETY: a local description of our own, no game data.
++            elements[..48].copy_from_slice(unsafe {
++                std::slice::from_raw_parts(std::ptr::from_ref(&one).cast(), 48)
++            });
++            let mut two = one;
++            two.kind = TOP;
++            two.count = 3;
++            // SAFETY: as above.
++            elements[80..128].copy_from_slice(unsafe {
++                std::slice::from_raw_parts(std::ptr::from_ref(&two).cast(), 48)
++            });
++            note_call(1, 2, elements.as_ptr(), 80);
++            let s = sums(std::mem::take);
++            assert_eq!(s.calls[1], 1);
++            assert_eq!((s.bottom, s.top, s.instances), (1, 1, 3));
++            // A count past the cap is named a doubt, not walked; so is a
++            // list that is null where elements were named.
++            note_call(1, u32::MAX, elements.as_ptr(), 80);
++            note_call(1, 2, std::ptr::null(), 80);
++            let s = sums(std::mem::take);
++            assert_eq!(s.doubt_batch, 2);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Two windows like the title's: memory it maps at one base, and the
++    /// same bytes it hands the GPU at another.
++    fn judge(at: u64) -> bool {
++        (0x1000_0000..0x2000_0000).contains(&at) || (0x3000_0000..0x4000_0000).contains(&at)
++    }
++
++    fn build_desc(kind: u32, flags: u32, count: u32, layout: u32, list: u64) -> BuildDesc {
++        BuildDesc { dest: 0x5000_0000, kind, flags, count, layout, list, source: 0, scratch: 0 }
++    }
++
++    fn triangles(
++        vertex_at: u64,
++        stride: u64,
++        vertex_count: u32,
++        index_at: u64,
++        index_format: u32,
++        index_count: u32,
++    ) -> GeometryDesc {
++        GeometryDesc {
++            kind: TRIANGLES,
++            flags: 1,
++            vertex_at,
++            vertex_stride: stride,
++            vertex_format: 45,
++            vertex_count,
++            index_at,
++            index_format,
++            index_count,
++            transform_at: 0,
++        }
++    }
++
++    #[test]
++    fn a_top_level_build_counts_its_instances_not_read() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(TOP, 0, 5, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            panic!("a top-level build's instances are not read")
++        });
++        assert_eq!((s.top, s.instances, s.bottom, s.geometries), (1, 5, 0, 0));
++    }
++
++    #[test]
++    fn an_update_counts_as_its_kind() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(TOP, UPDATE, 2, ARRAY, 0), Some(&judge), |_| None);
++        note_build(&mut s, &build_desc(BOTTOM, UPDATE, 0, ARRAY, 0), Some(&judge), |_| None);
++        assert_eq!(s.updates, 2);
++        assert_eq!((s.top, s.bottom), (1, 1));
++    }
++
++    #[test]
++    fn an_unknown_kind_is_doubted_and_nothing_else_counts() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(7, 0, 9, ARRAY, 0x9000_0000), Some(&judge), |_| None);
++        assert_eq!(s.doubt_kind, 1);
++        assert_eq!((s.top, s.bottom, s.instances, s.geometries), (0, 0, 0, 0));
++    }
++
++    #[test]
++    fn bottom_level_geometries_count_triangles_and_implied_bytes() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 32, 12, 0x3000_0500, INDEX_16, 9);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!((s.bottom, s.geometries, s.triangles), (1, 1, 3));
++        // 12 vertices of stride 32 and 9 16-bit indices.
++        assert_eq!(s.implied, 12 * 32 + 9 * 2);
++        assert_eq!((s.judged, s.in_window, s.vertex_in, s.index_in, s.index_judged), (1, 1, 1, 1, 1));
++    }
++
++    #[test]
++    fn a_pointer_list_reads_where_its_pointers_say() {
++        let mut s = Sums::default();
++        let g = triangles(0x9000_0000, 16, 6, 0x3000_0000, INDEX_32, 6);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, POINTERS, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        // The vertex buffer lies outside both windows: judged against
++        // them, and the share says so.
++        assert_eq!((s.judged, s.in_window, s.vertex_in, s.index_in), (1, 0, 0, 1));
++        assert_eq!(s.implied, 6 * 16 + 6 * 4);
++    }
++
++    #[test]
++    fn a_transform_counts_its_48_bytes() {
++        let mut s = Sums::default();
++        let mut g = triangles(0x1000_0000, 16, 3, 0, INDEX_NONE, 0);
++        g.transform_at = 0x1000_8000;
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.implied, 3 * 16 + 48);
++    }
++
++    #[test]
++    fn non_indexed_triangles_count_from_their_vertices() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 16, 9, 0, INDEX_NONE, 0);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.triangles, 3);
++        // No index buffer: the vertex address alone is judged.
++        assert_eq!((s.judged, s.in_window, s.index_judged), (1, 1, 0));
++    }
++
++    #[test]
++    fn a_packed_index_stream_is_doubted_but_still_judged_on_its_address() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 16, 6, 0x3000_0000, INDEX_16_TYPELESS, 77);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.doubt_packed, 1);
++        // No triangles or index bytes are implied by a packed stream;
++        // the addresses are still the title's, and still judged.
++        assert_eq!((s.triangles, s.implied), (0, 6 * 16));
++        assert_eq!((s.judged, s.in_window, s.index_judged), (1, 1, 1));
++    }
++
++    #[test]
++    fn an_unknown_index_format_is_doubted_and_not_judged() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 16, 6, 0x3000_0000, 12345, 6);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.doubt_index, 1);
++        assert_eq!(s.judged, 0);
++    }
++
++    #[test]
++    fn a_wild_geometry_count_is_doubted_and_not_walked() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(BOTTOM, 0, DECODE_CAP + 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            panic!("a count past the cap is not walked")
++        });
++        assert_eq!(s.doubt_count, 1);
++        assert_eq!(s.geometries, 0);
++    }
++
++    #[test]
++    fn a_missing_list_or_an_unknown_layout_is_doubted() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(BOTTOM, 0, 3, ARRAY, 0), Some(&judge), |_| {
++            panic!("no list is given")
++        });
++        note_build(&mut s, &build_desc(BOTTOM, 0, 3, 7, 0x9000_0000), Some(&judge), |_| {
++            panic!("an unknown layout is not walked")
++        });
++        // Both name their geometries; neither is walked.
++        assert_eq!((s.geometries, s.doubt_list, s.doubt_layout), (6, 1, 1));
++    }
++
++    #[test]
++    fn a_null_geometry_pointer_is_doubted() {
++        let mut s = Sums::default();
++        note_build(&mut s, &build_desc(BOTTOM, 0, 2, ARRAY, 0x9000_0000), Some(&judge), |_| None);
++        assert_eq!(s.doubt_null, 2);
++    }
++
++    #[test]
++    fn a_zero_stride_with_vertices_is_doubted() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 0, 6, 0, INDEX_NONE, 0);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.doubt_stride, 1);
++        assert_eq!((s.triangles, s.implied, s.judged), (0, 0, 0));
++    }
++
++    #[test]
++    fn boxes_count_their_array_and_are_judged_on_its_address() {
++        let mut s = Sums::default();
++        let mut inside = GeometryDesc {
++            kind: BOXES,
++            flags: 1,
++            vertex_at: 4,
++            vertex_stride: 0x3000_1000,
++            vertex_format: 24,
++            vertex_count: 0,
++            index_at: 0,
++            index_format: 0,
++            index_count: 0,
++            transform_at: 0,
++        };
++        note_build(&mut s, &build_desc(BOTTOM, 0, 3, ARRAY, 0x9000_0000), Some(&judge), |k| {
++            // One array the windows hold, one they do not, and one whose
++            // stride is under a box's 24 bytes.
++            let mut g = inside;
++            match k {
++                1 => {
++                    g.vertex_at = 2;
++                    g.vertex_stride = 0x9000_0000;
++                }
++                2 => {
++                    g.vertex_stride = 0x1000_4000;
++                    g.vertex_format = 8;
++                }
++                _ => {}
++            }
++            Some(g)
++        });
++        assert_eq!(s.boxes, 3);
++        // The two whose stride is a box's: 4 and 2 boxes of 24 bytes.
++        assert_eq!(s.implied, 4 * 24 + 2 * 24);
++        assert_eq!((s.judged, s.in_window), (2, 1));
++        // A stride under a box's 24 bytes is doubted, not decoded.
++        assert_eq!(s.doubt_stride, 1);
++    }
++
++    #[test]
++    fn without_the_windows_geometries_count_but_none_is_judged() {
++        let mut s = Sums::default();
++        let g = triangles(0x1000_0000, 16, 6, 0x3000_0000, INDEX_16, 6);
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), None, |_| Some(g));
++        assert_eq!((s.triangles, s.implied), (2, 6 * 16 + 6 * 2));
++        assert_eq!((s.judged, s.in_window, s.windows_unknown), (0, 0, 1));
++    }
++
++    #[test]
++    fn an_unknown_geometry_kind_is_doubted() {
++        let mut s = Sums::default();
++        let mut g = triangles(0x1000_0000, 16, 6, 0, INDEX_NONE, 0);
++        g.kind = 5;
++        note_build(&mut s, &build_desc(BOTTOM, 0, 1, ARRAY, 0x9000_0000), Some(&judge), |_| {
++            Some(g)
++        });
++        assert_eq!(s.doubt_geometry, 1);
++        assert_eq!((s.triangles, s.judged), (0, 0));
++    }
++}
+diff --git a/crates/pluto-hle/src/modules/mod.rs b/crates/pluto-hle/src/modules/mod.rs
+index 3bdf53a..27cb136 100644
+--- a/crates/pluto-hle/src/modules/mod.rs
++++ b/crates/pluto-hle/src/modules/mod.rs
+@@ -23,6 +23,8 @@ pub mod fidelityfx;
+ #[cfg(windows)]
+ pub mod files;
+ pub mod gameinput;
++#[cfg(windows)]
++pub mod host_as;
+ pub mod kernel;
+ #[cfg(windows)]
+ pub mod lifecycle;

@@ -1,0 +1,50 @@
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -3513,6 +3513,27 @@
+     })
+ }
+ 
++/// Polls `fence` for up to `PLUTO_RELAY_SPIN_US` microseconds (0, the
++/// default: no poll) and tells whether it reached `value` (patch 52).
++fn relay_spin(fence: &ID3D12Fence, value: u64) -> bool {
++    static US: OnceLock<u64> = OnceLock::new();
++    let us = *US.get_or_init(|| std::env::var("PLUTO_RELAY_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2000));
++    if us == 0 {
++        return false;
++    }
++    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
++    loop {
++        // SAFETY: our own fence.
++        if unsafe { fence.GetCompletedValue() } >= value {
++            return true;
++        }
++        if std::time::Instant::now() >= until {
++            return false;
++        }
++        std::hint::spin_loop();
++    }
++}
++
+ /// Resets the host lists of settled flights and keeps them for reuse, as
+ /// a queue does for the lists it ran (`crate::list::recycle`).
+ fn land() {
+@@ -5042,10 +5063,15 @@
+                     queue.ExecuteCommandLists(&lists);
+                     queue.Signal(&fence, sent)?;
+                     meanwhile();
+-                    fence.SetEventOnCompletion(sent, event)?;
+-                    #[cfg(feature = "diagnostics")]
+-                    let _card = crate::timeline::card_wait(None);
+-                    WaitForSingleObject(event, INFINITE);
++                    // Patch 52: a short poll before the event (PLUTO_RELAY_SPIN_US):
++                    // the fetch is ~3 MB, and the event's wake-up through
++                    // vkd3d and Wine was most of its ~1.8 ms.
++                    if !relay_spin(&fence, sent) {
++                        fence.SetEventOnCompletion(sent, event)?;
++                        #[cfg(feature = "diagnostics")]
++                        let _card = crate::timeline::card_wait(None);
++                        WaitForSingleObject(event, INFINITE);
++                    }
+                     return Ok(behind);
+                 }
+                 // In the order of the queue: the sends of title bytes so

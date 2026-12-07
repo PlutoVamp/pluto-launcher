@@ -1,0 +1,454 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 2ab46e5..76166f4 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -3033,12 +3033,20 @@ static BLAMED: Mutex<(Option<(Blamed, usize)>, &'static str)> = Mutex::new((None
+ #[cfg(feature = "diagnostics")]
+ static WIDE_WRITES: Mutex<Option<std::collections::HashMap<(usize, usize, usize), (u64, String)>>> = Mutex::new(None);
+ 
++/// [`wide_write`]'s `pipeline` for a title buffer copy at its place in a list
++/// ([`place`]), which declares the bytes it writes as a shader would.
++#[cfg(feature = "diagnostics")]
++const PLACED_WRITER: usize = 2;
++
+ /// Diagnostics: a draw or dispatch declares that it writes `len` bytes at
+ /// `address`, through a root view of `pipeline`, a view in a table (0) or a
+-/// raw address (1).
++/// raw address (1); or a copy at its place declares what it writes
++/// ([`PLACED_WRITER`], of any size: in runs ab-base2 and diag-drops every
++/// wait for flights blamed such a copy's 0x190 or 0x120 bytes, and the line
++/// named nothing after "by shader:").
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
+-    if len < 1 << 20 {
++    if len < 1 << 20 && pipeline != PLACED_WRITER {
+         return;
+     }
+     let mut all = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -3049,6 +3057,7 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
+             let shaders = match pipeline {
+                 0 => "a view in a table".into(),
+                 1 => "a raw address".into(),
++                PLACED_WRITER => "a title buffer copy at its place".into(),
+                 p => crate::pipeline::host_pipeline(p as crate::object::This).map_or_else(String::new, |p| {
+                     p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join("+")
+                 }),
+@@ -3128,12 +3137,13 @@ fn log_blame(frames: f64) {
+         passes.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
+         let passes: Vec<String> =
+             passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
++        // (Nothing named: a view under a megabyte declared it.)
++        let passes = if passes.is_empty() { "none over a megabyte".to_string() } else { passes.join(", ") };
+         tracing::info!(
+             "waited for flights, per frame: {:.1} ms in {:.2} waits for {kind} +{len:#x} (last at {at:#x}), in shader writes declared \
+-             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
++             over {from:#x}+{size:#x} (declared per frame there, by shader over a megabyte or more, or by a copy at its place: {passes}){}{why}",
+             us as f64 / 1e3 / frames,
+             n as f64 / frames,
+-            passes.join(", "),
+             match (why.is_empty(), kind) {
+                 (true, _) => "",
+                 (_, "title memory changed under shader writes") => "; not put in under them: ",
+@@ -3902,11 +3912,13 @@ fn late_line(frames: f64) {
+     if place::on() {
+         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+         tracing::info!(
+-            "title buffer copies at their place in the lists, per frame (PLUTO_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
++            "title buffer copies at their place in the lists, per frame (PLUTO_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.2} fills read a copy's source \
++             (PLUTO_PLACED_FILLS)",
+             t[0],
+             t[1] / 1024.0,
+             t[2],
+             t[3],
++            t[4],
+         );
+     }
+     card_steps::log(frames);
+@@ -5760,6 +5772,18 @@ impl Host {
+         let ahead = Split::begin();
+         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+         stage.next("submit: steps given to the card");
++        // Fills behind a copy at its place that flights would have them wait
++        // for read the copy's source ([`place::fills_from_copies`]), until the
++        // lists' steps are done: neither the look at flights below nor the
++        // card's steps see them read what flights write. At `prepare` time,
++        // `moved_fills` snapshots the source bytes so `batch.fill()` reads the
++        // exact snapshot rather than live title memory.
++        let mut moved_fills = if late && place::fills_from_copies() {
++            let written = line().written.clone();
++            place::fills_from_sources(runs, &written)
++        } else {
++            place::MovedFills::default()
++        };
+         // Flights in the air ([`late`]): a submission that is waited for
+         // settles them first, one sent ahead only if preparing it reads
+         // what they write.
+@@ -5912,7 +5936,7 @@ impl Host {
+         }
+         stage.next("submit: the lists' steps");
+         for list in runs {
+-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
++            list.run_deferred(&mut batch, &air, &mut moved_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+             firsts.push(lists.len());
+             // (None unless `PLUTO_PRELUDE_UPLOADS=1`.)
+             let uploads = list.prelude_uploads(&mut batch);
+@@ -5922,6 +5946,8 @@ impl Host {
+             lists.push(list.list.cast().ok());
+         }
+         batch.fill();
++        // The fills are done: their sources as recorded again.
++        drop(moved_fills);
+         stage.next("submit: the last refreshes");
+         batch.flush();
+         crate::watch::ask_once_end();
+@@ -7824,7 +7850,13 @@ impl HostList {
+     /// lists of a submission, through many ranges). Copies and fills that
+     /// `taken` names (by their place) are left out: they are done on the
+     /// card ([`card_steps`]).
+-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
++    fn run_deferred(
++        &self,
++        batch: &mut Batch,
++        air: &[(usize, usize)],
++        moved_fills: &mut place::MovedFills<'_>,
++        taken: impl Fn(usize) -> bool,
++    ) {
+         #[cfg(feature = "diagnostics")]
+         use crate::copystat::{C, add};
+         // The time and the bytes of the copies and fills, some 13,000 a
+@@ -7867,13 +7899,17 @@ impl HostList {
+                         copies += 1;
+                     }
+                     crate::port::filled(src, len);
++                    // For a fill moved behind a `Step::Placed`, read from the
++                    // CPU snapshot captured at `Placed::prepare` rather than
++                    // live title memory (which the title may mutate in between).
++                    let read_src = moved_fills.snapshot_src(self, i, len).unwrap_or(src);
+                     if wide_fills() {
+-                        batch.fills.push((dst, src, len));
++                        batch.fills.push((dst, read_src, len));
+                         bytes += len as u64;
+                         continue;
+                     }
+                     let started = std::time::Instant::now();
+-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
++                    copy_mapped(dst as *mut u8, read_src as *const u8, len, false);
+                     (started, len)
+                 }
+                 Step::Placed(p) => {
+@@ -7886,9 +7922,14 @@ impl HostList {
+                     if free {
+                         batch.title_written();
+                     }
+-                    if let Some(bytes) = p.prepare(free) {
++                    let keep_snapshot = moved_fills.needs_snapshot(self, i);
++                    let (for_shadow, snapshot) = p.prepare(free, keep_snapshot);
++                    if let Some(bytes) = for_shadow {
+                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                     }
++                    if let Some(snapshot) = snapshot {
++                        moved_fills.record_snapshot(self, i, snapshot);
++                    }
+                     (started, p.len)
+                 }
+                 Step::Refresh(shadow, address, len) => {
+diff --git a/crates/pluto-gpu/src/host/card_steps.rs b/crates/pluto-gpu/src/host/card_steps.rs
+index 3baf286..686972a 100644
+--- a/crates/pluto-gpu/src/host/card_steps.rs
++++ b/crates/pluto-gpu/src/host/card_steps.rs
+@@ -211,6 +211,13 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
+ /// Why [`plan`] refuses for [`place`].
+ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
+ 
++/// [`BEHIND_PLACED`] where no step behind the copy is in its way, only steps
++/// ahead of it: [`placed_order`] would take them. Every refusal of runs
++/// ab-base2 and diag-drops was [`BEHIND_PLACED`], 0.6 to 0.8 a frame, each a
++/// wait of about 33 ms; which of the two it is says which switch is for it
++/// (behind: `PLUTO_PLACED_FILLS`, `PLUTO_PLACED_READS`).
++const AHEAD_OF_PLACED: &str = "a copy at its place in a list has steps done on the card in its way, none of them behind it (PLUTO_PLACED_ORDER=1 takes them)";
++
+ /// The bytes of our buffer between reading and writing: what one submission
+ /// may do this way (each place read once, however many fills take it).
+ const BETWEEN: u64 = 4 << 20;
+@@ -800,7 +807,13 @@ impl Host {
+         if by_source && placed_read_on_cpu(&does, written) {
+             return Err(PLACED_READER);
+         }
+-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
++        let mut behind = None;
++        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut behind) {
++            // Nothing behind the copy is in its way: named apart, as the
++            // order would take it.
++            Err(BEHIND_PLACED) if behind.is_none() => return Err(AHEAD_OF_PLACED),
++            chosen => chosen?,
++        };
+         if chosen.is_empty() {
+             return Ok(None);
+         }
+diff --git a/crates/pluto-gpu/src/host/place.rs b/crates/pluto-gpu/src/host/place.rs
+index b5a7bb7..b6243de 100644
+--- a/crates/pluto-gpu/src/host/place.rs
++++ b/crates/pluto-gpu/src/host/place.rs
+@@ -47,8 +47,174 @@ pub(super) fn on() -> bool {
+ const MOST: usize = 8 << 20;
+ 
+ /// Since the last frame-rate line: copies at their place, their bytes, those
+-/// out of a host copy, and texture copies out of one.
+-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++/// out of a host copy, texture copies out of one, and fills that read a
++/// copy's source instead of its destination ([`fills_from_sources`]).
++pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++
++/// Whether a fill of upload memory that reads nothing but bytes a copy at its
++/// place ahead of it in the submission writes reads them where the copy takes
++/// them from (`PLUTO_PLACED_FILLS=1`; off by default): the copy's source in
++/// title memory, as the CPU has it at submission ([`fills_from_sources`]).
++///
++/// The fills that waited for flights in runs ab-base2 and diag-drops
++/// (2026-11-28, daylight) read whole small title buffers (400 bytes at
++/// 0x9ce29fd00, 288 at 0x9d3d384f0, ...), each under a flight's declared
++/// write of exactly its bytes, in submissions with a copy at its place
++/// among their steps. Title memory there is not what the card will hold
++/// until that flight lands: the fills waited (`Placed::waits`, `read_by`),
++/// and the card did not take them either (`card_steps`: "a copy at its
++/// place in a list writes what it reads", every refusal of both runs). 0.6
++/// to 0.8 such waits a frame, about 33 ms each: 20 to 28 ms of a frame of
++/// 49 ms ("on the GPU" of the frame line is this wait, not the card's
++/// work), the card and the CPU each standing while the other works.
++///
++/// Why the bytes are the same: the copy's list copies out of its own upload
++/// memory, which [`Placed::prepare`] fills from the source at submission, in
++/// the order of the steps; the fill, later in that order, reads the same
++/// source, which no step between them writes ([`fills_from_sources`] stops at
++/// any that may). Without flights in the air, prepare puts the same bytes at
++/// the destination and the fill read them there: the same value, both ways.
++/// Not for a copy out of a host copy shaders write (the card copies what it
++/// holds then, which the CPU does not know).
++pub(super) fn fills_from_copies() -> bool {
++    crate::asked_for!("PLUTO_PLACED_FILLS")
++}
++
++/// Tracks `Step::Placed` steps whose `prepare` bytes must be retained for
++/// downstream moved fills, and maps each moved fill `(list_id, step)` to the
++/// immutable slice address inside the recorded `prepare` snapshot.
++#[derive(Default)]
++struct SnapshotStore {
++    /// Fill `(list_id, step)` -> `(placed_key, byte_offset)`.
++    fills: std::collections::HashMap<(usize, usize), ((usize, usize), usize)>,
++    /// `Placed` keys referenced by at least one moved fill.
++    watched: std::collections::HashSet<(usize, usize)>,
++    /// Immutable boxed snapshots keyed by `placed_key`. Boxing keeps every
++    /// slice's heap address stable even as new snapshots are inserted.
++    snapshots: std::collections::HashMap<(usize, usize), Box<[u8]>>,
++}
++
++impl SnapshotStore {
++    fn link(&mut self, fill_key: (usize, usize), placed_key: (usize, usize), offset: usize) {
++        self.fills.insert(fill_key, (placed_key, offset));
++        self.watched.insert(placed_key);
++    }
++
++    fn needs(&self, placed_key: (usize, usize)) -> bool {
++        self.watched.contains(&placed_key)
++    }
++
++    fn record(&mut self, placed_key: (usize, usize), bytes: Vec<u8>) {
++        self.snapshots.insert(placed_key, bytes.into_boxed_slice());
++    }
++
++    fn resolve(&self, fill_key: (usize, usize), len: usize) -> Option<usize> {
++        let &(placed_key, offset) = self.fills.get(&fill_key)?;
++        let snap = self.snapshots.get(&placed_key)?;
++        let end = offset.checked_add(len)?;
++        if end > snap.len() {
++            return None;
++        }
++        // SAFETY: `offset <= end <= snap.len()`, and `snap` stays pinned in
++        // `self.snapshots` until `MovedFills` is dropped after `batch.fill()`.
++        Some(unsafe { snap.as_ptr().add(offset) } as usize)
++    }
++}
++
++/// Fills of a submission whose source [`fills_from_sources`] moved: the list,
++/// the step's place in it, the source it had, plus the CPU snapshots captured
++/// at [`Placed::prepare`] so `batch.fill()` never races with later title CPU
++/// writes to the source buffer. Put back when dropped: the lists may be
++/// submitted again, without the copy ahead of them.
++#[derive(Default)]
++pub(super) struct MovedFills<'a> {
++    moved: Vec<(&'a HostList, usize, usize)>,
++    store: SnapshotStore,
++}
++
++impl MovedFills<'_> {
++    pub(super) fn needs_snapshot(&self, list: &HostList, step: usize) -> bool {
++        self.store.needs((list as *const HostList as usize, step))
++    }
++
++    pub(super) fn record_snapshot(&mut self, list: &HostList, step: usize, bytes: Vec<u8>) {
++        self.store.record((list as *const HostList as usize, step), bytes);
++    }
++
++    pub(super) fn snapshot_src(&self, list: &HostList, step: usize, len: usize) -> Option<usize> {
++        self.store.resolve((list as *const HostList as usize, step), len)
++    }
++}
++
++impl Drop for MovedFills<'_> {
++    fn drop(&mut self) {
++        for &(list, i, was) in &self.moved {
++            if let Some(Step::Fill(_, src, ..)) = list.deferred().copies.get_mut(i) {
++                *src = was;
++            }
++        }
++    }
++}
++
++/// With [`fills_from_copies`]: the fills of `runs` that read only bytes a
++/// copy at its place earlier in the submission writes, of a copy whose
++/// destination `written` (what flights may write) touches and whose source
++/// it does not, read the copy's `prepare` snapshot instead, until the returned
++/// value is dropped. Each step that may write title memory there between them
++/// (a copy done on the CPU, another copy at its place, a step of ours) ends
++/// what a copy covers.
++pub(super) fn fills_from_sources<'a>(runs: &[&'a HostList], written: &[(usize, usize)]) -> MovedFills<'a> {
++    let mut out = MovedFills::default();
++    if !fills_from_copies() || written.is_empty() {
++        return out;
++    }
++    // (Most submissions have no copy at its place.)
++    if !runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_)))) {
++        return out;
++    }
++    // Copies in force: destination from, to, their source, and `(list_id, step)`.
++    let mut over: Vec<(usize, usize, usize, (usize, usize))> = Vec::new();
++    // What writes `[from, to)` ends the copies whose destination or source it
++    // touches.
++    let end = |over: &mut Vec<(usize, usize, usize, (usize, usize))>, from: usize, to: usize| {
++        over.retain(|&(a, b, src, _)| !(a < to && from < b) && !(src < to && from < src + (b - a)));
++    };
++    for &list in runs {
++        let list_id = list as *const HostList as usize;
++        let mut deferred = list.deferred();
++        for (i, step) in deferred.copies.iter_mut().enumerate() {
++            match step {
++                Step::Placed(p) => {
++                    end(&mut over, p.dst, p.dst + p.len);
++                    // Only where flights write the destination alone (a
++                    // source they write is waited for as before), and not a
++                    // copy onto itself.
++                    let (dst, src) = ((p.dst, p.dst + p.len), (p.src, p.src + p.len));
++                    let apart = src.1 <= dst.0 || dst.1 <= src.0;
++                    if p.from.is_some() && p.len > 0 && apart && touches(written, dst.0, dst.1) && !touches(written, src.0, src.1) {
++                        over.push((p.dst, p.dst + p.len, p.src, (list_id, i)));
++                    }
++                }
++                Step::Fill(_, src, len, _) => {
++                    let (at, n) = (*src, *len);
++                    if let Some(&(from, _, source, placed_key)) = over.iter().find(|&&(a, b, _, _)| a <= at && at + n <= b && n > 0) {
++                        out.moved.push((list, i, at));
++                        out.store.link((list_id, i), placed_key, at - from);
++                        *src = source + (at - from);
++                    }
++                }
++                Step::Copy(dst, _, len) => {
++                    let (from, to) = (*dst, *dst + *len);
++                    end(&mut over, from, to);
++                }
++                Step::Run(_) => over.clear(),
++                _ => {}
++            }
++        }
++    }
++    STATS[4].fetch_add(out.moved.len() as u64, Ordering::Relaxed);
++    out
++}
+ 
+ /// What the CPU does at submission for a copy at its place in a list.
+ pub(super) struct Placed {
+@@ -76,11 +242,13 @@ impl Placed {
+ 
+     /// At submission, in the order of the steps: the list's upload memory
+     /// takes the source's bytes and, if `free` (no flight in the air may write
+-    /// source or destination), title memory at the destination does. Gives
+-    /// the bytes if it took them.
+-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
++    /// source or destination), title memory at the destination does. Returns
++    /// `(for_shadow, snapshot)`: the first is the bytes written to title
++    /// memory (when `free`), and the second is the `prepare` snapshot kept for
++    /// downstream moved fills when `keep_snapshot` is set.
++    pub(super) fn prepare(&self, free: bool, keep_snapshot: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+         if !free && self.from.is_none() {
+-            return None;
++            return (None, None);
+         }
+         let mut bytes = vec![0u8; self.len];
+         // (What is not there reads as zeros, as any copy's source.)
+@@ -90,13 +258,15 @@ impl Placed {
+             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+         }
+         if !free {
+-            return None;
++            return (None, keep_snapshot.then_some(bytes));
+         }
+         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+         crate::watch::wrote(self.dst, self.len);
++        let snapshot = keep_snapshot.then(|| bytes.clone());
+         // Title memory that is not all there was left alone.
+         let mut there = vec![0u8; self.len];
+-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
++        let for_shadow = (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes);
++        (for_shadow, snapshot)
+     }
+ }
+ 
+@@ -248,6 +418,9 @@ impl HostList {
+         STATS[0].fetch_add(1, Ordering::Relaxed);
+         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+         to.gpu_writes(self, dst as u64, len as u64);
++        // Named where a wait for flights blames the range (`log_blame`).
++        #[cfg(feature = "diagnostics")]
++        wide_write(dst as u64, len as u64, PLACED_WRITER);
+         let mut deferred = self.deferred();
+         deferred.copies.push(Step::Placed(Placed {
+             dst,
+@@ -294,6 +467,39 @@ impl HostList {
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::SnapshotStore;
++
++    #[test]
++    fn moved_fill_reads_prepare_snapshot_not_mutated_source() {
++        let mut store = SnapshotStore::default();
++        store.link((1, 2), (1, 0), 0);
++        store.link((1, 3), (1, 0), 4);
++        assert!(store.needs((1, 0)));
++        assert!(!store.needs((1, 1)));
++        assert_eq!(store.resolve((1, 2), 4), None);
++
++        let mut title_src = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
++        store.record((1, 0), title_src.clone());
++        // Simulate title CPU mutating source memory after prepare().
++        title_src.fill(0xFF);
++        // Force HashMap growth to prove boxed snapshot addresses stay valid.
++        for k in 10..80usize {
++            store.record((2, k), vec![k as u8; 16]);
++        }
++
++        let p0 = store.resolve((1, 2), 4).expect("first slice") as *const u8;
++        let p1 = store.resolve((1, 3), 4).expect("second slice") as *const u8;
++        // SAFETY: resolved slices are valid for 4 bytes while `store` is alive.
++        unsafe {
++            assert_eq!(std::slice::from_raw_parts(p0, 4), &[1, 2, 3, 4]);
++            assert_eq!(std::slice::from_raw_parts(p1, 4), &[5, 6, 7, 8]);
++        }
++        // Out-of-bounds or unlinked fills return None.
++        assert_eq!(store.resolve((1, 3), 5), None);
++        assert_eq!(store.resolve((1, 99), 4), None);
++        assert_eq!(title_src[0], 0xFF);
++    }
++
+     /// What copies with two sides cost to make (ignored: a measurement for
+     /// `PLUTO_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
+     /// memory.

@@ -1,0 +1,107 @@
+diff --git a/crates/pluto-gpu/src/shader_cache.rs b/crates/pluto-gpu/src/shader_cache.rs
+index b2eb1ea..dcff336 100644
+--- a/crates/pluto-gpu/src/shader_cache.rs
++++ b/crates/pluto-gpu/src/shader_cache.rs
+@@ -56,6 +56,13 @@ fn build() -> [u8; 32] {
+         }
+         let mut bytes = env!("PLUTO_TRANSLATOR").as_bytes().to_vec();
+         bytes.extend_from_slice(&limit.to_le_bytes());
++        // (So is the limit of walks through ray-tracing structures; the
++        // default adds nothing.)
++        let walks = pluto_shader::emit::walk_limit();
++        if walks != pluto_shader::emit::DEFAULT_WALK_LIMIT {
++            bytes.extend_from_slice(b"walks");
++            bytes.extend_from_slice(&walks.to_le_bytes());
++        }
+         // Which group barriers wait is part of the translation too.
+         bytes.push(pluto_shader::emit::group_sync());
+         // So are the switches that pick the form of a wave64 program:
+diff --git a/crates/pluto-shader/src/emit/lower.rs b/crates/pluto-shader/src/emit/lower.rs
+index 38f0e05..1a85bc2 100644
+--- a/crates/pluto-shader/src/emit/lower.rs
++++ b/crates/pluto-shader/src/emit/lower.rs
+@@ -405,6 +405,9 @@ struct Lower<'a> {
+     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
+     /// IR block, and its incoming (value, DXIL block) pairs.
+     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
++    /// Loop headers whose loops walk ray-tracing structures (a node test
++    /// between the header and its last back edge, in reverse postorder).
++    walks: HashSet<usize>,
+     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
+     abort: Option<usize>,
+ }
+@@ -1994,6 +1997,7 @@ impl<'a> Lower<'a> {
+             section_out: HashSet::new(),
+             code_table: None,
+             counters: HashMap::new(),
++            walks: HashSet::new(),
+             abort: None,
+         }
+     }
+@@ -2636,6 +2640,22 @@ impl<'a> Lower<'a> {
+                 let blk = self.block[b].expect("reachable");
+                 let phi = self.s.m.phi(blk, self.s.t.i32);
+                 self.counters.insert(b, (phi, Vec::new()));
++                // A loop with a node test in it walks a ray-tracing
++                // structure: from its header to its last back edge.
++                let last = p.blocks[b]
++                    .preds
++                    .iter()
++                    .filter(|&&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q])
++                    .map(|&q| self.rpo[q])
++                    .max()
++                    .unwrap_or(self.rpo[b]);
++                let walks = order.iter().any(|&q| {
++                    (self.rpo[b]..=last).contains(&self.rpo[q])
++                        && p.blocks[q].insts.iter().any(|i| i.name().starts_with("image_bvh"))
++                });
++                if walks {
++                    self.walks.insert(b);
++                }
+             }
+         }
+         self.cur = self.s.entry;
+@@ -13092,6 +13112,10 @@ impl<'a> Lower<'a> {
+         // loop cut at 64 it ran 90 frames. Raise them again once shaders
+         // stop reading data that is not there yet.)
+         let limit = match super::loop_limit() {
++            // A walk through a ray-tracing structure that is not over after
++            // so many steps is one through a structure that is not right
++            // (pointers into memory that holds no nodes).
++            LOOP_LIMIT if self.walks.contains(&to) => super::walk_limit(),
+             LOOP_LIMIT if self.s.pixel => 1 << 7,
+             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+             LOOP_LIMIT => 1 << 12,
+diff --git a/crates/pluto-shader/src/emit/mod.rs b/crates/pluto-shader/src/emit/mod.rs
+index e835c2c..37561c8 100644
+--- a/crates/pluto-shader/src/emit/mod.rs
++++ b/crates/pluto-shader/src/emit/mod.rs
+@@ -397,6 +397,28 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
+     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+ }
+ 
++/// The iteration count after which a loop that walks a ray-tracing
++/// structure is left (`lower.rs` `walks`), unless `PLUTO_SHADER_LOOP_LIMIT`
++/// sets every limit: `PLUTO_WALK_LIMIT` (diagnostics builds), else
++/// [`DEFAULT_WALK_LIMIT`]. Part of the translation.
++///
++/// Rays sent through structures the builder did not get right (pointers
++/// into memory that holds no nodes) walked on to the limit of other compute
++/// loops, 4,096 steps, and held their whole wave there. FiveNine's
++/// pluto-proton 2baa1dd (RT, RX 9070 XT, 2026-11-26): cinematic 10.6 ->
++/// 13.6 fps at 1,024, the world after it 15.9 -> 19.4.
++pub const DEFAULT_WALK_LIMIT: u32 = 1 << 10;
++
++pub fn walk_limit() -> u32 {
++    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let asked = cfg!(feature = "diagnostics")
++            .then(|| std::env::var("PLUTO_WALK_LIMIT").ok().and_then(|v| v.trim().parse::<u32>().ok()))
++            .flatten();
++        asked.filter(|&n| n > 0).unwrap_or(DEFAULT_WALK_LIMIT)
++    })
++}
++
+ /// `PLUTO_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+ /// unreadable or 0. Pure, for testing.
+ fn parse_loop_limit(value: Option<&str>) -> u32 {

@@ -1,0 +1,23 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 5fb5b9b..b1da282 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -8018,7 +8018,17 @@ impl std::hash::Hasher for AddressHash {
+     fn finish(&self) -> u64 {
+         self.0
+     }
+-    fn write(&mut self, bytes: &[u8]) {
++    fn write(&mut self, mut bytes: &[u8]) {
++        // Eight bytes a round, then four, then single bytes (zocram4cc
++        // `18749873`): a 32-byte key took 37 rounds a lookup, a 12-byte one 13.
++        while let Some((word, rest)) = bytes.split_first_chunk::<8>() {
++            self.write_u64(u64::from_le_bytes(*word));
++            bytes = rest;
++        }
++        if let Some((word, rest)) = bytes.split_first_chunk::<4>() {
++            self.write_u32(u32::from_le_bytes(*word));
++            bytes = rest;
++        }
+         for &b in bytes {
+             self.write_usize(usize::from(b));
+         }

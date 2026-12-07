@@ -1,0 +1,36 @@
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -3781,6 +3781,17 @@
+ // SAFETY: as above.
+ unsafe impl Sync for Shadow {}
+ 
++/// Whether [`Shadow::update`] returns at once for a range it can prove copies
++/// nothing (`PLUTO_NOTHING_NEW_EARLY=1`; off by default, patch 53). The
++/// proof is [`Shadow::nothing_new`], which answers from the submission's
++/// asking and the guards' bits without asking the kernel; `update`'s own
++/// `watch::writes` would ask (and, for a lazy view, materialize it) before
++/// finding the same nothing.
++fn early_nothing_new() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_NOTHING_NEW_EARLY").is_some_and(|v| v == "1"))
++}
++
+ impl Shadow {
+     /// The host GPU address of a title address inside the buffer.
+     pub(crate) fn gpu(&self, address: u64) -> u64 {
+@@ -4649,6 +4660,15 @@
+     /// since it was last copied (all of it if the memory is not
+     /// write-watched). Returns the bytes copied.
+     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
++        // Patch 53 (`PLUTO_NOTHING_NEW_EARLY=1`; off by default): a range
++        // this copy can prove holds nothing new returns before `update_free`
++        // asks the write watch about it. `nothing_new` is the same proof the
++        // callers above make; the ones that did not (a flush of more than
++        // `FEW` copies without `wide_refresh`, `flush_one` with the light
++        // path off) get it here.
++        if early_nothing_new() && self.nothing_new(address, len) {
++            return 0;
++        }
+         // In place: the card reads title memory itself.
+         if self.place.is_some() {
+             return 0;

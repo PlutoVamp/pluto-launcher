@@ -1,0 +1,126 @@
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index 0ea0fce..4f2868d 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -6459,7 +6459,8 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
+ 
+ /// A null view of the kind `view` is, for a slot whose view the host
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+-/// view. Writes to it are dropped, reads give zeros.
++/// view. Writes to it are dropped, reads give zeros. A buffer's null is of
++/// the title's own kind, raw or typed ([`null_uav_buffer_desc`]).
+ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     let Some(host) = host() else { return };
+     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+@@ -6492,11 +6493,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+         _ => return null_view(at),
+     };
+     let desc = if buffer {
+-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+-            Format: DXGI_FORMAT_R32_UINT,
+-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+-            ..Default::default()
+-        }
++        null_uav_buffer_desc(view)
+     } else {
+         null_uav_desc(dimension)
+     };
+@@ -6511,6 +6508,43 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     };
+ }
+ 
++/// A null unordered access view of a buffer, of the kind the title's own
++/// view is: raw (`R32_TYPELESS` with the raw flag) where that is raw or
++/// structured, typed (`R32_UINT`) where it is typed, and where it names no
++/// kind at all. Translated shaders read untyped buffers as raw bytes
++/// ([`raw_window`]) and the host makes its own view of a structured buffer
++/// raw whenever it can ([`buffer_uav`]), so a typed null under a raw
++/// access is the wrong kind — the mismatch GPU-based validation reports.
++/// The null the shader-view path writes is raw already
++/// ([`null_buffer_view`]); the buffer nulls follow it.
++fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
++    // (Stride, whether raw, the format — the format as the host has it —
++    // of the view's description words; [`view_elements`].)
++    let raw = view_elements(view).is_some_and(|(stride, raw, format)| {
++        raw || stride > 0 || format == DXGI_FORMAT_UNKNOWN.0 as u32
++    });
++    if !raw {
++        return D3D12_UNORDERED_ACCESS_VIEW_DESC {
++            Format: DXGI_FORMAT_R32_UINT,
++            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
++            ..Default::default()
++        };
++    }
++    D3D12_UNORDERED_ACCESS_VIEW_DESC {
++        Format: DXGI_FORMAT_R32_TYPELESS,
++        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
++        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++            Buffer: D3D12_BUFFER_UAV {
++                // One dword, as the shader-resource null's one element
++                // ([`null_buffer_view`]): reads give zeros.
++                NumElements: 1,
++                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
++                ..Default::default()
++            },
++        },
++    }
++}
++
+ /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
+ /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
+ /// texture is a mismatch GPU-based validation reports (the world's wind
+@@ -6986,6 +7020,54 @@ mod tests {
+         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+     }
+ 
++    /// The null of an unordered buffer view is of the title's own kind: raw
++    /// where the view is raw or structured (the host's view of a structured
++    /// buffer is made raw — [`buffer_uav`]), typed where the view is typed,
++    /// and where the title names no kind.
++    #[test]
++    fn the_null_of_an_unordered_buffer_view_is_of_its_own_kind() {
++        // Format, dimension (buffer), first element, count, stride, counter, flags.
++        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
++        // SAFETY: buffer views' union members.
++        let kind = |desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC| unsafe {
++            (
++                desc.Format.0 as u32,
++                desc.Anonymous.Buffer.NumElements,
++                desc.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
++            )
++        };
++        // Raw nulls: R32_TYPELESS (39), one dword, the raw flag.
++        assert_eq!(kind(&null_uav_buffer_desc(&uav(39, 0, 1))), (39, 1, true), "the title's own raw view");
++        assert_eq!(kind(&null_uav_buffer_desc(&uav(0, 16, 0))), (39, 1, true), "a structured view, which the host makes raw");
++        // Typed nulls, as before: R32_UINT (42), no raw flag.
++        assert_eq!(kind(&null_uav_buffer_desc(&uav(12, 0, 0))), (42, 0, false), "a typed view keeps the typed null");
++        assert_eq!(kind(&null_uav_buffer_desc(&View::Unordered(0, 0, None))), (42, 0, false), "no description: the kind is not known");
++        // A buffer the title placed in memory itself, viewed raw.
++        let mut words = [0u32; 16];
++        (words[0], words[1], words[4], words[8]) = (39, 1, 64, 1);
++        let resource = [1, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0, 0, 0];
++        assert_eq!(kind(&null_uav_buffer_desc(&View::Placed(true, resource, words))), (39, 1, true), "a placed raw buffer view");
++    }
++
++    /// A raw null unordered buffer view made on the real device leaves it
++    /// alive.
++    #[test]
++    fn a_raw_null_buffer_uav_is_accepted_by_the_device() {
++        let Some(host) = host() else {
++            return; // no host GPU
++        };
++        let Some(heap) = HostHeap::new(false, 4) else {
++            return;
++        };
++        // A structured buffer's view (no format, a stride): the null it gets
++        // is raw.
++        // Format, dimension (buffer), first element, count, stride, counter, flags.
++        let view = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 16, 0, 0, 0, 0]));
++        null_for(&view, heap.cpu(0));
++        // SAFETY: a plain device query.
++        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
++    }
++
+     /// Dynamic slots stay taken until given back, and runs do not wrap.
+     #[test]
+     fn a_structured_view_made_raw_passes_the_host_check() {

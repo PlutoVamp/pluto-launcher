@@ -1,0 +1,90 @@
+diff --git a/crates/pluto-gpu/src/switch.rs b/crates/pluto-gpu/src/switch.rs
+index 2b9e0b9..a950473 100644
+--- a/crates/pluto-gpu/src/switch.rs
++++ b/crates/pluto-gpu/src/switch.rs
+@@ -1,16 +1,40 @@
+ //! The `PLUTO_*` on/off switches (`PLUTO_D3D12_DEBUG=1` and its siblings).
++//!
++//! A switch is on when its variable is set and, after trimming ASCII
++//! whitespace, its value is not empty, `0`, `false` or `off` (the last two
++//! case-insensitively). Values that are not valid UTF-8 stay on: the variable
++//! was set, and `var_os` reads it without panicking.
+ 
+ use std::ffi::OsStr;
+ 
+-/// Whether a switch's value turns it on: it is set, and is not `0`.
++/// Whether a switch's value turns it on.
+ ///
+-/// A switch used to be on whenever its variable existed, so `PLUTO_D3D12_WARP=0` (typed to switch it off, or left
+-/// over from comparing two runs) still selected the software adapter. Any other value keeps the old meaning.
++/// `None` (unset) is off. For UTF-8 text, trim ASCII whitespace first; `""`,
++/// `"0"`, `"false"` and `"off"` (case-insensitive) are off, everything else
++/// is on. A non-UTF-8 value is on: it was set, and no off word can match it.
++///
++/// Typed-off values matter for switches that are otherwise on, e.g.
++/// `PLUTO_D3D12_WARP=0` or `=off` leaves the hardware adapter selected.
+ fn value_is_on(value: Option<&OsStr>) -> bool {
+-    value.is_some_and(|v| v != "0")
++    let Some(value) = value else {
++        return false;
++    };
++    match value.to_str() {
++        // Non-UTF-8 was on before and stays on; `var_os` never panics on it.
++        None => true,
++        Some(text) => {
++            let text = text.trim_ascii();
++            !text.is_empty()
++                && text != "0"
++                && !text.eq_ignore_ascii_case("false")
++                && !text.eq_ignore_ascii_case("off")
++        }
++    }
+ }
+ 
+-/// Whether the environment variable `name` switches something on.
++/// Whether the environment variable `name` switches something on. Use
++/// [`toggled!`] / [`asked_for!`] instead when a switch must be read only once
++/// (or flipped by `PLUTO_AB` in a diagnostics build).
+ pub(crate) fn on(name: &str) -> bool {
+     value_is_on(std::env::var_os(name).as_deref())
+ }
+@@ -74,25 +98,26 @@ mod tests {
+     use std::ffi::OsStr;
+ 
+     #[test]
+-    fn unset_is_off() {
++    fn unset_and_off_words_are_off() {
+         assert!(!value_is_on(None));
++        for value in ["", "   ", "0", " 0 ", "false", "FALSE", "off", "Off", "\tOFF\n"] {
++            assert!(!value_is_on(Some(OsStr::new(value))), "{value:?} should be off");
++        }
+     }
+ 
+     #[test]
+-    fn zero_is_off() {
+-        assert!(!value_is_on(Some(OsStr::new("0"))));
+-    }
+-
+-    #[test]
+-    fn one_is_on() {
+-        assert!(value_is_on(Some(OsStr::new("1"))));
++    fn other_set_values_are_on() {
++        for value in ["1", "true", "yes", "2", "00", "on", "0x1"] {
++            assert!(value_is_on(Some(OsStr::new(value))), "{value:?} should be on");
++        }
+     }
+ 
++    #[cfg(windows)]
+     #[test]
+-    fn other_values_keep_their_old_meaning() {
+-        // Documented as `=1`; anything else that was on before stays on: only `0` is new.
+-        for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
+-            assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
+-        }
++    fn non_utf8_is_on() {
++        use std::os::windows::ffi::OsStringExt;
++        // A lone surrogate cannot become `&str`; `var_os` still reads it.
++        let value = std::ffi::OsString::from_wide(&[0xD800, 0x0041]);
++        assert!(value_is_on(Some(value.as_os_str())));
+     }
+ }

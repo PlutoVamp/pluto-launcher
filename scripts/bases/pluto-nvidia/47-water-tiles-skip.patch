@@ -1,0 +1,37 @@
+--- a/crates/pluto-gpu/src/pipeline/make.rs
++++ b/crates/pluto-gpu/src/pipeline/make.rs
+@@ -79,10 +79,34 @@ fn leave_out() -> &'static [String] {
+     })
+ }
+ 
++/// The water's two tiled transmission-volumetrics programs
++/// (`CS_TransmissionVolumetrics_Tiled` and `_Tiled_LocalLights`): console
++/// wave64 groups of 64 that this translator runs on 32-lane hosts only in the
++/// wave-wide form (`emit::translate`, `scene_kernel`). There the group's one
++/// thread that stores the tile's starting minimum and maximum can return
++/// early, the `ds_min_u32`/`ds_max_u32` then combine with whatever the shared
++/// memory held (fxceless a918163), and the tiles come out dark or, at night
++/// with local lights, cost 10-80 ms of the card a submission (night-diag1).
++/// protonida (plutonv 35c15608) and fxceless leave them out on such hosts.
++const WATER_TILES: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
++
++/// `PLUTO_WATER_TILES=0`: [`WATER_TILES`] left out on a host of 32-lane
++/// waves (unset or anything else: run, as before). Only which pipelines are
++/// made changes, not a translation: no shader cache or warm is invalidated.
++fn water_tiles_off() -> bool {
++    static OFF: OnceLock<bool> = OnceLock::new();
++    // (The host's wave is read each time: it is known once the device is open.)
++    *OFF.get_or_init(|| std::env::var_os("PLUTO_WATER_TILES").is_some_and(|v| v == "0"))
++        && pluto_shader::emit::host_settings()[0] == 32
++}
++
+ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+         return Some("named in PLUTO_LEAVE_OUT, left out");
+     }
++    if water_tiles_off() && shaders.iter().any(|s| WATER_TILES.contains(&s.hash.as_str())) {
++        return Some("water tiled light on a 32-lane host (PLUTO_WATER_TILES=0), left out");
++    }
+     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
+     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
+         let builder = std::env::var_os("PLUTO_BVH_BUILDER").is_some_and(|v| v == "1");

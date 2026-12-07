@@ -1,0 +1,4 @@
+# shellcheck settings for this repository: `source` directives are paths
+# from each script's own folder, and sourced files are checked too.
+source-path=SCRIPTDIR
+external-sources=true

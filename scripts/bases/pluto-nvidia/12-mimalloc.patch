@@ -1,0 +1,131 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4e21b69..579d8a6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,6 +12,7 @@ license = "GPL-3.0-or-later"
+ publish = false
+ 
+ [workspace.dependencies]
++mimalloc = { version = "0.1", default-features = false }
+ # Internal crates
+ pluto-core = { path = "crates/pluto-core" }
+ pluto-pe = { path = "crates/pluto-pe" }
+diff --git a/apps/pluto/Cargo.toml b/apps/pluto/Cargo.toml
+index efaa109..e57f298 100644
+--- a/apps/pluto/Cargo.toml
++++ b/apps/pluto/Cargo.toml
+@@ -30,6 +30,8 @@ diagnostics = [
+     "pluto-loader/diagnostics",
+     "pluto-shader/diagnostics",
+ ]
++# Rust allocations through mimalloc instead of the shared process heap.
++mimalloc = ["pluto-hle/mimalloc"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/pluto-gpu/Cargo.toml b/crates/pluto-gpu/Cargo.toml
+index b08d111..3a6e66f 100644
+--- a/crates/pluto-gpu/Cargo.toml
++++ b/crates/pluto-gpu/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++mimalloc = { workspace = true, optional = true }
+ blake3.workspace = true
+ zlib-rs.workspace = true
+ tracing.workspace = true
+@@ -25,6 +26,9 @@ tempfile.workspace = true
+ [features]
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
++# The Rust side allocates through mimalloc (per-thread caches) instead of the
++# process heap it shares with the title and the drivers.
++mimalloc = ["dep:mimalloc"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/pluto-gpu/src/copystat.rs b/crates/pluto-gpu/src/copystat.rs
+index 3bbb9dd..5a62ee3 100644
+--- a/crates/pluto-gpu/src/copystat.rs
++++ b/crates/pluto-gpu/src/copystat.rs
+@@ -381,14 +381,21 @@ fn big_blocks() -> String {
+ 
+ /// The system's allocator with every block counted in [`OWN`] (two atomic
+ /// additions per allocation and per release: diagnostics builds only).
++/// With the `mimalloc` feature the blocks come from mimalloc instead.
+ struct Counting;
+ 
++/// Where [`Counting`] gets its blocks.
++#[cfg(not(feature = "mimalloc"))]
++const INNER: std::alloc::System = std::alloc::System;
++#[cfg(feature = "mimalloc")]
++const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ // SAFETY: every call goes to the system's allocator unchanged; only
+ // counters are kept beside it.
+ unsafe impl std::alloc::GlobalAlloc for Counting {
+     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc(layout) };
++        let at = unsafe { INNER.alloc(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -398,7 +405,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+ 
+     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
++        let at = unsafe { INNER.alloc_zeroed(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -410,12 +417,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+         own(layout.size(), false);
+         big(at, layout.size(), false);
+         // SAFETY: the caller's contract, passed on.
+-        unsafe { std::alloc::System.dealloc(at, layout) };
++        unsafe { INNER.dealloc(at, layout) };
+     }
+ 
+     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
++        let moved = unsafe { INNER.realloc(at, layout, size) };
+         if !moved.is_null() {
+             own(layout.size(), false);
+             own(size, true);
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index f1cc6be..4db8ee8 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -24,6 +24,16 @@ mod compose;
+ pub mod console;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
++
++/// Release builds with the `mimalloc` feature: the Rust side allocates
++/// through mimalloc (per-thread caches) instead of the process heap, which
++/// it shares with the title and the drivers (under Wine, Wine's heap, slow
++/// when many threads allocate at once). Diagnostics builds count every
++/// block through `copystat`'s allocator, which then uses mimalloc too.
++/// From trustno1-coder's upstream pull request 11 (not merged there).
++#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
++#[global_allocator]
++static MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod faultbook;
+ #[cfg(windows)]
+diff --git a/crates/pluto-hle/Cargo.toml b/crates/pluto-hle/Cargo.toml
+index d91f14f..dc40089 100644
+--- a/crates/pluto-hle/Cargo.toml
++++ b/crates/pluto-hle/Cargo.toml
+@@ -51,6 +51,7 @@ tempfile.workspace = true
+ 
+ [features]
+ # Debugging switches (scripted keys and the like).
++mimalloc = ["pluto-gpu/mimalloc"]
+ diagnostics = ["pluto-gpu/diagnostics", "pluto-loader/diagnostics", "dep:windows", "dep:windows-core"]
+ 
+ [lints]

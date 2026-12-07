@@ -1,0 +1,420 @@
+# Patch 59 (2026-11-28, OpenCode): opt-in lean card compare.
+# Source: edsuuu/VI-BR-PORT bd9a382f ("a declared range is read whole by a
+# compare once in so many submissions, its hot pieces between
+# (PLUTO_CARD_COMPARE_EVERY=<D>; off by default)", 2026-11-27). Hand-adapted
+# from a fork whose host/heat.rs and CardPlan helpers are absent from our tree;
+# minimal self-contained equivalents are included. The later upstream commit
+# b817ae6f was NOT ported.
+# What it does: with the relay and no PLUTO_CARD_COMPARE_HOT, a declared
+# range is compared whole only once in D submissions; its hot pieces are
+# compared between, cutting GPU reads and card time in the opening.
+# Switch: PLUTO_CARD_COMPARE_EVERY=<positive D> (unset = OFF, default);
+# PLUTO_CARD_COMPARE_HOT_SPAN defaults to 90. No shader/translator change,
+# no re-warm. NOT compiled or benched (agent lock held by Claude).
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -2410,6 +2410,9 @@
+     /// With [`relay`]: the number of the send to copies in the card's memory
+     /// that the submission ran behind ([`QUEUE_ORDER`]).
+     sent_as: u64,
++    /// The submission's number among those started, for the book of
++    /// `PLUTO_CARD_COMPARE_EVERY` ([`lean_on`]).
++    number: u64,
+     /// With [`upcheck`]: the look at what it sent up.
+     looks: Option<upcheck::Looks>,
+     /// With [`send`]: the memory its sends come from.
+@@ -2710,6 +2713,58 @@
+     *ON.get_or_init(|| std::env::var_os("PLUTO_RELAY_COPY").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether declared ranges are read whole only once in so many submissions
++/// ([`heat::every`], `PLUTO_CARD_COMPARE_EVERY=<D>`; off by default).
++/// With the relay, whose compares store the hashes they make, and not with
++/// `PLUTO_CARD_COMPARE_HOT` ([`heat::hot_on`]).
++fn lean_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = heat::every().is_some() && relay() && !heat::hot_on();
++        if heat::every().is_some() {
++            tracing::info!(
++                on,
++                every = heat::every(),
++                hot = heat::hot_span(),
++                "compares read a declared range whole once in so many submissions and its pieces found changed lately between \
++                 (PLUTO_CARD_COMPARE_EVERY; needs the relay, not with PLUTO_CARD_COMPARE_HOT)"
++            );
++        }
++        on
++    })
++}
++
++/// The book of [`lean_on`]. Taken after [`QUEUE_ORDER`] and [`CARD_WORK`]
++/// where those are held, and by the thread that reads what compares found.
++static LEAN: Mutex<Option<heat::Lean>> = Mutex::new(None);
++
++/// The runs of pieces of `span` (of `shadow`) whose `chosen` says they are
++/// read, each as the compare takes it: its first piece, its pieces, and the
++/// offsets of the span the pieces hold. Upstream's `cards`/`chosen` split,
++/// kept here so only `host.rs` and the new `host/heat.rs` change.
++fn chosen_parts(shadow: &crate::shadow::Shadow, span: &crate::shadow::CardSpan, chosen: &[bool]) -> Vec<crate::shadow::CardSpan> {
++    let mut parts = Vec::new();
++    let mut i = 0u32;
++    while i < span.pieces {
++        if !chosen.get(i as usize).copied().unwrap_or(true) {
++            i += 1;
++            continue;
++        }
++        let from = i;
++        while i < span.pieces && chosen.get(i as usize).copied().unwrap_or(true) {
++            i += 1;
++        }
++        parts.push(crate::shadow::CardSpan {
++            from: shadow.card_piece(span, from).0 as u32,
++            to: shadow.card_piece(span, i - 1).1 as u32,
++            first: span.first + from,
++            pieces: i - from,
++            skew: span.skew,
++        });
++    }
++    parts
++}
++
+ /// Told when something joins [`LINE`], for the thread that lands flights
+ /// ([`relay`]); [`LINE_MOVED`] stays the word for the thread that looks at
+ /// what queues hold.
+@@ -3975,6 +4030,7 @@
+ pub(crate) mod aside;
+ pub(crate) mod awake;
+ mod card_steps;
++mod heat;
+ pub(crate) mod indirects;
+ #[cfg(feature = "diagnostics")]
+ mod panel;
+@@ -4548,7 +4604,9 @@
+     /// `relay`).
+     /// `picked`: ranges that may be written too, and ranges to look at
+     /// (`crate::picked`).
+-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
++    /// `number`: the submission's number among those started, for the book
++    /// of `PLUTO_CARD_COMPARE_EVERY`.
++    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, number: u64) -> Option<CardPlan> {
+         use std::sync::Arc;
+         if !crate::shadow::cards() {
+             return None;
+@@ -4559,6 +4617,30 @@
+         // (Of a copy with a declared range here, that says it.)
+         let looked: Vec<&crate::picked::Range> =
+             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
++        // The declared ranges, each byte once (the copy-back joins them):
++        // the copy, the range, as the compare takes it, and whether the copy
++        // has its hashes.
++        let mut cards: Vec<(Arc<crate::shadow::Shadow>, (usize, usize), crate::shadow::CardSpan, bool)> = Vec::new();
++        for (shadow, ranges) in &declared {
++            let mut sorted = ranges.clone();
++            sorted.sort_unstable();
++            let mut spans: Vec<(usize, usize)> = Vec::new();
++            for (from, to) in sorted {
++                match spans.last_mut() {
++                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
++                    _ => spans.push((from, to)),
++                }
++            }
++            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
++            for (from, to) in spans {
++                if let Some(span) = shadow.card_span(from, to) {
++                    cards.push((shadow.clone(), (from, to), span, twin));
++                }
++            }
++        }
++        // With `lean_on`: a declared range with hashes is read whole once in
++        // so many submissions, and in its hot pieces by the compares between.
++        let mut chosen: Vec<Option<Vec<bool>>> = vec![None; cards.len()];
+         // With the relay: the order of the queue is held from here until
+         // what is taken is on the queue, and the taking is numbered.
+         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+@@ -4715,6 +4797,15 @@
+             }
+             used.push((false, sync));
+         }
++        if flown && let Some(every) = lean_on().then(heat::every).flatten() {
++            let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
++            let lean = lean.get_or_insert_with(Default::default);
++            for (i, (shadow, _, span, twin)) in cards.iter().enumerate() {
++                if *twin {
++                    chosen[i] = lean.plan(number, every, heat::hot_span(), shadow.id(), span.first, span.pieces);
++                }
++            }
++        }
+         drop(order);
+         let mut plan = CardPlan {
+             ranges: Vec::new(),
+@@ -4722,38 +4813,29 @@
+             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+             lists: used,
+             sent_as,
++            number,
+             looks,
+             sends: own.map(send::Own::memory),
+         };
+         // Each byte once, as the copy-back joins the declared ranges. The
+         // results go behind those of plans still in the air.
+         let mut at = work.taken;
+-        for (shadow, ranges) in &declared {
+-            let mut sorted = ranges.clone();
+-            sorted.sort_unstable();
+-            let mut spans: Vec<(usize, usize)> = Vec::new();
+-            for (from, to) in sorted {
+-                match spans.last_mut() {
+-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+-                    _ => spans.push((from, to)),
+-                }
+-            }
+-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+-            for (from, to) in spans {
+-                let Some(span) = shadow.card_span(from, to) else {
+-                    continue;
+-                };
+-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
++        for ((shadow, declared, span, twin), chosen) in cards.iter().zip(chosen) {
++            // The runs of pieces the compare reads: all of them, or with
++            // `lean_on` those chosen (none may be).
++            let parts = chosen.map_or_else(|| vec![*span], |c| chosen_parts(shadow, span, &c));
++            for part in parts {
++                let compared = *twin && u64::from(at + part.pieces) * 4 <= work.differs.2;
+                 plan.ranges.push(CardRange {
+                     shadow: shadow.clone(),
+-                    declared: (from, to),
+-                    span,
++                    declared: *declared,
++                    span: part,
+                     at,
+                     compared,
+                     picked: false,
+                 });
+                 if compared {
+-                    at += span.pieces;
++                    at += part.pieces;
+                 }
+             }
+         }
+@@ -5349,6 +5431,22 @@
+                 }
+             }
+             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
++            // What a whole compare found changed goes to the book of
++            // `PLUTO_CARD_COMPARE_EVERY`: those pieces are read by the
++            // compares between, for `PLUTO_CARD_COMPARE_HOT_SPAN`
++            // submissions after this one.
++            if lean_on() && r.compared {
++                let changed: Vec<u32> = (0..r.span.pieces)
++                    .filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)))
++                    .collect();
++                if !changed.is_empty() {
++                    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
++                    let lean = lean.get_or_insert_with(Default::default);
++                    for p in changed {
++                        lean.found(r.shadow.id(), r.span.first + p, plan.number);
++                    }
++                }
++            }
+         }
+         let mut written = vec![0usize; plan.ranges.len()];
+         if !pieces.is_empty() {
+@@ -6046,7 +6144,7 @@
+             shadow.writing(*at, *len);
+         }
+         let declared = declared_writes(runs);
+-        let card = self.card_before(&declared, &picked, flown);
++        let card = self.card_before(&declared, &picked, flown, this_submission);
+         if let Some(probe) = probe {
+             let finished = FINISHED.load(Ordering::Acquire);
+             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
+@@ -9557,6 +9655,7 @@
+         crate::streamline::line(frames);
+         card_clock_line(frames, ms);
+         two_queues::line(frames);
++        heat::lean_line(frames);
+         #[cfg(feature = "diagnostics")]
+         spans::line(frames);
+         crate::shadow::back_line(frames);
+--- a/crates/pluto-gpu/src/host/heat.rs
++++ b/crates/pluto-gpu/src/host/heat.rs
+@@ -0,0 +1,178 @@
++//! Port of `edsuuuu/VI-BR-PORT` commit `bd9a382f` ("gpu: a declared range is
++//! read whole by a compare once in so many submissions, its hot pieces
++//! between (`PLUTO_CARD_COMPARE_EVERY=<D>`; off by default)") to our stack.
++//!
++//! With the switch a declared range of a copy in the card's memory is read
++//! whole by a compare at most once in `D` submissions; the compares between
++//! read only the pieces found changed in the last [`hot_span`] submissions.
++//! Only one number per range and the pieces found changed lately are kept:
++//! no flight waits, and a shader's write to a piece nobody found changed
++//! lately reaches title memory with the range's next whole compare, at most
++//! `D` submissions after its own flight landed.
++//!
++//! `PLUTO_CARD_COMPARE_EVERY=<D>` is unset by default: with it off nothing
++//! is planned or recorded and the compares read every declared piece as
++//! before. The switch needs the relay, whose compares store the hashes they
++//! make, and is not used together with `PLUTO_CARD_COMPARE_HOT`
++//! ([`hot_on`]). No shader or codegen change: only `host.rs` and this file
++//! are added, and the compares take narrower declared spans through the
++//! existing `card_pass`.
++//!
++//! Hand-adapted: upstream's `host/heat.rs` hot-compare book and its
++//! `cards`/`chosen` split are not in our stack, so the two helpers this
++//! feature needs ([`hot_on`] and [`hot_span`]) are defined here and the
++//! split is `host.rs::chosen_parts`.
++
++use std::collections::HashMap;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Whether `PLUTO_CARD_COMPARE_HOT` is on. Upstream's lean switch is not
++/// combined with the hot-compare book; our stack has no hot-compare feature,
++/// but the switch is honoured here so the two experiments stay exclusive.
++pub(super) fn hot_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("PLUTO_CARD_COMPARE_HOT")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .is_some_and(|d| d > 0)
++    })
++}
++
++/// `PLUTO_CARD_COMPARE_HOT_SPAN` (90, about three frames): for how many
++/// submissions after a compare found a piece changed the piece is read by
++/// the compares in between. Kept locally for the span in [`Lean::plan`].
++pub(super) fn hot_span() -> u64 {
++    static SPAN: OnceLock<u64> = OnceLock::new();
++    *SPAN.get_or_init(|| {
++        std::env::var("PLUTO_CARD_COMPARE_HOT_SPAN")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(90)
++    })
++}
++
++/// `PLUTO_CARD_COMPARE_EVERY=<D>` (off by default; not with
++/// `PLUTO_CARD_COMPARE_HOT`): a declared range of a copy is read whole by
++/// a compare at most once in `D` submissions; the compares between read only
++/// its pieces found changed in the last [`hot_span`] submissions ([`Lean`]).
++/// Nothing is owed and no flight waits: a shader's write to a piece nobody
++/// found changed lately reaches title memory with the range's next whole
++/// compare, at most `D` submissions after its own flight landed.
++pub(super) fn every() -> Option<u64> {
++    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
++    *EVERY.get_or_init(|| {
++        std::env::var("PLUTO_CARD_COMPARE_EVERY")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&d| d > 0)
++    })
++}
++
++/// What [`every`] goes by: for each declared range the submission whose
++/// compare last read all of it, and for each copy the pieces found changed
++/// and when. A range is a copy, its first piece and its pieces: the title
++/// declares the same ranges frame after frame.
++#[derive(Default)]
++pub(super) struct Lean {
++    whole: HashMap<(u64, u32, u32), u64>,
++    changed: HashMap<u64, HashMap<u32, u64>>,
++}
++
++/// Since the last frame-rate line ([`lean_line`]): declared ranges read
++/// whole, ranges read in their hot pieces only, the pieces read of those,
++/// the pieces left.
++pub(super) static LEAN_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++impl Lean {
++    /// What submission `number`'s compare reads of the declared range
++    /// (`copy`, from piece `first`, `pieces` of them): `None` for all of
++    /// it, else each piece's yes or no.
++    pub(super) fn plan(&mut self, number: u64, every: u64, span: u64, copy: u64, first: u32, pieces: u32) -> Option<Vec<bool>> {
++        let whole = self.whole.entry((copy, first, pieces)).or_insert(0);
++        if *whole == 0 || *whole + every <= number {
++            *whole = number;
++            // (What changed long ago is forgotten at these.)
++            if let Some(changed) = self.changed.get_mut(&copy) {
++                changed.retain(|_, n| *n + 4 * span >= number);
++            }
++            LEAN_STATS[0].fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        let mut chosen = vec![false; pieces as usize];
++        let mut hot = 0u64;
++        if let Some(changed) = self.changed.get(&copy) {
++            for (&p, &n) in changed {
++                if n + span >= number && p >= first && p - first < pieces {
++                    chosen[(p - first) as usize] = true;
++                    hot += 1;
++                }
++            }
++        }
++        LEAN_STATS[1].fetch_add(1, Ordering::Relaxed);
++        LEAN_STATS[2].fetch_add(hot, Ordering::Relaxed);
++        LEAN_STATS[3].fetch_add(u64::from(pieces) - hot, Ordering::Relaxed);
++        Some(chosen)
++    }
++
++    /// Submission `number`'s compare found `piece` of `copy` changed.
++    pub(super) fn found(&mut self, copy: u64, piece: u32, number: u64) {
++        let at = self.changed.entry(copy).or_default().entry(piece).or_insert(number);
++        *at = (*at).max(number);
++    }
++}
++
++/// The frame-rate line's part ([`LEAN_STATS`]), if the switch is on.
++pub(super) fn lean_line(frames: f64) {
++    let Some(every) = every() else {
++        return;
++    };
++    // The book is filled only by card_back: with the relay, or with the
++    // exclusive hot-compare switch, lean_on() is false and the counters
++    // would print a misleading all-zero line. Say nothing there.
++    if !super::lean_on() {
++        return;
++    }
++    let s: Vec<f64> = LEAN_STATS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
++    tracing::info!(
++        "declared ranges read whole once in {every} submissions (PLUTO_CARD_COMPARE_EVERY, hot for {} submissions) per frame: {:.1} read whole, \
++         {:.1} read in their hot pieces only, {:.0} pieces read of those, {:.0} left",
++        hot_span(),
++        s[0],
++        s[1],
++        s[2],
++        s[3],
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Lean;
++
++    /// The first time, and again when the count has passed, a range is read
++    /// whole. A piece found changed is read by every compare for the span,
++    /// in the ranges that hold it; another range or copy has its own count.
++    #[test]
++    fn a_range_is_read_whole_once_in_so_many_submissions_and_in_its_hot_pieces_between() {
++        let mut lean = Lean::default();
++        assert_eq!(lean.plan(10, 30, 90, 7, 100, 8), None);
++        assert_eq!(lean.plan(11, 30, 90, 7, 100, 8), Some(vec![false; 8]), "nothing found changed yet");
++        // Another range of the same copy has its own count.
++        assert_eq!(lean.plan(11, 30, 90, 7, 0, 4), None);
++        // A piece found changed is read by every compare for the span, in the ranges that hold it.
++        lean.found(7, 103, 11);
++        lean.found(7, 2, 11);
++        let mut hot = vec![false; 8];
++        hot[3] = true;
++        assert_eq!(lean.plan(12, 30, 90, 7, 100, 8), Some(hot.clone()));
++        assert_eq!(lean.plan(39, 30, 90, 7, 100, 8), Some(hot.clone()));
++        assert_eq!(lean.plan(40, 30, 90, 7, 100, 8), None, "thirty submissions after the last whole one");
++        assert_eq!(lean.plan(41, 30, 90, 7, 100, 8), Some(hot));
++        // Past the span it is cold again.
++        assert_eq!(lean.plan(41 + 61, 30, 90, 7, 100, 8), None);
++        assert_eq!(lean.plan(41 + 62, 30, 90, 7, 100, 8), Some(vec![false; 8]));
++        // Another copy knows nothing of it.
++        assert_eq!(lean.plan(12, 30, 90, 8, 100, 8), None);
++    }
++}

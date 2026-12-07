@@ -1,0 +1,59 @@
+--- a/crates/pluto-gpu/src/nullkind.rs
++++ b/crates/pluto-gpu/src/nullkind.rs
+@@ -15,6 +15,12 @@
+     stride > 0 || raw_flag || format == 0
+ }
+ 
++/// Whether the null actually written differs in kind from the view's: the
++/// clean result is `false` (`PLUTO_NULL_UAV_CHECK=1`, diagnostics builds).
++pub(crate) fn kind_mismatch(expected_raw: bool, written_raw: bool) -> bool {
++    expected_raw != written_raw
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::raw_uav_null;
+@@ -27,4 +33,13 @@
+         assert!(!raw_uav_null(0, false, 41), "typed R32_UINT");
+         assert!(!raw_uav_null(0, false, 28), "typed R8G8B8A8_UNORM");
+     }
++
++    #[test]
++    fn a_mismatch_is_a_differing_kind() {
++        use super::kind_mismatch;
++        assert!(kind_mismatch(true, false), "raw view, typed null");
++        assert!(kind_mismatch(false, true), "typed view, raw null");
++        assert!(!kind_mismatch(true, true));
++        assert!(!kind_mismatch(false, false));
++    }
+ }
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -6525,6 +6525,27 @@
+     } else {
+         null_uav_desc(dimension)
+     };
++    // `PLUTO_NULL_UAV_CHECK=1` (diagnostics builds): the written null's kind
++    // must be the view's. Zero here is the clean result; it is a construction
++    // check, not the D3D12 debug layer's GPU-based validation (absent under
++    // vkd3d-proton).
++    #[cfg(feature = "diagnostics")]
++    if buffer && crate::switch::on("PLUTO_NULL_UAV_CHECK") {
++        // SAFETY: a buffer view's union member, set just above.
++        let written_raw = unsafe { desc.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 };
++        if crate::nullkind::kind_mismatch(raw, written_raw) {
++            static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++            let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if times <= 8 || times.is_power_of_two() {
++                tracing::warn!(
++                    expected_raw = raw,
++                    written_raw,
++                    times,
++                    "null UAV kind: the view's kind and the null's differ"
++                );
++            }
++        }
++    }
+     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+     unsafe {
+         host.device.CreateUnorderedAccessView(

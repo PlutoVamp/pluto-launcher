@@ -1,0 +1,101 @@
+--- a/crates/pluto-gpu/src/pipeline/make.rs
++++ b/crates/pluto-gpu/src/pipeline/make.rs
+@@ -777,20 +777,90 @@
+     }
+ }
+ 
++/// Patch 56 (`PLUTO_PIPELINE_WORKERS_PHYSICAL=1`; off by default).
++fn physical_workers_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_PIPELINE_WORKERS_PHYSICAL").is_some_and(|v| v == "1"))
++}
++
++/// The physical cores the machine has, one `RelationProcessorCore` entry
++/// each, or `None` where Windows will not say.
++fn physical_cores() -> Option<usize> {
++    use windows_sys::Win32::System::SystemInformation::{
++        GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
++    };
++    let mut len = 0u32;
++    // SAFETY: a plain call with no buffer asks only for the length.
++    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
++    if len == 0 {
++        return None;
++    }
++    // Entries are of varying size and read unaligned, so any byte buffer
++    // of `len` will do.
++    let mut buffer = vec![0u8; len as usize];
++    // SAFETY: the buffer is `len` bytes, the length the call asked for.
++    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer.as_mut_ptr().cast(), &mut len) };
++    if ok == 0 {
++        return None;
++    }
++    let bytes = &buffer[..len as usize];
++    let header = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
++    let mut at = 0usize;
++    let mut cores = 0usize;
++    while at + header <= bytes.len() {
++        // SAFETY: the entry header lies inside the buffer; it is copied out,
++        // not borrowed, so its alignment does not matter.
++        let entry = unsafe { bytes.as_ptr().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>().read_unaligned() };
++        let size = entry.Size as usize;
++        if size < header || at + size > bytes.len() {
++            break;
++        }
++        if entry.Relationship == RelationProcessorCore {
++            cores += 1;
++        }
++        at += size;
++    }
++    (cores > 0).then_some(cores)
++}
++
++/// Workers for `PLUTO_PIPELINE_WORKERS_PHYSICAL=1`: half the physical
++/// cores, at least 2, with the screen workers counted inside that total.
++/// NVIDIA's compiler gains nothing from a hyperthread and takes longer when
++/// oversubscribed, so two threads per core is the point: one compiling, one
++/// for the title's own work. Where the physical cores are unknown, half the
++/// logical processors stand in for them.
++fn physical_workers(processors: usize) -> usize {
++    let cores = physical_cores().unwrap_or_else(|| (processors / 2).max(1));
++    (cores / 2).max(2)
++}
++
+ /// Starts the workers ([`worker_count`]) on first use.
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+-        let workers = worker_count_for(
+-            std::env::var("PLUTO_PIPELINE_WORKERS")
+-                .ok()
+-                .and_then(|v| v.trim().parse().ok()),
+-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+-            crate::residency::limited_host_ram(),
+-        );
++        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
++        let asked: Option<usize> = std::env::var("PLUTO_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok());
++        let wanted_screens = if screens_first() { SCREEN_WORKERS } else { 0 };
++        let (workers, screens) = match asked {
++            Some(n) => (n.clamp(1, 64), wanted_screens),
++            None if physical_workers_on() => {
++                let total = physical_workers(processors);
++                // The screen workers are inside the total, but one worker
++                // goes on taking pipelines whatever else does.
++                let screens = wanted_screens.min(total.saturating_sub(1));
++                tracing::info!(
++                    total,
++                    screens,
++                    physical = physical_cores().map_or(0, |cores| cores),
++                    processors,
++                    "pipeline workers, half the physical cores (PLUTO_PIPELINE_WORKERS_PHYSICAL=1)"
++                );
++                (total - screens, screens)
++            }
++            None => (worker_count_for(None, processors, crate::residency::limited_host_ram()), wanted_screens),
++        };
+         tracing::info!(workers, "pipeline workers");
+-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+         for i in 0..workers + screens {
+             let screens_only = i >= workers;
+             let spawned = std::thread::Builder::new()

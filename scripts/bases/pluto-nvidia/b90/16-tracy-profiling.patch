@@ -1,0 +1,401 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2ae3bcf..da1ca82 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -661,6 +661,26 @@ dependencies = [
+  "tracing-log",
+ ]
+ 
++[[package]]
++name = "tracy-client"
++version = "0.19.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35acccc9485dbf035f1c6d5b73125e5c31141e8e4a7b7af0cfa5004fcd186db2"
++dependencies = [
++ "once_cell",
++ "tracy-client-sys",
++]
++
++[[package]]
++name = "tracy-client-sys"
++version = "0.31.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "971f90be8b682a04fb4df866413f0d39bf9ea64876df726e076e8e1450821872"
++dependencies = [
++ "cc",
++ "windows-targets",
++]
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.27"
+@@ -733,6 +753,8 @@ dependencies = [
+  "mimalloc",
+  "tempfile",
+  "tracing",
++ "tracy-client",
++ "tracy-client-sys",
+  "pluto-formats",
+  "pluto-pipeline",
+  "pluto-shader",
+@@ -930,6 +952,22 @@ dependencies = [
+  "windows-link",
+ ]
+ 
++[[package]]
++name = "windows-targets"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
++dependencies = [
++ "windows_aarch64_gnullvm",
++ "windows_aarch64_msvc",
++ "windows_i686_gnu",
++ "windows_i686_gnullvm",
++ "windows_i686_msvc",
++ "windows_x86_64_gnu",
++ "windows_x86_64_gnullvm",
++ "windows_x86_64_msvc",
++]
++
+ [[package]]
+ name = "windows-threading"
+ version = "0.2.1"
+@@ -939,6 +977,54 @@ dependencies = [
+  "windows-link",
+ ]
+ 
++[[package]]
++name = "windows_aarch64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
++
++[[package]]
++name = "windows_aarch64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
++
++[[package]]
++name = "windows_i686_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
++
++[[package]]
++name = "windows_i686_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
++
++[[package]]
++name = "windows_i686_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
++
++[[package]]
++name = "windows_x86_64_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
++
++[[package]]
++name = "windows_x86_64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
++
++[[package]]
++name = "windows_x86_64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
++
+ [[package]]
+ name = "winnow"
+ version = "1.0.5"
+diff --git a/Cargo.toml b/Cargo.toml
+index 95a8885..7331a4a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -47,6 +47,10 @@ walkdir = "2.5.1"
+ tempfile = "3.27.0"
+ # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+ opus-pure = "0.2.4"
++# Profiling, behind the default-OFF `tracy` feature of pluto-gpu. The pins
++# bundle Tracy 0.15.0, matching the installed /usr/bin/tracy-capture protocol.
++tracy-client-sys = { version = "=0.31.0", default-features = false }
++tracy-client = { version = "=0.19.1", default-features = false }
+ 
+ [workspace.lints.rust]
+ unsafe_op_in_unsafe_fn = "deny"
+diff --git a/apps/pluto/Cargo.toml b/apps/pluto/Cargo.toml
+index 0f56429..39a6dab 100644
+--- a/apps/pluto/Cargo.toml
++++ b/apps/pluto/Cargo.toml
+@@ -36,5 +36,8 @@ diagnostics = [
+ # Rust allocations through mimalloc instead of the shared process heap.
+ mimalloc = ["pluto-hle/mimalloc"]
+ 
++# Tracy profiling of the GPU layer; default OFF (launcher patch 16-tracy-profiling).
++tracy = ["pluto-gpu/tracy"]
++
+ [lints]
+ workspace = true
+diff --git a/crates/pluto-gpu/Cargo.toml b/crates/pluto-gpu/Cargo.toml
+index 7b4fc66..8d70c92 100644
+--- a/crates/pluto-gpu/Cargo.toml
++++ b/crates/pluto-gpu/Cargo.toml
+@@ -16,6 +16,8 @@ anyhow.workspace = true
+ pluto-formats.workspace = true
+ pluto-pipeline.workspace = true
+ pluto-shader = { workspace = true, features = ["host"] }
++tracy-client-sys = { workspace = true, optional = true }
++tracy-client = { workspace = true, optional = true }
+ 
+ [build-dependencies]
+ blake3.workspace = true
+@@ -29,6 +31,17 @@ diagnostics = []
+ # The Rust side allocates through mimalloc (per-thread caches) instead of the
+ # process heap it shares with the title and the drivers.
+ mimalloc = ["dep:mimalloc"]
++# Default OFF. Only the five DLL/Wine-safe Tracy features; the client starts
++# lazily outside DllMain and is never shut down. Call sites use `prof::` macros.
++tracy = [
++    "dep:tracy-client",
++    "dep:tracy-client-sys",
++    "tracy-client/enable",
++    "tracy-client/ondemand",
++    "tracy-client/only-localhost",
++    "tracy-client/only-ipv4",
++    "tracy-client/manual-lifetime",
++]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/pluto-gpu/src/descriptor.rs b/crates/pluto-gpu/src/descriptor.rs
+index 49df0b4..49b7818 100644
+--- a/crates/pluto-gpu/src/descriptor.rs
++++ b/crates/pluto-gpu/src/descriptor.rs
+@@ -565,6 +565,7 @@ pub(crate) fn sync_heaps() {
+     if !sync_on() {
+         return;
+     }
++    crate::prof::zone!("descriptor_mirror");
+     let started = std::time::Instant::now();
+     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
+     let (mut views, mut bytes) = (0u64, 0u64);
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+index 4f18133..f6b5847 100644
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -1040,8 +1040,22 @@ pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new
+ /// next whole one, and a slot asks five or six such short questions.
+ pub(crate) static HEAP_TEXTURE_NANOS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+ 
++/// Tracy zone names for [`HEAP_TEXTURE_NANOS`]' places, so the texture pass's
++/// accounted time is a set of named spans rather than one opaque total.
++#[cfg(feature = "tracy")]
++const NANO_ZONES: [&str; 7] = [
++    "texture_recheck",
++    "texture_mapped",
++    "texture_same",
++    "texture_staging_copy",
++    "texture_pass_total",
++    "texture_host_copy",
++    "texture_view",
++];
++
+ /// `f`'s result, its time added to [`HEAP_TEXTURE_NANOS`]' place `slot`.
+ fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
++    crate::prof::zone!(NANO_ZONES[slot]);
+     let started = std::time::Instant::now();
+     let out = f();
+     HEAP_TEXTURE_NANOS[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+@@ -1064,8 +1078,23 @@ fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
+ /// found and ordered, the flips and remade views of earlier uploads).
+ pub(crate) static HEAP_TEXTURE_REST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+ 
++/// Tracy zone names for [`HEAP_TEXTURE_REST`]' places: the previously
++/// un-attributed "the rest" of the texture-pass line.
++#[cfg(feature = "tracy")]
++const REST_ZONES: [&str; 8] = [
++    "texture_queue_tell",
++    "texture_records",
++    "texture_fingerprint",
++    "texture_upload_ahead",
++    "texture_slots_shown",
++    "texture_staged_check",
++    "texture_upload_checks",
++    "texture_pass_before",
++];
++
+ /// `f`'s result, its time added to [`HEAP_TEXTURE_REST`]' place `slot`.
+ fn rest<T>(slot: usize, f: impl FnOnce() -> T) -> T {
++    crate::prof::zone!(REST_ZONES[slot]);
+     let started = std::time::Instant::now();
+     let out = f();
+     HEAP_TEXTURE_REST[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+@@ -1174,6 +1203,7 @@ pub(crate) static HEAP_TEXTURE_SHOWN: [AtomicU64; 6] = [const { AtomicU64::new(0
+ /// `f`'s result, its time added to [`HEAP_TEXTURE_REST`]' place 4 and to
+ /// [`HEAP_TEXTURE_SHOWN`]' place `which`.
+ fn shown<T>(which: usize, f: impl FnOnce() -> T) -> T {
++    crate::prof::zone!("texture_slot_shown");
+     let started = std::time::Instant::now();
+     let out = f();
+     let ns = started.elapsed().as_nanos() as u64;
+@@ -1202,6 +1232,9 @@ pub(crate) static HEAP_TEXTURE_BEFORE: [AtomicU64; 3] = [const { AtomicU64::new(
+ 
+ /// `f`'s result, its time added to [`HEAP_TEXTURE_BEFORE`]' place `slot`.
+ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
++    #[cfg(feature = "tracy")]
++    const ZONES: [&str; 3] = ["texture_due_make", "texture_views_flip", "texture_due_take"];
++    crate::prof::zone!(ZONES[slot]);
+     let started = std::time::Instant::now();
+     let out = f();
+     HEAP_TEXTURE_BEFORE[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index b3898a9..7ea4b4a 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -11468,6 +11468,8 @@ impl Host {
+             }
+             #[cfg(feature = "diagnostics")]
+             crate::replay::record::present(texture, state);
++            crate::prof::zone!("present");
++            crate::prof::frame_mark!();
+             let mut showing = crate::timeline::span("the host's Present");
+             // A first start's frames that lack the pipelines being made: the
+             // last whole picture stays (`crate::pipeline::hold_present`).
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+index 1bbf88d..62cae7b 100644
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -58,6 +58,7 @@ mod indirect;
+ mod inplace;
+ #[cfg(windows)]
+ mod port;
++mod prof;
+ #[cfg(windows)]
+ mod land;
+ pub mod list;
+diff --git a/crates/pluto-gpu/src/prof.rs b/crates/pluto-gpu/src/prof.rs
+new file mode 100644
+index 0000000..0dd8f17
+--- /dev/null
++++ b/crates/pluto-gpu/src/prof.rs
+@@ -0,0 +1,64 @@
++//! Zero-cost Tracy wrapper. Call sites use only `prof::zone!` and
++//! `prof::frame_mark!`, so with `feature = "tracy"` off no Tracy code is
++//! compiled or linked and the macros expand to a unit-like guard.
++//!
++//! The DLL is loaded by Wine. `Client::start()` is therefore called lazily on
++//! the first instrumented call (never in `DllMain`), held in a `OnceLock`, and
++//! there is no shutdown in `DLL_PROCESS_DETACH` or at process exit.
++
++#[cfg(feature = "tracy")]
++static CLIENT: std::sync::OnceLock<tracy_client::Client> = std::sync::OnceLock::new();
++
++#[cfg(feature = "tracy")]
++pub(crate) fn client() -> tracy_client::Client {
++    CLIENT.get_or_init(tracy_client::Client::start).clone()
++}
++
++/// A zone guard: the span ends when the guard leaves scope.
++#[cfg(feature = "tracy")]
++#[must_use]
++pub(crate) struct ZoneGuard {
++    _span: tracy_client::Span,
++}
++
++#[cfg(feature = "tracy")]
++impl ZoneGuard {
++    pub(crate) fn new(name: &'static str, line: u32) -> Self {
++        let span = client().span_alloc(Some(name), "pluto-gpu", file!(), line, 0);
++        Self { _span: span }
++    }
++}
++
++/// With the feature off this is a zero-sized no-op guard.
++#[cfg(not(feature = "tracy"))]
++pub(crate) struct ZoneGuard;
++
++#[cfg(feature = "tracy")]
++macro_rules! zone {
++    ($name:expr) => {
++        let _prof_zone = $crate::prof::ZoneGuard::new($name, line!());
++    };
++}
++
++#[cfg(not(feature = "tracy"))]
++macro_rules! zone {
++    ($name:expr) => {
++        let _prof_zone = $crate::prof::ZoneGuard;
++    };
++}
++
++pub(crate) use zone;
++
++#[cfg(feature = "tracy")]
++macro_rules! frame_mark {
++    () => {
++        $crate::prof::client().frame_mark()
++    };
++}
++
++#[cfg(not(feature = "tracy"))]
++macro_rules! frame_mark {
++    () => {};
++}
++
++pub(crate) use frame_mark;
+diff --git a/crates/pluto-gpu/src/queue.rs b/crates/pluto-gpu/src/queue.rs
+index 20a66ff..5bc5bcd 100644
+--- a/crates/pluto-gpu/src/queue.rs
++++ b/crates/pluto-gpu/src/queue.rs
+@@ -594,6 +594,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+     if lists.is_null() {
+         return;
+     }
++    crate::prof::zone!("queue_submit");
+     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+     #[cfg(all(windows, feature = "diagnostics"))]
+     crate::timeline::title_thread();
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index b10a708..f291b31 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -4274,6 +4274,7 @@ impl Shadow {
+     /// Brings `len` bytes at `address` up to date when `list` is submitted,
+     /// and keeps the copy alive until the list is reset.
+     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
++        crate::prof::zone!("shadow_refresh");
+         let len = len.min(self.start + self.len - address);
+         list.defer_refresh(self, address as usize, len as usize);
+     }
+diff --git a/crates/pluto-gpu/src/texture.rs b/crates/pluto-gpu/src/texture.rs
+index b3264d3..82033fe 100644
+--- a/crates/pluto-gpu/src/texture.rs
++++ b/crates/pluto-gpu/src/texture.rs
+@@ -756,6 +756,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
+ /// submission if the memory changed. Leaves the texture in the copy
+ /// destination state.
+ pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
++    crate::prof::zone!("texture_upload");
+     upload_from(list, resource, 0);
+ }
+ 
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+index 4fb06bb..374f1c0 100644
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -528,6 +528,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
+ /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
+ /// left to `writes`.
+ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
++    crate::prof::zone!("write_watch_ask");
+     if kept() {
+         return;
+     }

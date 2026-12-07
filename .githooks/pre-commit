@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enforces the asset policy on every commit.
+root=$(cd "$(dirname "$0")/.." && pwd)
+exec python3 "$root/.githooks/asset-policy.py"

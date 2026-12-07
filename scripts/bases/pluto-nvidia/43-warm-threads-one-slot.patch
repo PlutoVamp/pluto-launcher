@@ -1,0 +1,383 @@
+--- a/apps/pluto/src/warm.rs
++++ b/apps/pluto/src/warm.rs
+@@ -32,13 +32,31 @@
+ /// its Vulkan device (avoiding a spill into `pluto2.bin`).
+ const CHILD_SETTLE: Duration = Duration::from_millis(500);
+ 
++/// Threads that make pipelines inside each `--these` process
++/// (`PLUTO_WARM_THREADS`, 1 to 16; default 1: one at a time, as before).
++/// NVIDIA's on-disk cache gives each process that holds a device a file
++/// (`<app><N>.bin`) of its own and a run reads the one it gets (slot 1),
++/// so `--jobs 1` keeps every pipeline where the run looks; threads make
++/// them in parallel on that one process's device (the run's own workers do
++/// the same), instead of in several processes that land in other files.
++fn warm_threads() -> usize {
++    std::env::var("PLUTO_WARM_THREADS")
++        .ok()
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .unwrap_or(1)
++        .clamp(1, 16)
++}
++
+ fn folder() -> Result<PathBuf> {
+     let cfg = pluto_core::Config::load()?;
+     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+ }
+ 
+-/// Picks up to `count` evenly spaced "done" pipelines (preferring those in
+-/// `early`, which earlier runs drew with) to probe the driver's cache.
++/// Picks up to `count` evenly spaced "done" pipelines to probe the driver's
++/// cache, those NOT in `early` first: a run makes the early ones itself at
++/// every start (in the cache file it reads), so they are found even when what
++/// `warm` made went to a file no run reads or was lost; only the others tell.
++/// Early ones fill up when there are too few others.
+ fn pick_canary(
+     keys: &[String],
+     done: &HashSet<&str>,
+@@ -58,9 +76,9 @@
+     if candidates.is_empty() {
+         return Vec::new();
+     }
+-    candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+-    let early_count = candidates.iter().take_while(|&&n| early.contains(keys[n].as_str())).count();
+-    let pool = if early_count >= count { early_count } else { candidates.len() };
++    candidates.sort_by_key(|&n| (early.contains(keys[n].as_str()), &keys[n]));
++    let others = candidates.iter().take_while(|&&n| !early.contains(keys[n].as_str())).count();
++    let pool = if others >= count { others } else { candidates.len() };
+     if pool <= count {
+         candidates.truncate(pool);
+         return candidates;
+@@ -68,6 +86,19 @@
+     (0..count).map(|i| candidates[i * pool / count]).collect()
+ }
+ 
++/// Times `sample` in one process: the times of those that have a host
++/// pipeline.
++fn probe(sample: &[usize]) -> Vec<f64> {
++    let mut times = Vec::with_capacity(sample.len());
++    // One at a time: parallel compiles would slow each and trip it.
++    let _ = child(sample, 1, |_n, ms, there| {
++        if there {
++            times.push(ms);
++        }
++    });
++    times
++}
++
+ /// Evaluates canary timings: `(slow_count, median_ms, tripped)`. Trips when
+ /// at least half of valid probes take `>= threshold_ms`.
+ fn canary_verdict(times_ms: &[f64], threshold_ms: f64) -> (usize, f64, bool) {
+@@ -138,7 +169,10 @@
+     {
+         return Ok(fp);
+     }
+-    Ok(known::fingerprint())
++    // Not `known::fingerprint()` here: it opens the device in this process,
++    // which then holds it for the whole warm, and every child's pipelines go
++    // to a cache file of the driver's that no run reads (and are noted done).
++    anyhow::bail!("warm: the fingerprint child failed ({}); nothing made", out.status)
+ }
+ 
+ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+@@ -155,6 +189,8 @@
+     }
+     let began = Instant::now();
+     pluto_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
++    desktop_first();
++    let slots_before = slot_sizes();
+     let fingerprint = probe_fingerprint()?;
+     let done_file = dir.join("warm-done.txt");
+     let bad_file = dir.join("warm-bad.txt");
+@@ -184,15 +220,27 @@
+         .filter(|v| v.is_finite() && *v > 0.0)
+         .unwrap_or(CANARY_MS_DEFAULT);
+     if !again && !done.is_empty() && canary_n > 0 {
+-        let sample = pick_canary(&keys, &done, &bad, &early, canary_n);
+-        if !sample.is_empty() {
+-            let mut times = Vec::with_capacity(sample.len());
+-            let _ = child(&sample, |_n, ms, there| {
+-                if there {
+-                    times.push(ms);
+-                }
++        // Two samples, apart: the second (another process, after a pause)
++        // confirms a miss before every pipeline is made again: a process that
++        // started while the one before still held the cache's file was given
++        // another, empty one. (Not the same sample again: the first probe
++        // made those, so they would be found.)
++        let both = pick_canary(&keys, &done, &bad, &early, canary_n * 2);
++        let (first, second): (Vec<usize>, Vec<usize>) =
++            both.iter().enumerate().fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &n)| {
++                if i % 2 == 0 { a.push(n) } else { b.push(n) }
++                (a, b)
+             });
+-            let (slow, med, tripped) = canary_verdict(&times, canary_ms);
++        if !first.is_empty() {
++            let mut times = probe(&first);
++            let (_, med, mut tripped) = canary_verdict(&times, canary_ms);
++            if tripped && !second.is_empty() {
++                println!("warm canary: first sample missed (median {med:.1} ms); checking a second one");
++                std::thread::sleep(Duration::from_secs(3));
++                times = probe(&second);
++                tripped = canary_verdict(&times, canary_ms).2;
++            }
++            let (slow, med, _) = canary_verdict(&times, canary_ms);
+             if tripped {
+                 println!(
+                     "warm canary: {} checked, {slow} slow (>={canary_ms:.0} ms), median {med:.1} ms; driver cache missed, dropping {fingerprint} from warm-done.txt",
+@@ -219,14 +267,16 @@
+     all.truncate(limit.unwrap_or(usize::MAX));
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
++    let threads = warm_threads();
+     println!(
+-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
++        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes, {threads} threads each",
+         keys.len(),
+         done.len(),
+         bad.len(),
+         all.len()
+     );
+-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
++    // As many per thread as one process made before (fewer process starts).
++    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE * threads).collect();
+     let next = AtomicUsize::new(0);
+     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+@@ -237,9 +287,10 @@
+         for _ in 0..jobs.min(chunks.len()) {
+             s.spawn(|| {
+                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+-                    let mut rest = chunk;
++                    let mut rest: Vec<usize> = chunk.to_vec();
++                    let mut threads = threads;
+                     while !rest.is_empty() {
+-                        let (made, ended) = child(rest, |n, ms, there| {
++                        let (made, ended) = child(&rest, threads, |n, ms, there| {
+                             if ms >= SLOW_MS {
+                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                             }
+@@ -253,17 +304,22 @@
+                             drop(state);
+                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                         });
+-                        rest = &rest[made.min(rest.len())..];
+-                        match (ended, rest.split_first()) {
+-                            (Some(why), Some((&n, after))) => {
+-                                // The one it was at.
+-                                println!("pipeline {n} {}: {why}", keys[n]);
+-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+-                                lock(&state).2 += 1;
+-                                rest = after;
+-                            }
+-                            _ => break,
++                        let Some(why) = ended else { break };
++                        // Those it made are done, in whatever order its
++                        // threads finished them.
++                        rest.retain(|n| !made.contains(n));
++                        if threads > 1 {
++                            // Which one ended it is not known with several
++                            // at once: the rest again, one at a time.
++                            threads = 1;
++                            continue;
+                         }
++                        let Some((&n, after)) = rest.split_first() else { break };
++                        // The one it was at.
++                        println!("pipeline {n} {}: {why}", keys[n]);
++                        let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
++                        lock(&state).2 += 1;
++                        rest = after.to_vec();
+                     }
+                 }
+             });
+@@ -282,33 +338,108 @@
+         times.last().copied().unwrap_or(0.0),
+         times.iter().sum::<f64>() / 1e3
+     );
++    // Where the driver put them: a run reads `<app>1` (see `desktop_first`).
++    let grew: Vec<(u32, u64)> = slot_sizes()
++        .into_iter()
++        .filter_map(|(n, now)| {
++            let was = slots_before.iter().find(|&&(m, _)| m == n).map_or(0, |&(_, b)| b);
++            (now > was + (1 << 20)).then(|| (n, now - was))
++        })
++        .collect();
++    if !grew.is_empty() {
++        let list: Vec<String> = grew.iter().map(|(n, b)| format!("{n}: +{} MB", b >> 20)).collect();
++        println!("warm slots: the driver's cache files grew: {}", list.join(", "));
++        if grew.iter().any(|&(n, _)| n != 1) {
++            println!(
++                "warm slots: some went to a file other than 1, which the game does not read (another Wine program \
++                 held it?); those are made again by the game or with --again"
++            );
++        }
++    }
+     Ok(())
+ }
+ 
++/// NVIDIA's on-disk cache gives each process that makes a device the first of
++/// `<app>0`, `<app>1`, ... (`.bin`/`.toc`) no other process holds, and that
++/// process reads only that file. Wine's desktop process (explorer.exe) makes
++/// a context of its own (no pipelines) and holds `<app>0` once it is up, so
++/// the title gets `<app>1`. Whoever is first wins: measured (2026-11-28,
++/// temporary cache), a `--these` process alone with explorer up got file 1,
++/// and the same 40 pipelines again took 0.4 ms each (median) against 17.8
++/// cold; two processes that made their device before explorer held 0 got 0,
++/// and found nothing of what 1 and 2 held (median 17-21 ms, as cold). So the
++/// desktop is started here, before any child makes a device (this process
++/// makes none), and given a moment to take its file.
++fn desktop_first() {
++    #[link(name = "user32")]
++    unsafe extern "system" {
++        fn GetDesktopWindow() -> *mut std::ffi::c_void;
++    }
++    // SAFETY: no arguments; under Wine it starts the desktop process if none runs.
++    let _ = unsafe { GetDesktopWindow() };
++    std::thread::sleep(Duration::from_millis(1500));
++}
++
++/// The sizes of the driver cache's files for this app, by number (`<app><N>.bin`,
++/// summed over the driver's subfolders), in the folder run.sh names (a Unix path,
++/// so through Wine's Z: drive). Empty where it is not set.
++fn slot_sizes() -> Vec<(u32, u64)> {
++    let (Ok(path), Ok(app)) =
++        (std::env::var("__GL_SHADER_DISK_CACHE_PATH"), std::env::var("__GL_SHADER_DISK_CACHE_APP_NAME"))
++    else {
++        return Vec::new();
++    };
++    let root = PathBuf::from(format!("Z:{}", path.replace('/', "\\"))).join("GLCache");
++    let mut sizes: Vec<(u32, u64)> = Vec::new();
++    let dirs = |p: &Path| -> Vec<PathBuf> {
++        std::fs::read_dir(p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
++    };
++    for app_dir in dirs(&root) {
++        for driver_dir in dirs(&app_dir) {
++            for entry in std::fs::read_dir(&driver_dir).into_iter().flatten().flatten() {
++                let name = entry.file_name().to_string_lossy().into_owned();
++                let Some(n) = name.strip_prefix(app.as_str()).and_then(|r| r.strip_suffix(".bin")).and_then(|r| r.parse().ok())
++                else {
++                    continue;
++                };
++                let len = entry.metadata().map_or(0, |m| m.len());
++                match sizes.iter_mut().find(|(m, _)| *m == n) {
++                    Some((_, total)) => *total += len,
++                    None => sizes.push((n, len)),
++                }
++            }
++        }
++    }
++    sizes
++}
++
+ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+     m.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-/// Has a process make `these`; how many it made, and how it ended if not well.
+-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
++/// Has a process make `these` on `threads` threads; which it made, and how it
++/// ended if not well (all of them count as made when it ended well).
++fn child(these: &[usize], threads: usize, mut each: impl FnMut(usize, f64, bool)) -> (HashSet<usize>, Option<String>) {
+     let list: Vec<String> = these.iter().map(usize::to_string).collect();
+     let spawned = std::env::current_exe().and_then(|exe| {
+         use std::os::windows::process::CommandExt;
+         const IDLE_PRIORITY_CLASS: u32 = 0x40;
+         Command::new(exe)
+             .args(["warm", "--these", &list.join(",")])
++            .env("PLUTO_WARM_THREADS", threads.to_string())
+             .stdin(Stdio::null())
+             .stdout(Stdio::piped())
+             .stderr(Stdio::null())
+             .creation_flags(IDLE_PRIORITY_CLASS)
+             .spawn()
+     });
+-    let Ok(mut process) = spawned else { return (these.len(), None) };
+-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
++    let all = || these.iter().copied().collect::<HashSet<usize>>();
++    let Ok(mut process) = spawned else { return (all(), None) };
++    let Some(out) = process.stdout.take() else { return (all(), None) };
+     let process = Mutex::new(process);
+     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+     let hung = AtomicBool::new(false);
+-    let mut made = 0;
++    let mut made = HashSet::new();
+     std::thread::scope(|s| {
+         s.spawn(|| {
+             while !over.load(Ordering::Relaxed) {
+@@ -327,7 +458,7 @@
+                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+             {
+-                made += 1;
++                made.insert(n);
+                 each(n, ms, there == "1");
+             }
+         }
+@@ -337,7 +468,7 @@
+     std::thread::sleep(CHILD_SETTLE);
+     let well = status.as_ref().is_ok_and(|s| s.success());
+     if well {
+-        return (these.len(), None);
++        return (all(), None);
+     }
+     let why = if hung.load(Ordering::Relaxed) {
+         format!("hung for {} s", LONGEST.as_secs())
+@@ -352,8 +483,9 @@
+     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+     let cfg = pluto_core::Config::load()?;
+     pluto_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+-    let mut out = std::io::stdout();
+-    known::make(dir, &these, |n, came| {
++    let out = Mutex::new(std::io::stdout());
++    let tell = |n: usize, came: Option<(f64, bool)>| {
++        let mut out = lock(&out);
+         let told = match came {
+             None => writeln!(out, "at {n}"),
+             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+@@ -362,9 +494,23 @@
+             // Whoever asked is gone.
+             std::process::exit(1);
+         }
+-    });
++    };
++    let threads = warm_threads().min(these.len()).max(1);
++    if threads == 1 {
++        known::make(dir, &these, tell);
++    } else {
++        // Interleaved, so that each thread has early and late ones alike;
++        // one device, so one file of the driver's cache (see `warm_threads`).
++        let parts: Vec<Vec<usize>> =
++            (0..threads).map(|t| these.iter().copied().skip(t).step_by(threads).collect()).collect();
++        std::thread::scope(|s| {
++            for part in &parts {
++                s.spawn(|| known::make(dir, part, tell));
++            }
++        });
++    }
+     // Without what a run's end does (nothing to save, the host's threads).
+-    let _ = out.flush();
++    let _ = lock(&out).flush();
+     std::process::exit(0)
+ }
+ 
+@@ -389,15 +535,17 @@
+     }
+ 
+     #[test]
+-    fn pick_canary_prefers_early_and_skips_bad() {
++    fn pick_canary_prefers_warm_made_and_skips_bad() {
+         let keys: Vec<String> = (0..10).map(|i| format!("{i:032x}")).collect();
+         let done: HashSet<&str> = keys.iter().map(String::as_str).collect();
+-        let bad: HashSet<&str> = [keys[1].as_str()].into_iter().collect();
++        let bad: HashSet<&str> = [keys[1].as_str(), keys[5].as_str()].into_iter().collect();
+         let early: HashSet<&str> = [keys[0].as_str(), keys[1].as_str(), keys[2].as_str(), keys[3].as_str()]
+             .into_iter()
+             .collect();
+-        let sample = pick_canary(&keys, &done, &bad, &early, 3);
+-        assert_eq!(sample, vec![0, 2, 3]);
++        // Others: 4, 6, 7, 8, 9 (5 is bad); three evenly spaced.
++        assert_eq!(pick_canary(&keys, &done, &bad, &early, 3), vec![4, 6, 8]);
++        // Too few others: early ones fill up (1 is bad).
++        assert_eq!(pick_canary(&keys, &done, &bad, &early, 8), vec![4, 6, 7, 8, 9, 0, 2, 3]);
+         assert!(pick_canary(&keys, &done, &bad, &early, 0).is_empty());
+     }
+ 

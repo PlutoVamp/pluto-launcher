@@ -1,0 +1,30 @@
+== performance (66 frame reports over 332 s)
+  fps                   25.4 median, 23.3 low (p10), 18.5 worst 5 s
+  ms/frame              39.3   30 fps = 33.3
+  preparing (CPU)       24.6 ms
+    copies              13.5 ms, 38 MB
+    textures            1.6 ms, 23 MB
+  on the GPU            2.3 ms
+  copying back          6.2 ms, 11 MB
+  card queue busy       97 % of the time something of ours queued   submitting thread waited 2.5 ms/frame for the card
+== shaders and pipelines
+  shader cache          4751 from the cache, 0 translated this run   0 translated while measured
+  host pipelines        2299 made, 2226 loaded from the cache, 4532 started early
+  being made            0 median, 0 most   pipelines compiling; their draws wait
+  first binds           510 while measured   pipelines met for the first time
+  draws dropped         818/frame without a host pipeline, 801 left out on purpose (ray tracing)
+  untranslatable        7 shaders: 18d957e62926ed3e, 407eca669212d400, 57f1b81de55c2842, 5e3dd99e0f067aee, 6871d6e4b3ac9a10, 6b82bc7d22016cb5, ae0deeafe219c15c   wave64 programs, no wave32 lowering
+  unmade pipelines      method 0x1c8: 16384 calls, method 0x218: 2048 calls   the title goes without them
+  title's own fallbacks 29 FSR passes the title builds again (its prebuilt ones are refused)
+== queues
+  textures waiting      4252 median, 6713 most   not on the card yet: grey, old or black stand-ins
+  upload queue          63 due, oldest 6919 frames, 313 at most waiting for memory
+  texture room          no room 37 of 65 looks   last: 6644 MB in use + 0 MB kept for targets against 6422 MB
+  submission queue      5.6 in line median, 47 most
+== ray tracing (title memory by address)
+  structure memory      5 pages (0 MB), 4 copies
+  dispatches            16/frame read by address, 0/frame build structures
+  pages missing         0/frame had no copy, 0/frame turned down   read as zeros: wrong or black ray-traced light
+== warnings while measured
+    107  WARN pluto_gpu::draw: a texture picked by index changed after its upload with nothing to tell of it: uploaded 
+      1  WARN pluto_gpu::descriptor::host: unordered buffer view not on an element of its host copy offset=N element=N

@@ -1,0 +1,292 @@
+diff --git a/crates/pluto-gpu/src/memory.rs b/crates/pluto-gpu/src/memory.rs
+index ec769f9..afaa548 100644
+--- a/crates/pluto-gpu/src/memory.rs
++++ b/crates/pluto-gpu/src/memory.rs
+@@ -251,6 +251,28 @@ enum Named {
+     Upload,
+ }
+ 
++/// What of its own inputs the structure builder named a page as, before
++/// anything was asked of it ([`Memory::input`], [`fault_kinds_on`]):
++/// a read root view ([`Input::Read`]), an address-like root constant
++/// ([`Input::Constant`]), or a word of its upload memory inside one of
++/// the title's windows ([`Input::Upload`]) — the pages a report then
++/// measures the pages its faults buffer notes turned down against,
++/// each class apart from patch 6's written destinations and 256-aligned
++/// instance addresses.
++#[derive(Clone, Copy)]
++enum Input {
++    /// A root view the dispatch reads and does not write: the page it
++    /// lies on.
++    Read,
++    /// A root constant the dispatch's arguments hold a title address in,
++    /// as `ready` classifies them: the page that address lies on.
++    Constant,
++    /// A word of the dispatch's upload memory inside one of the title's
++    /// windows, any alignment — geometry it was handed, perhaps — the
++    /// page the word names.
++    Upload,
++}
++
+ struct Memory {
+     /// The CPU's entries (number, offset), and the copy shaders read.
+     directory: (*mut u32, Arc<Shadow>),
+@@ -324,6 +346,25 @@ struct Memory {
+     /// Pages a structure build named by an instance address in upload
+     /// memory, since the last report, at most [`KEPT`] of them.
+     named_upload: std::collections::HashSet<u64>,
++    /// Pages the builder's read root views name ([`Input::Read`]), since
++    /// the last report, at most [`KEPT`] of them; the rest are only
++    /// counted ([`Memory::input`]). Sorted: the builder-inputs line of a
++    /// report asks for the nearest page of a class at or below one.
++    inputs_read: std::collections::BTreeSet<u64>,
++    /// Pages the builder's address-like root constants name
++    /// ([`Input::Constant`]), since the last report, at most [`KEPT`] of
++    /// them.
++    inputs_constant: std::collections::BTreeSet<u64>,
++    /// Pages words of the builder's upload memory inside one of the
++    /// title's windows name ([`Input::Upload`]), since the last report,
++    /// at most [`KEPT`] of them.
++    inputs_upload: std::collections::BTreeSet<u64>,
++    /// Pages `possible` turned down this window that the builder's
++    /// faults buffer noted ([`fault_kinds_on`]): what the builder-inputs
++    /// line of a report measures the classes against — the note is
++    /// consumed as the page is turned down, so the pages are kept here,
++    /// at most [`KEPT`] of them.
++    builder_turned: std::collections::HashSet<u64>,
+     /// The pages this window's OS sample asked about, in the order they
+     /// came (at most [`OS_ASKS`]: the sample [`possible`] already
+     /// takes, not a second one). The decode-shape line of a report
+@@ -399,6 +440,11 @@ struct Stats {
+     /// address: the two sets together name the sum of their lengths
+     /// less this.
+     named_both: u64,
++    /// Pages the builder named past the [`KEPT`] places of one of its
++    /// input sets ([`Input`]), and pages its faults buffer noted turned
++    /// down past the [`KEPT`] places of the builder set: the last count
++    /// of the builder-inputs line.
++    inputs_unkept: u64,
+     /// Pages accepted card-only ([`serve_reserved_on`]) since the last
+     /// report, and those the caps turned away instead: the frame's
+     /// [`CARD_FRAME`] first, the run's [`CARD_ALL`].
+@@ -497,6 +543,10 @@ impl Memory {
+             card_new_frame: 0,
+             named_written: Default::default(),
+             named_upload: Default::default(),
++            inputs_read: Default::default(),
++            inputs_constant: Default::default(),
++            inputs_upload: Default::default(),
++            builder_turned: Default::default(),
+             sampled: Vec::new(),
+             slot_counts: vec![0; SLOTS],
+             stats: Stats::default(),
+@@ -592,6 +642,17 @@ impl Memory {
+                         if mask.count_ones() >= 2 {
+                             self.stats.kind_overlap += 1;
+                         }
++                        // The pages the builder's own faults buffer noted
++                        // ([`fault_kinds_on`]), kept per page for the
++                        // builder-inputs line of a report: the tally above
++                        // only counts, and the note is consumed here.
++                        if mask & 1 != 0 && !self.builder_turned.contains(&page) {
++                            if self.builder_turned.len() < KEPT {
++                                self.builder_turned.insert(page);
++                            } else {
++                                self.stats.inputs_unkept += 1;
++                            }
++                        }
+                     }
+                     None => self.stats.turned_outside += 1,
+                 }
+@@ -756,6 +817,29 @@ impl Memory {
+         set.insert(page);
+     }
+ 
++    /// The structure builder named `page` as one of its inputs (`kind`),
++    /// before anything was asked of it ([`fault_kinds_on`], the switch
++    /// off: never called): kept at most [`KEPT`] places of the set of
++    /// that class, like the turned-down ledger; past that only counted.
++    /// A page already kept is skipped — the title hands the builder the
++    /// same pages list after list. Nothing is served, refused or mapped
++    /// on it.
++    fn input(&mut self, kind: Input, page: u64) {
++        let set = match kind {
++            Input::Read => &mut self.inputs_read,
++            Input::Constant => &mut self.inputs_constant,
++            Input::Upload => &mut self.inputs_upload,
++        };
++        if set.contains(&page) {
++            return;
++        }
++        if set.len() >= KEPT {
++            self.stats.inputs_unkept += 1;
++            return;
++        }
++        set.insert(page);
++    }
++
+     /// Gives a copy a number, if one is left.
+     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
+         let key = Arc::as_ptr(&shadow) as usize;
+@@ -1274,11 +1358,20 @@ impl Memory {
+ 
+     /// The structures named in a list's upload memory around `address`
+     /// (instances of a top-level build: a structure's address is their last
+-    /// 8 bytes): the first page of each.
+-    fn named_in_upload(&mut self, address: u64) {
++    /// 8 bytes): the first page of each. `inputs`: the same block is the
++    /// builder dispatch's own upload memory ([`fault_kinds_on`], the
++    /// switch off: no second look at its words), and every word of it
++    /// inside one of the title's windows names a page — at any alignment,
++    /// where the 256-aligned instance scan above cannot see a vertex or an
++    /// index — one shared pass, the block not scanned twice.
++    fn named_in_upload(&mut self, address: u64, inputs: bool) {
+         let Some((from, len)) = crate::upload::block(address as usize) else {
+             return;
+         };
++        // The title's windows for those words ([`pager_windows`]; none
++        // while it has not found them, so no word is taken for an
++        // address).
++        let windows = if inputs { pager_windows() } else { None };
+         // SAFETY: the block is handed out and stays mapped; the title wrote
+         // it before it recorded the dispatch.
+         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+@@ -1294,6 +1387,13 @@ impl Memory {
+                     self.bring(page, page + 1);
+                 }
+             }
++            // A word of the block the title's windows hold, any alignment:
++            // geometry the builder was handed, perhaps. The page it names,
++            // recorded before anything is asked of it ([`Memory::input`];
++            // nothing is served on it).
++            if windows.is_some_and(|w| w.gpu_has(word as usize) || w.cpu_has(word as usize)) {
++                self.input(Input::Upload, page);
++            }
+         }
+     }
+ 
+@@ -1480,6 +1580,64 @@ impl Memory {
+             served_card_only,
+             turned_by_kind
+         );
++        // The builder's own inputs against the pages its faults buffer
++        // noted turned down ([`fault_kinds_on`]), one line after the
++        // memory one, only with the switch on: of those pages, per
++        // class, the share whose nearest named page at or below is the
++        // page itself, within 16 pages (1 MiB) and within 256 (16 MiB),
++        // and the share no class names within 256. Only pages at or
++        // below are asked of: a class names what the builder was handed,
++        // and the turned-down pages come asking after it.
++        if fault_kinds_on() {
++            let mut read = [0u64; 3];
++            let mut constant = [0u64; 3];
++            let mut upload = [0u64; 3];
++            let mut none = 0u64;
++            for &page in &self.builder_turned {
++                let mut any = false;
++                for (set, hits) in [
++                    (&self.inputs_read, &mut read),
++                    (&self.inputs_constant, &mut constant),
++                    (&self.inputs_upload, &mut upload),
++                ] {
++                    // The nearest page of the class at or below: `p` is
++                    // at or below, so the distance cannot go under 0.
++                    if let Some(&p) = set.range(..=page).next_back() {
++                        any |= page - p <= 256;
++                        hits[0] += u64::from(page - p == 0);
++                        hits[1] += u64::from(page - p <= 16);
++                        hits[2] += u64::from(page - p <= 256);
++                    }
++                }
++                none += u64::from(!any);
++            }
++            let pages = self.builder_turned.len() as u64;
++            let share = |n: u64| 100.0 * n as f64 / pages.max(1) as f64;
++            tracing::info!(
++                "builder inputs: read views {:.0}/{:.0}/{:.0} %, constants {:.0}/{:.0}/{:.0} %, \
++                 upload words {:.0}/{:.0}/{:.0} % (same page / 1 MiB / 16 MiB), {:.0} % near none; \
++                 {} builder pages turned down, {} R, {} C, {} U pages named, {} not kept",
++                share(read[0]),
++                share(read[1]),
++                share(read[2]),
++                share(constant[0]),
++                share(constant[1]),
++                share(constant[2]),
++                share(upload[0]),
++                share(upload[1]),
++                share(upload[2]),
++                share(none),
++                pages,
++                self.inputs_read.len(),
++                self.inputs_constant.len(),
++                self.inputs_upload.len(),
++                s.inputs_unkept
++            );
++            self.inputs_read.clear();
++            self.inputs_constant.clear();
++            self.inputs_upload.clear();
++            self.builder_turned.clear();
++        }
+         // The decode shape of the pages the sample asked about: a wrong
+         // decode of a good address (a node pointer read with the wrong
+         // base, scale or packing) would put a turned-down page at the
+@@ -1911,6 +2069,14 @@ pub(crate) fn ready(
+         (Use::Reads, _, true) => 2,
+         (Use::Reads, _, false) => 3,
+     };
++    // The builder's own inputs, recorded before anything is asked of them
++    // ([`fault_kinds_on`]; the switch off: none of it, and the builder
++    // flag alone says whose inputs they are): what a dispatch of the
++    // builder was handed to read — its read root views, its
++    // address-like root constants, words of its upload memory inside
++    // one of the title's windows — for the builder-inputs line of a
++    // report.
++    let inputs = fault_kinds_on() && builder;
+     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+     if guard.is_none() {
+         *guard = Memory::new();
+@@ -1953,12 +2119,23 @@ pub(crate) fn ready(
+         {
+             let at = u64::from(c) | u64::from(high) << 32;
+             if named(1, at) {
++                // An address-like root constant, the page it names
++                // recorded before anything is asked of it
++                // ([`Input::Constant`]; nothing is served on it).
++                if inputs {
++                    m.input(Input::Constant, at / PAGE);
++                }
+                 m.ready(at, 1);
+             }
+         }
+         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
+             let at = u64::from(c) << 8;
+             if named(1, at) {
++                // (As above: this constant holds the address in
++                // 256-byte units, the builder's form alone.)
++                if inputs {
++                    m.input(Input::Constant, at / PAGE);
++                }
+                 m.ready(at, 1);
+             }
+         }
+@@ -2028,11 +2205,19 @@ pub(crate) fn ready(
+         if packed || !named(2, at) {
+             continue;
+         }
++        // A root view the dispatch reads and does not write, the page it
++        // names recorded before anything is asked of it
++        // ([`Input::Read`]; nothing is served on it): what it writes is
++        // named by the make-ready above, and a build reads what it is
++        // handed as well.
++        if inputs && !written.contains(&at) {
++            m.input(Input::Read, at / PAGE);
++        }
+         let before = held(m);
+         match crate::shadow::in_buffer(at, 1) {
+             Some(_) => {
+                 m.ready(at, 1);
+-                m.named_in_upload(at);
++                m.named_in_upload(at, inputs);
+                 came[3] += held(m).saturating_sub(before);
+             }
+             None => {

@@ -1,0 +1,33 @@
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index 67cf31a..91c529a 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -241,6 +241,13 @@ pub(crate) struct HostHeap {
+ /// ([`spans_quick`]), writes that took its lock.
+ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
++/// Whether placed views at address 0 (placeholders) are noted in the spans
++/// as before (`PLUTO_SPANS_ZERO=1`; off by default: they are left out).
++fn spans_zero() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_SPANS_ZERO").is_some_and(|v| v == "1"))
++}
++
+ /// Whether a slot's write of no placed texture view leaves `placed` alone
+ /// when the slot is not in it ([`HostHeap::spanned`]; `PLUTO_SPANS_QUICK=1`;
+ /// off by default: its lock is taken for every write, as before).
+@@ -3341,6 +3348,14 @@ impl HostHeap {
+             }
+             _ => None,
+         };
++        // A placed view at address 0 is a placeholder the title writes
++        // before the real one (runs 2026-11-27: all 48 logged "makes older
++        // views of other memory stale" were start=0x0 against stale_start=0x0,
++        // in every bench log): it holds no texture, so it is kept out of the
++        // spans, where under `Rule::Start` each one made the one before it
++        // stale and null (RAZDA4A-XEN f8bbae3, `Spans::note`).
++        // `PLUTO_SPANS_ZERO=1`: noted as before.
++        let placed_view = placed_view.filter(|&(_, at, _, _)| at != 0 || spans_zero());
+         // (Under the slot's lock, as every write of it: whether it is in
+         // `spanned` changes only here.)
+         let in_spans = |index: u32| {

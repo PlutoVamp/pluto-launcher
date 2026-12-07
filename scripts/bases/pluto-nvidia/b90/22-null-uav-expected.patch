@@ -1,0 +1,210 @@
+--- a/crates/pluto-gpu/src/nullkind.rs
++++ b/crates/pluto-gpu/src/nullkind.rs
+@@ -21,6 +21,82 @@
+     expected_raw != written_raw
+ }
+ 
++/// The written null kind of each (heap id, slot), for the diagnostics check
++/// that compares it with the kind the shader's used-resource entry expects.
++pub(crate) struct SlotKinds(std::collections::HashMap<(u64, u32), bool>);
++
++impl SlotKinds {
++    pub(crate) fn new() -> Self {
++        Self(std::collections::HashMap::new())
++    }
++
++    pub(crate) fn note(&mut self, heap: u64, index: u32, raw: bool) {
++        self.0.insert((heap, index), raw);
++    }
++
++    pub(crate) fn clear(&mut self, heap: u64, index: u32) {
++        self.0.remove(&(heap, index));
++    }
++
++    pub(crate) fn written(&self, heap: u64, index: u32) -> Option<bool> {
++        self.0.get(&(heap, index)).copied()
++    }
++}
++
++/// `PLUTO_NULL_UAV_CHECK=1`: the live map and its counters, diagnostics only.
++#[cfg(feature = "diagnostics")]
++mod live {
++    use super::{SlotKinds, kind_mismatch};
++    use std::sync::Mutex;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    static KINDS: Mutex<Option<SlotKinds>> = Mutex::new(None);
++    static CHECKED: AtomicU64 = AtomicU64::new(0);
++    static MISMATCHES: AtomicU64 = AtomicU64::new(0);
++
++    fn with<R>(f: impl FnOnce(&mut SlotKinds) -> R) -> R {
++        let mut guard = KINDS.lock().unwrap_or_else(|e| e.into_inner());
++        f(guard.get_or_insert_with(SlotKinds::new))
++    }
++
++    pub(crate) fn note(heap: u64, index: u32, raw: bool) {
++        with(|k| k.note(heap, index, raw));
++    }
++
++    pub(crate) fn clear(heap: u64, index: u32) {
++        with(|k| k.clear(heap, index));
++    }
++
++    /// Called at draw bind time with the shader's expected kind (`stride > 0`
++    /// is a structured buffer, which translated shaders read raw).
++    pub(crate) fn check(heap: u64, index: u32, expected_raw: bool) {
++        let Some(written) = with(|k| k.written(heap, index)) else {
++            return;
++        };
++        let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
++        if kind_mismatch(expected_raw, written) {
++            let times = MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
++            if times <= 8 || times.is_power_of_two() {
++                tracing::warn!(
++                    expected_raw,
++                    written_raw = written,
++                    heap,
++                    index,
++                    times,
++                    "null UAV kind: the shader's expected kind and the null's differ"
++                );
++            }
++        }
++        if checked <= 4 || checked.is_power_of_two() {
++            let mismatches = MISMATCHES.load(Ordering::Relaxed);
++            tracing::info!(checked, mismatches, "null UAV kind check");
++        }
++    }
++}
++
++#[cfg(feature = "diagnostics")]
++pub(crate) use live::{check as check_null, clear as clear_null, note as note_null};
++
+ #[cfg(test)]
+ mod tests {
+     use super::raw_uav_null;
+@@ -42,4 +118,17 @@
+         assert!(!kind_mismatch(true, true));
+         assert!(!kind_mismatch(false, false));
+     }
++
++    #[test]
++    fn slot_kinds_follow_make_and_clear() {
++        use super::SlotKinds;
++        let mut kinds = SlotKinds::new();
++        kinds.note(7, 3, true);
++        kinds.note(7, 4, false);
++        assert_eq!(kinds.written(7, 3), Some(true));
++        assert_eq!(kinds.written(7, 4), Some(false));
++        assert_eq!(kinds.written(8, 3), None, "another heap");
++        kinds.clear(7, 3);
++        assert_eq!(kinds.written(7, 3), None);
++    }
+ }
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -3807,7 +3807,11 @@
+             return;
+         }
+         match view_at(key as u32, (key >> 32) as u32) {
+-            Some(view) => null_for(&view, self.at(index)),
++            Some(view) => {
++                let _written = null_for(&view, self.at(index));
++                #[cfg(feature = "diagnostics")]
++                crate::nullkind::note_null(self.id(), index, _written);
++            }
+             None => null_view(self.at(index)),
+         }
+         self.put(index);
+@@ -4257,7 +4261,12 @@
+     fn make_at_inner(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+         let kept = make_twinned(view, self.at(index), self.twin(index));
+         if kept.is_none() {
+-            null_for(view, self.at(index));
++            let _written = null_for(view, self.at(index));
++            #[cfg(feature = "diagnostics")]
++            crate::nullkind::note_null(self.id(), index, _written);
++        } else {
++            #[cfg(feature = "diagnostics")]
++            crate::nullkind::clear_null(self.id(), index);
+         }
+         self.put(index);
+         self.twin_made(index, kept.is_some() && twinned(view));
+@@ -6460,8 +6469,8 @@
+ /// A null view of the kind `view` is, for a slot whose view the host
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+ /// view. Writes to it are dropped, reads give zeros.
+-fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+-    let Some(host) = host() else { return };
++fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
++    let Some(host) = host() else { return false };
+     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+     // Unordered views: whether a buffer, the title's view dimension, and
+     // the view words (its format, stride and raw flag say the null's kind).
+@@ -6481,21 +6490,33 @@
+         // the hardware does not survive in general (GPU-based validation
+         // reports it).
+         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+-            return null_buffer_view(at);
++            null_buffer_view(at);
++            return false;
++        }
++        View::Placed(false, resource, _) if resource[0] == 1 => {
++            null_buffer_view(at);
++            return false;
+         }
+-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+         // Textures: a null view of the title's dimension (1D, arrays, 3D,
+         // cubes), not always 2D.
+-        View::Shader(_, Some(desc)) => return null_like(desc, at),
++        View::Shader(_, Some(desc)) => {
++            null_like(desc, at);
++            return false;
++        }
+         View::Placed(false, _, desc) => {
+-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
++            null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
++            return false;
+         }
+         View::Constant(..) => {
+             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+             // SAFETY: a slot of our heap; a zero location makes a null view.
+-            return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
++            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
++            return false;
++        }
++        _ => {
++            null_view(at);
++            return false;
+         }
+-        _ => return null_view(at),
+     };
+     // A structured or raw buffer view is made raw on the host, and translated
+     // shaders read untyped buffers through raw handles: the null must be raw
+@@ -6555,6 +6576,7 @@
+             at,
+         )
+     };
++    buffer && raw
+ }
+ 
+ /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -4744,6 +4744,16 @@
+             return;
+         };
+         if let Some(view) = host.mirror(index, handle, true) {
++            // `PLUTO_NULL_UAV_CHECK=1` (diagnostics builds): compare the
++            // kind the shader's used-resource entry expects (a structured
++            // buffer has a stride and translated shaders read it raw) with
++            // the kind of the null written for this slot, if one was.
++            #[cfg(feature = "diagnostics")]
++            if matches!(u.kind, ResourceType::Uav)
++                && crate::switch::on("PLUTO_NULL_UAV_CHECK")
++            {
++                crate::nullkind::check_null(host.id(), index, u.stride > 0);
++            }
+             readable(list, u.kind, &view);
+             // Up to date by this draw: not the texture pass's to make.
+             if crate::descriptor::host::is_texture_view(&view) {

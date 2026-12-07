@@ -1,0 +1,219 @@
+diff --git a/crates/pluto-gpu/src/dxgi.rs b/crates/pluto-gpu/src/dxgi.rs
+index 331cf8c..d97fed1 100644
+--- a/crates/pluto-gpu/src/dxgi.rs
++++ b/crates/pluto-gpu/src/dxgi.rs
+@@ -216,6 +216,7 @@ static FACTORY_FUNCTIONS: Table<32> = {
+ /// A display mode as the console lists it: size, refresh rate (numerator,
+ /// denominator), format, scanline order, scaling, flags.
+ #[repr(C)]
++#[derive(Clone, Copy)]
+ struct Mode {
+     width: u32,
+     height: u32,
+@@ -248,42 +249,45 @@ fn display_size() -> (u32, u32) {
+     })
+ }
+ 
+-/// The refresh rates the mode list offers: 60 Hz, and with
+-/// `PLUTO_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120) that rate too, as a
+-/// console on a television with a faster mode lists it. The title looks for
+-/// a 120 Hz mode to allow 120 Hz frame intervals.
++fn refresh_rates_for(spec: Option<&str>, display_120hz: bool) -> Vec<u32> {
++    let mut rates = vec![60];
++    let mut custom = None;
++    if let Some(hz) = spec.and_then(|v| v.trim().parse::<u32>().ok()) {
++        if (61..=240).contains(&hz) {
++            custom = Some(hz);
++        } else {
++            tracing::warn!(hz, "PLUTO_DISPLAY_REFRESH outside 61..=240: ignored");
++        }
++    }
++    if let Some(hz) = custom {
++        rates.push(hz);
++    } else if display_120hz {
++        rates.push(120);
++    }
++    rates
++}
++
++/// The refresh rates the mode list offers: 60 Hz by default, and 120 Hz with
++/// `PLUTO_DISPLAY_120HZ=1`, or any rate in `61..=240` with
++/// `PLUTO_DISPLAY_REFRESH=<hz>` (e.g. 120), as a console on a faster display
++/// lists it to allow 120 Hz-based frame intervals.
+ fn refresh_rates() -> &'static [u32] {
+     static RATES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+     RATES.get_or_init(|| {
+-        let mut rates = vec![60];
+-        if let Some(hz) = std::env::var("PLUTO_DISPLAY_REFRESH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+-            if (61..=240).contains(&hz) {
+-                rates.push(hz);
+-            } else {
+-                tracing::warn!(hz, "PLUTO_DISPLAY_REFRESH outside 61..=240: ignored");
+-            }
+-        }
++        let rates = refresh_rates_for(
++            std::env::var("PLUTO_DISPLAY_REFRESH").ok().as_deref(),
++            crate::switch::on("PLUTO_DISPLAY_120HZ"),
++        );
+         tracing::info!(?rates, "display refresh rates reported to the title");
+         rates
+     })
+ }
+ 
+-/// The console's mode list: the display size at each rate of
+-/// [`refresh_rates`] (by default one mode at 60 Hz).
+-/// shortcut: fixed modes, not the host display's; report the host's rates if
+-/// a title paces by them.
+-extern "system" fn modes(
+-    _: This,
+-    _format: u32,
+-    _flags: u32,
+-    count: *mut u32,
+-    out: *mut Mode,
+-) -> HRESULT {
++fn write_modes(rates: &[u32], (width, height): (u32, u32), count: *mut u32, out: *mut Mode) -> HRESULT {
+     // SAFETY: the title passes its count (null is tolerated).
+     let Some(count) = (unsafe { count.as_mut() }) else {
+         return E_INVALIDARG;
+     };
+-    let rates = refresh_rates();
+     let n = rates.len() as u32;
+     if out.is_null() {
+         *count = n;
+@@ -291,7 +295,6 @@ extern "system" fn modes(
+     }
+     // As DXGI: what fits is written; a short buffer says so and keeps its count.
+     let fits = (*count).min(n) as usize;
+-    let (width, height) = display_size();
+     for (i, &hz) in rates.iter().take(fits).enumerate() {
+         let mode = Mode {
+             width,
+@@ -312,6 +315,20 @@ extern "system" fn modes(
+     S_OK
+ }
+ 
++/// The console's mode list: the display size at each rate of
++/// [`refresh_rates`] (by default one mode at 60 Hz).
++/// shortcut: fixed modes, not the host display's; report the host's rates if
++/// a title paces by them.
++extern "system" fn modes(
++    _: This,
++    _format: u32,
++    _flags: u32,
++    count: *mut u32,
++    out: *mut Mode,
++) -> HRESULT {
++    write_modes(refresh_rates(), display_size(), count, out)
++}
++
+ /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
+ static OUTPUT_FUNCTIONS: Table<32> = {
+     let mut f = object::missing_table::<OUTPUT, 32>();
+@@ -386,4 +403,45 @@ mod tests {
+             assert!(out.is_null(), "{method} left a stale output pointer");
+         }
+     }
++
++    #[test]
++    fn mode_list_supports_60hz_and_120hz_enumeration() {
++        assert_eq!(refresh_rates_for(None, false), vec![60]);
++        assert_eq!(refresh_rates_for(None, true), vec![60, 120]);
++        assert_eq!(refresh_rates_for(Some("144"), false), vec![60, 144]);
++        assert_eq!(refresh_rates_for(Some("30"), true), vec![60, 120]);
++
++        let rates_60 = refresh_rates_for(None, false);
++        let rates_120 = refresh_rates_for(None, true);
++        let size = (3840, 2160);
++
++        let mut count = 0;
++        assert_eq!(write_modes(&rates_60, size, &mut count, std::ptr::null_mut()), S_OK);
++        assert_eq!(count, 1);
++
++        let mut count = 0;
++        assert_eq!(write_modes(&rates_120, size, &mut count, std::ptr::null_mut()), S_OK);
++        assert_eq!(count, 2);
++
++        let zeroed = Mode {
++            width: 0,
++            height: 0,
++            refresh: [0, 0],
++            format: 0,
++            scanlines: 0,
++            scaling: 0,
++            flags: 0,
++        };
++        let mut buf = [zeroed; 2];
++        let mut small = 1;
++        assert_eq!(write_modes(&rates_120, size, &mut small, buf.as_mut_ptr()), MORE_DATA);
++        assert_eq!(buf[0].refresh, [60, 1]);
++
++        let mut full = 2;
++        assert_eq!(write_modes(&rates_120, size, &mut full, buf.as_mut_ptr()), S_OK);
++        assert_eq!(full, 2);
++        assert_eq!(buf[0].refresh, [60, 1]);
++        assert_eq!(buf[1].refresh, [120, 1]);
++        assert_eq!((buf[1].width, buf[1].height), size);
++    }
+ }
+diff --git a/crates/pluto-gpu/src/frame.rs b/crates/pluto-gpu/src/frame.rs
+index 3a7ba2f..40c20a6 100644
+--- a/crates/pluto-gpu/src/frame.rs
++++ b/crates/pluto-gpu/src/frame.rs
+@@ -86,6 +86,24 @@ fn interval_override() -> Option<Duration> {
+     })
+ }
+ 
++fn pace_interval(title_interval: Duration, overridden: Option<Duration>, period: u32) -> Duration {
++    match overridden {
++        Some(forced_iv) => {
++            if forced_iv < title_interval {
++                tracing::warn!(
++                    requested = ?title_interval,
++                    forced_iv = ?forced_iv,
++                    period,
++                    "frame interval override is faster than the title's requested interval; \
++                     simulation time may run fast unless the title's own frame-rate target is also raised"
++                );
++            }
++            forced_iv
++        }
++        None => title_interval,
++    }
++}
++
+ /// Device method: a frame every `length` microseconds. The period is how
+ /// many intervals a frame may take to reach the display (pipeline depth),
+ /// not part of the rate.
+@@ -96,14 +114,14 @@ pub(crate) extern "system" fn set_interval(
+     period: u32,
+     flags: u32,
+ ) -> HRESULT {
+-    let asked_by_title = match length {
++    let requested = match length {
+         0 => SIXTIETH,
+         us => Duration::from_micros(u64::from(us)),
+     };
+     // PLUTO_FRAME_INTERVAL_MS (with the title's own rate patched to match)
+     // first, then PLUTO_FRAME_INTERVAL_US (our clock alone).
+-    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+-    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
++    let interval = pace_interval(requested, asked().or_else(interval_override), period);
++    tracing::info!(?interval, title = ?requested, period, flags, "frame interval");
+     // A new interval starts from now, after the last tick handed out.
+     let first = LAST
+         .iter()
+@@ -410,4 +428,14 @@ mod tests {
+         let (tick, _) = next_tick(FLIP);
+         assert!(tick > flips[3]);
+     }
++
++    #[test]
++    fn pace_interval_keeps_title_rate_unless_overridden() {
++        let title_30 = Duration::from_micros(33_333);
++        let forced_60 = Duration::from_micros(16_667);
++        let forced_20 = Duration::from_micros(50_000);
++        assert_eq!(pace_interval(title_30, None, 1), title_30);
++        assert_eq!(pace_interval(title_30, Some(forced_60), 1), forced_60);
++        assert_eq!(pace_interval(title_30, Some(forced_20), 1), forced_20);
++    }
+ }

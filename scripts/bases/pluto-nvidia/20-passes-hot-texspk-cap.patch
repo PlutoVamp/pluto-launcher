@@ -1,0 +1,356 @@
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+index 5a327a2..711d7ae 100644
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -3206,6 +3206,19 @@ impl State {
+             )
+         };
+ 
++        // A frame's runs of the pass (its own and the early ones, not those
++        // before a bake) within `PLUTO_TEXSPK_PASS_MS` together
++        // ([`texspk_pass_ms`]).
++        let frame_pass = !required && !baking && sync.is_none();
++        let span = match texspk_pass_ms() {
++            Some(cap) if frame_pass => {
++                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
++                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
++                }
++                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
++            }
++            _ => span,
++        };
+         let began = std::time::Instant::now();
+         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+         // The frame's pass, the early one, or the one before a bake.
+@@ -3641,6 +3654,9 @@ impl State {
+         let took = began.elapsed().as_nanos() as u64;
+         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
+         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
++        if frame_pass && texspk_pass_ms().is_some() {
++            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
++        }
+         served
+     }
+ 
+@@ -5901,6 +5917,45 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+     }
+ }
+ 
++/// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
++/// of the pass over textures picked by index took ([`texspk_pass_ms`]).
++static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
++
++/// The milliseconds a frame's runs of the pass over textures picked by index
++/// take together at most (`PLUTO_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
++/// 0: each run within `PLUTO_TEXTURE_STAGE_MS` alone, as before). The
++/// slots left wait for the next frame's runs, as those past a run's time do
++/// now; runs before a bake keep their own budget.
++///
++/// The pass runs several times a frame (its own, the early one at the
++/// frame's first draw, 16 ms each in the launcher): walking through the
++/// world it took 2.2-2.7 s of each 5 seconds in the stretches with frames
++/// over 50 ms (3,000 uploads a second, every one through a staging buffer
++/// made for it and detiled whole), 0.6-0.9 s in calm ones. With 8 ms (RTX
++/// 4090, Ryzen 9 7950X3D, DLSS Quality, no frame cap, the walking route
++/// through the first boat mission) the mean went from 39.4 to 47.0 fps.
++/// What changes for the picture: a texture picked by index may show a frame
++/// or more later in such a burst (its slot shows what it showed until then,
++/// `PLUTO_SHOW_NEW_LATER`).
++fn texspk_pass_ms() -> Option<u64> {
++    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("PLUTO_TEXSPK_PASS_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&ms| ms > 0)
++            .map(|ms| ms.min(1000))
++    })
++}
++
++/// A run's time within the frame's cap of `cap_ms` milliseconds when the
++/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
++fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
++    let cap = std::time::Duration::from_millis(cap_ms);
++    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
++}
++
+ /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
+ /// budget (`None` keeps the 192 MiB 12 GiB baseline).
+ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
+@@ -5918,6 +5973,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
+ mod tests {
+     use super::staging_budget_per_frame;
+ 
++    #[test]
++    fn a_frames_pass_runs_share_the_texspk_cap() {
++        use super::pass_span_left;
++        use std::time::Duration;
++        let ms = Duration::from_millis;
++        // The first run of a frame: the run's own time, or the cap if less.
++        assert_eq!(pass_span_left(ms(16), 8, 0), ms(8));
++        assert_eq!(pass_span_left(ms(4), 8, 0), ms(4));
++        // Later runs: what the frame has left.
++        assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
++        // Spent: nothing (the run stops at its first slot).
++        assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
++    }
++
+     #[test]
+     fn staging_budget_scales_with_vram_budget() {
+         const GIB: u64 = 1 << 30;
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 7c1cdc9..8e6a96a 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -5780,6 +5780,10 @@ impl Host {
+         }
+         let behind = late && flying();
+         stage.next("submit: gathering what to ask about");
++        // The helpers awake from here to the end (`PLUTO_PASSES_HOT`,
++        // `crate::shadow::passes_hot_us`): this submission's passes find
++        // them so, the waking overlapping the asking below.
++        let _hot = crate::shadow::hot();
+         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+         // The ranges shaders write are counted for it (with the relay).
+         crate::shadow::preparing(this_submission);
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+index bb78a0e..4c7f9f5 100644
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -1529,6 +1529,90 @@ struct Workers {
+     more: std::sync::Condvar,
+     /// How many jobs there are, for [`spin`].
+     there: std::sync::atomic::AtomicUsize,
++    /// How many [`Hot`] stand: while one does, an idle helper waits awake
++    /// ([`passes_hot_us`]).
++    hot: AtomicUsize,
++    /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
++    busy_at: AtomicU64,
++}
++
++/// Microseconds since the first call (for [`Workers::busy_at`]).
++fn now_us() -> u64 {
++    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
++}
++
++static HOT_US: AtomicU64 = AtomicU64::new(u64::MAX);
++
++/// `PLUTO_PASSES_HOT` (read here; microseconds, `0` by default: off, as
++/// before): while a submission is prepared ([`hot`], from its start to its
++/// end) the helpers are woken at its start, and an idle one waits awake for
++/// the next pass instead of sleeping, up to this long after the last work
++/// or the start, giving way to other threads of its core now and then
++/// (`yield_now`). A pass then finds them awake, and the waking at the start
++/// overlaps the submission's asking and planning. Only when work starts
++/// changes, not what is done nor by whom it may be done.
++///
++/// Measured in the title with `1` (the helpers woken at each submission's
++/// start, back asleep soon after; RTX 4090, Ryzen 9 7950X3D, DLSS Quality,
++/// the walking route through the first boat mission at the 30 fps cap): the
++/// longest frame walking went from 525 to 145 ms, 29.1 to 29.3 fps. Longer
++/// values keep cores spinning: in `wide_tests::pass_overhead` 2000 (with the
++/// submitting thread also waiting awake at the join) cut a pass's cost
++/// beyond its work from 18 to 3 us on an idle machine, but with more
++/// threads busy than cores (40 on 32) it grew from 28 to 119 us, the
++/// spinning helpers taking the cores the submitting thread and the title
++/// need.
++pub(crate) fn passes_hot_us() -> u64 {
++    let v = HOT_US.load(Ordering::Relaxed);
++    if v != u64::MAX {
++        return v;
++    }
++    let v = std::env::var("PLUTO_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
++    HOT_US.store(v, Ordering::Relaxed);
++    v
++}
++
++/// Tests and benchmarks: [`passes_hot_us`] (`None`: as the environment
++/// says).
++#[cfg(test)]
++pub(crate) fn set_passes_hot(hot: Option<u64>) {
++    HOT_US.store(hot.unwrap_or(u64::MAX), Ordering::Relaxed);
++}
++
++/// While held, the helpers of [`wide`] are kept awake ([`passes_hot_us`]).
++pub(crate) struct Hot(bool);
++
++/// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
++/// submission's preparing begins, dropped where it ends.
++pub(crate) fn hot() -> Hot {
++    if passes_hot_us() == 0 {
++        return Hot(false);
++    }
++    let workers = workers();
++    workers.busy_at.store(now_us(), Ordering::Relaxed);
++    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
++        // Woken now, they are awake when the first pass comes.
++        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
++        workers.more.notify_all();
++    }
++    Hot(true)
++}
++
++impl Drop for Hot {
++    fn drop(&mut self) {
++        if self.0 {
++            workers().hot.fetch_sub(1, Ordering::AcqRel);
++        }
++    }
++}
++
++/// With [`hot`]: whether an idle helper is to stay awake.
++fn stay_awake(workers: &Workers) -> bool {
++    let most = passes_hot_us();
++    most != 0
++        && workers.hot.load(Ordering::Acquire) > 0
++        && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+ }
+ 
+ /// Waits awake until `there` says so, `PLUTO_WIDE_SPIN` microseconds at
+@@ -1571,6 +1655,8 @@ fn workers() -> &'static Workers {
+         jobs: Mutex::new(std::collections::VecDeque::new()),
+         more: std::sync::Condvar::new(),
+         there: std::sync::atomic::AtomicUsize::new(0),
++        hot: AtomicUsize::new(0),
++        busy_at: AtomicU64::new(0),
+     });
+     STARTED.call_once(|| {
+         for i in 0..wide_threads() {
+@@ -1578,21 +1664,41 @@ fn workers() -> &'static Workers {
+                 crate::cores::keep_helper_on_fast_cores("pluto-wide");
+                 let workers = WORKERS.get().expect("made above");
+                 loop {
+-                    let job = {
++                    let job = 'found: loop {
+                         // A little while awake first: the next work comes
+                         // within microseconds more often than not.
+                         spin(|| workers.there.load(Ordering::Acquire) > 0);
+-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+-                        loop {
+-                            if let Some(job) = jobs.pop_front() {
+-                                workers.there.fetch_sub(1, Ordering::AcqRel);
+-                                break job;
++                        // While a submission is prepared: awake until work
++                        // comes (`passes_hot_us`).
++                        let mut turns = 0u32;
++                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
++                            for _ in 0..32 {
++                                std::hint::spin_loop();
++                            }
++                            turns = turns.wrapping_add(1);
++                            if turns % 16 == 0 {
++                                std::thread::yield_now();
+                             }
+-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                         }
++                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
++                        if let Some(job) = jobs.pop_front() {
++                            workers.there.fetch_sub(1, Ordering::AcqRel);
++                            break 'found job;
++                        }
++                        if stay_awake(workers) {
++                            continue;
++                        }
++                        jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
++                        if let Some(job) = jobs.pop_front() {
++                            workers.there.fetch_sub(1, Ordering::AcqRel);
++                            break 'found job;
++                        }
++                        // (Woken by `hot`, or for a job another took.)
+                     };
++                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                     let _working = crate::timeline::span("a job for another thread");
+                     job();
++                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                 }
+             });
+         }
+@@ -1878,6 +1984,86 @@ mod wide_tests {
+     use std::sync::Arc;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++    /// Waits awake `us` microseconds.
++    fn busy(us: u64) {
++        let began = std::time::Instant::now();
++        while (began.elapsed().as_micros() as u64) < us {
++            std::hint::spin_loop();
++        }
++    }
++
++    /// What a pass costs beyond its work (`PLUTO_PASSES_HOT`): passes of
++    /// as many pieces as there are threads, each 20 us of work, with 300 us
++    /// of the submitting thread's own work between them (as between a
++    /// submission's passes), as before (the helpers asleep between passes)
++    /// and with the helpers kept awake. Run with `cargo test --release -p
++    /// pluto-gpu -- --ignored --nocapture pass_overhead`.
++    #[test]
++    #[ignore = "benchmark"]
++    fn pass_overhead() {
++        const WORK: u64 = 20;
++        const PASSES: usize = 400;
++        let pieces = super::wide_threads() + 1;
++        // `PLUTO_BENCH_LOAD=n`: n threads busy beside, as the title's are.
++        let load: usize = std::env::var("PLUTO_BENCH_LOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
++        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let busy_threads: Vec<_> = (0..load)
++            .map(|_| {
++                let stop = stop.clone();
++                std::thread::spawn(move || {
++                    let mut x = 0u64;
++                    while !stop.load(Ordering::Relaxed) {
++                        for i in 0..10_000u64 {
++                            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
++                        }
++                    }
++                })
++            })
++            .collect();
++        for (name, hot) in [("as before", 0), ("helpers hot", 2000)] {
++            super::set_passes_hot(Some(hot));
++            let _hot = super::hot();
++            let mut took: Vec<f64> = Vec::with_capacity(PASSES);
++            for _ in 0..PASSES {
++                busy(300);
++                let began = std::time::Instant::now();
++                super::wide_each(pieces, |_| busy(WORK));
++                took.push(began.elapsed().as_secs_f64() * 1e6 - WORK as f64);
++            }
++            took.sort_by(f64::total_cmp);
++            let mean = took.iter().sum::<f64>() / PASSES as f64;
++            println!(
++                "{name} ({load} threads busy beside): {pieces} pieces of {WORK} us on {} threads and this one: beyond the work \
++                 {mean:.1} us a pass in the mean, median {:.1}, p90 {:.1}; for 24 passes {:.2} ms",
++                super::wide_threads(),
++                took[PASSES / 2],
++                took[PASSES * 9 / 10],
++                mean * 24.0 / 1000.0
++            );
++        }
++        super::set_passes_hot(None);
++        stop.store(true, Ordering::Relaxed);
++        busy_threads.into_iter().for_each(|t| t.join().unwrap());
++    }
++
++    /// With the helpers kept awake ([`super::hot`]), every job still runs
++    /// once, and `wide` returns only when all have.
++    #[test]
++    fn hot_helpers_run_every_job() {
++        super::set_passes_hot(Some(2000));
++        let hot = super::hot();
++        for n in [2usize, 3, 7, 40, 1000] {
++            let done = Arc::new(AtomicUsize::new(0));
++            let seen = done.clone();
++            super::wide_each(n, move |_| {
++                seen.fetch_add(1, Ordering::Relaxed);
++            });
++            assert_eq!(done.load(Ordering::Relaxed), n);
++        }
++        drop(hot);
++        super::set_passes_hot(None);
++    }
++
+     /// Every job runs once, however many there are, and `wide` returns
+     /// only when all have.
+     #[test]
