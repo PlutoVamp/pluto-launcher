@@ -3,14 +3,15 @@
 <h1 align="center">Pluto Launcher</h1>
 
 <p align="center">
-  <b>A launcher that brings Xbox Series titles to Linux.</b><br>
+  <b>A launcher that brings the Xbox Series build to Linux.</b><br>
   <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
   <a href="https://plutovamp.github.io/pluto-launcher/">Project site</a> ·
   <a href="#if-something-goes-wrong">Troubleshooting</a>
 </p>
 
-Pluto Launcher runs the title's own code on the PC's CPU, through Proton and an
+Pluto Launcher runs the Xbox Series build of a title, the console executable,
+its Series S profile and its shaders, on the PC's CPU through Proton and an
 open-source compatibility layer, and tunes it for one card: an NVIDIA RTX 5070
 with 12 GB. It is an early public alpha, made by one person in their spare
 time. Every source it builds on is credited in [CREDITS.md](CREDITS.md), and
@@ -19,7 +20,7 @@ every number it publishes comes with the log it was read from.
 | | |
 |---|---|
 | Status | Public alpha; a 20–25 fps preview, not a 30 fps build |
-| Profile | 720 render / 1080 output, Series S, RT/DLSS/frame generation off |
+| Build | Xbox Series build, Series S profile: 720 render / 1080 output, RT/DLSS/frame generation off |
 | Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
 | Licence | GPL-3.0 |
 
@@ -39,8 +40,8 @@ card two ran the card out of memory. Start a session on a fresh boot, and read
 
 ## What it does
 
-- **Runs the title, not an emulation of it.** The title's x86-64 code executes
-  directly on your CPU. The Xbox layer, the Windows boundary and the graphics
+- **The Xbox Series build, not a PC port.** The console executable's x86-64
+  code executes directly on your CPU. The Xbox layer, the Windows boundary and the graphics
   API are translated underneath it. [What "native" means here](#what-does-native-mean-here).
 - **The console profile, tuned for one PC.** 720 render / 1080 output, Series S
   settings, the title's own FSR, ray tracing and frame generation off.
@@ -57,7 +58,7 @@ card two ran the card out of memory. Start a session on a fresh boot, and read
 ## What does "native" mean here?
 
 **It does not mean "no translation layer."** The console and this PC are both
-x86-64, so the title's machine code runs directly on the CPU: there is no
+x86-64, so the Xbox Series build's machine code runs directly on the CPU: there is no
 emulator, no virtual machine and no recompiled port. What is translated is the
 console around that code: Xbox's D3D12Xbox and OS calls are answered by the
 Pluto layer, Windows by Proton, and D3D12 plus the title's shaders by
@@ -108,7 +109,7 @@ one gunfight, flashing windows) are listed with their status under
 
 ## What this is, and what it is not
 
-**This is** a launcher and a compatibility layer for one Xbox Series title, on
+**This is** a launcher and a compatibility layer for the Xbox Series build of one title, on
 one class of Linux PC, with its source and patches under GPL-3.0.
 
 **This is not** an emulator, a source port, a title or asset download, or a
