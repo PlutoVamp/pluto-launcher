@@ -1,81 +1,150 @@
 <p align="center"><img src="github-banner.jpg" alt="Pluto Launcher" width="100%"></p>
 
-# Pluto Launcher
+<h1 align="center">Pluto Launcher</h1>
 
-**Play an Xbox Series game you own on Linux, on an NVIDIA card.** One setup
-command, then one click in your app menu.
+<p align="center">
+  <b>Play an Xbox Series title you own on Linux, on an NVIDIA card.</b><br>
+  <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest">Download</a> ·
+  <a href="#install">Install</a> ·
+  <a href="https://plutovamp.github.io/pluto-launcher/">Project site</a> ·
+  <a href="#if-something-goes-wrong">Troubleshooting</a>
+</p>
 
-Pluto Launcher runs the game through Proton and an open-source compatibility
-layer, and tunes it for one PC: an RTX 5070 with 12 GB. It is an early public
-alpha. Every source it builds on is credited in [CREDITS.md](CREDITS.md), and
+Pluto Launcher runs the game's own code on the PC's CPU, through Proton and an
+open-source compatibility layer, and tunes it for one card: an NVIDIA RTX 5070
+with 12 GB. It is an early public alpha, made by one person in their spare
+time. Every source it builds on is credited in [CREDITS.md](CREDITS.md), and
 every number it publishes comes with the log it was read from.
 
+| | |
+|---|---|
+| Status | Public alpha; a 20–25 fps preview, not a 30 fps build |
+| Profile | 720 render / 1080 output, Series S, RT/DLSS/frame generation off |
+| Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
+| Licence | GPL-3.0 |
+
 > **No game files are in this repository**, nor any NVIDIA or Microsoft files.
-> You supply your own copy of the game and `d3dcompiler_47.dll`.
->
-> **Clean room, with a limit that is stated up front:** nothing from the game
-> is stored here, and the game's behaviour is described in words, not copied.
-> The runtime underneath is *not* clean-room: it is built from GPL-3.0
-> upstream code plus our patches. [What is claimed, and what enforces it](#clean-room-and-no-game-files)
+> You supply your own copy of the game and Microsoft's `d3dcompiler_47.dll`.
+> [What is claimed, and what enforces it](#clean-room-and-no-game-files)
 
-> **Public alpha: a 20–25 fps preview, not a 30 fps build.**
-> 720 render / 1080 output, Series S profile, ray tracing, DLSS and frame
-> generation off, on a 12 GB NVIDIA card with 32 GB RAM (31.1 GB reported).
-> A fresh 1800 s soak measured a 41.1 ms median frame (24.3 fps), 35.0 ms in
-> the last third, and 15.8 fps at p10 (bench record
-> `bench/result-g1a-stability-20261204Z.json`; details in
-> [the alpha package](docs/reviews/2026-12-04-alpha-package.md)).
->
-> **Launch reliability is not solid yet.** On some boots the NVIDIA driver
-> faults at startup, so start a session on a fresh boot (gate G0).
+## Status
 
-## A fan project, made with love
+**Playable, not release-ready.** The story, its cutscenes and free play have
+been played through on this build. The densest downtown blocks still have
+limited stutter, and the frame time sits in the 20–25 fps band at the Series S
+profile. Launch reliability is the biggest open issue: on some boots the
+NVIDIA driver faults at startup, and in three default runs on the supported
+card two ran the card out of memory. Start a session on a fresh boot, and read
+[Before you judge it](#if-something-goes-wrong).
 
-This is a solo project made by a fan. It is not affiliated with any game
-publisher, or with NVIDIA or Microsoft, and every copy of the game is the
-player's own.
+## What it does
 
-A lot of the work here is done with AI agents: Claude, OpenCode and NVIDIA's
-free NIM endpoints, local models, and college student discounts when I can,
-plus careful prompting and stretching tokens as far as they go. I
-research the prompts, tools, swarms and agent setups other people publish, then
-test them on this one PC. What I do not do is hand an agent "make no mistakes"
-and ship whatever comes back. Every change is measured here, and
-The project gate record, kept in the development tree, records what passed and what did not.
+- **Runs the game, not an emulation of it.** The title's x86-64 code executes
+  directly on your CPU. The Xbox layer, the Windows boundary and the graphics
+  API are translated underneath it. [What "native" means here](#what-does-native-mean-here).
+- **The console profile, tuned for one PC.** 720 render / 1080 output, Series S
+  settings, the title's own FSR, ray tracing and frame generation off.
+- **A launcher, not a script.** A GTK4 window with Play, Logs, resolution and
+  upscaler choices, an experimental ray-tracing toggle and presets; the same
+  things are available as switches under `./play.sh`.
+- **Shaders translated once and cached.** The console's precompiled shaders go
+  through our translator, and every pipeline made is kept on disk. The first
+  launch compiles the opening set (about four minutes); later launches reuse it
+  and the game makes only what you touch.
+- **One measured PC.** One card, one driver, one profile. Numbers are published
+  with the run they came from, including the ones that are bad.
 
-It has made me a lot more interested in game development and in actually
-reading and learning how this layer works. Fixes are coming. This stays a solo
-project on purpose. One person's quality bar, one tone, no meme names, and none
-of the drama that projects leaning heavily on AI attract. It is my side hobby
-and I want it taken seriously as one.
+## What does "native" mean here?
 
-Enjoy. :)
+**It does not mean "no translation layer."** The console and this PC are both
+x86-64, so the game's machine code runs directly on the CPU: there is no
+emulator, no virtual machine and no recompiled port. What is translated is the
+console around that code: Xbox's D3D12Xbox and OS calls are answered by the
+Pluto layer, Windows by Proton, and D3D12 plus the title's shaders by
+vkd3d-proton on Vulkan.
+
+So the CPU side is native and the graphics side is translated. It is not a
+source port, and it is not a Linux binary. When this project says "native", it
+means the game's own code is running as host code, not being emulated.
+
+## Built from the bottom up
+
+Most compatibility work starts with Xbox Series X: the fastest profile, the one
+that looks best in a first demo, and then scales down. **We did the opposite.**
+The first target is the Series S profile at 720 render / 1080 output, the
+smallest memory and weakest GPU profile, and the work moves upward from there.
+
+Starting at the small profile exposes the memory floor and the frame-time cost
+on a 12 GB card. A Series X-first build can hide both until it meets a card
+that cannot hold them. This alpha is that small profile on purpose; it is a
+20–25 fps preview, not a 4K or 30 fps claim.
+
+## How this differs from other layers
+
+- **Our own shader translator.** The console ships its shaders precompiled for
+  its GPU. We translate them ourselves (DXC and SPIRV-Cross under the shader
+  gate) and keep the translated pipelines in a disk cache, so the work is paid
+  once, not every launch. Some other layers ship per-effect replacement
+  shaders instead; we keep one generic path and cache it.
+- **One title, one card, measured.** The project is built around an RTX 5070
+  and 12 GB; every change is measured on this PC, and the alpha is the Series S
+  profile rather than a best-case demo.
+- **RT is a generic path, not a set of replacements.** Ray tracing is an opt-in
+  track: the design builds the structures on the host and emits the ray queries
+  generically, rather than shipping per-scene replacement shaders. It is not
+  ready and it is not part of the alpha.
+- **The clean room is real.** No game files, no shader dumps, no decompiled
+  code. The runtime is GPL-3 upstream plus our patches; the game is read from
+  your copy at run time.
+
+## Story, cutscenes and stutter
+
+A full story pass, including the cutscenes, has been played on this build.
+Free play and the story are the normal case. The densest downtown blocks still
+have limited stutter: traffic and effects there are the remaining frame-time
+work, not a crash. The known visual reports (a cutscene drop, a black floor in
+one gunfight, flashing windows) are listed with their status under
+[troubleshooting](#if-something-goes-wrong); none are confirmed as blockers yet.
+
+## What this is, and what it is not
+
+**This is** a launcher and a compatibility layer for one Xbox Series title, on
+one class of Linux PC, with its source and patches under GPL-3.0.
+
+**This is not** an emulator, a source port, a game or asset download, or a
+finished product. It is not ready for AMD, 10 GB cards or 4K, and it does not
+promise 30 fps, working ray tracing or every visual effect the console had.
 
 ## What you need
 
-- A Linux PC with an NVIDIA card of the **12 GB class**. The RTX 5070 is the
-  reference; other cards and 10 GB cards are not measured. AMD is
-  [experimental](#experimental-amd).
-- 32 GB of RAM (this PC reports 31.1 GB). The title's working set reached
-  **17.2–18.0 GB of RAM+swap** in the low-spec arms, and a default run left
-  **2.6 GB free** with 18 GB of swap in use. **16 GB is not viable** — both
-  16 GiB control runs crashed at 59 s; 24 GB is untested. Close other games,
-  browsers and Discord first.
-- **Proton Experimental**, installed through Steam (Library, then the Tools
-  filter, then "Proton Experimental").
-- Microsoft's `d3dcompiler_47.dll`, version 10 or newer. Windows has it in
-  `C:\Windows\System32`; Linux does not. Proton ships Wine's own compiler
-  (6.3.9600), which this layer cannot use. If a Windows install, a game folder
-  or a Proton prefix on this PC already has one, `./setup.sh` finds it and
-  copies it; otherwise it asks for the path.
-- Your own copy of the game.
+| | |
+|---|---|
+| Linux | CachyOS (Arch) is the tested system; kernel 7.3 or newer |
+| Graphics | NVIDIA card of the 12 GB class; RTX 5070 is the reference; driver 620.85.02 exactly |
+| Memory | 32 GB of RAM; 16 GB is not viable, 24 GB is untested |
+| Proton | Proton Experimental, installed through Steam |
+| Microsoft DLL | `d3dcompiler_47.dll` version 10 or newer; often already in a game folder or Proton prefix, and `setup.sh` finds it |
+| Game | your own copy; nothing is bundled |
 
-> **Steam is only where Proton comes from.** The game is not added to Steam,
-> Steam does not need to be running to play, and nothing signs in to it.
-> `setup.sh` builds its own faster copy of Proton Experimental, and that copy
-> is what the game runs on.
+Steam is only where Proton comes from. The game is not added to Steam, Steam
+does not need to run, and nothing signs in to it.
 
 ## Install
+
+### From the release bundle (no Rust build)
+
+```sh
+tar -xzf pluto-launcher-*.tar.gz
+cd pluto-launcher-*
+./setup.sh
+./play.sh
+```
+
+The bundle carries the prebuilt game layer. `setup.sh` finds the game, Proton
+and the Microsoft DLL, and offers to compile the opening shaders (about four
+minutes).
+
+### From source
 
 ```sh
 git clone https://github.com/PlutoVamp/pluto-launcher.git
@@ -83,28 +152,42 @@ cd pluto-launcher
 ./setup.sh
 ```
 
-`setup.sh` walks through eight steps, asks only what it can't find out
-itself, and can be run again at any time (`./setup.sh --check` only reports):
+`setup.sh` walks through eight steps and asks only what it cannot find itself:
+build tools, Proton Experimental, the faster Proton copy (10–20 minutes),
+pinned vkd3d-proton, the Microsoft DLL, the game, the game layer and the Linux
+side (ntsync, memory-map limit, swap, OOM handler, resizable BAR, NVIDIA
+modesetting, CPU profile). `./setup.sh --check` only reports.
 
-1. the build tools (offers to install missing ones with `pacman`)
-2. Proton Experimental (installed through Steam)
-3. the faster copy of Proton, with a faster Wine server (built once, 10-20 minutes)
-4. vkd3d-proton (pinned to `71cae091` with SHA-256 checks on both DLLs and the release fallback archive)
-5. `d3dcompiler_47.dll` (finds a Microsoft copy in game folders, Proton prefixes and Downloads; `PLUTO_DLL_SEARCH_DIRS` overrides)
-6. where your game is
-7. building the game layer, and a **Pluto Launcher** entry in your app menu
-8. this PC's Linux side: ntsync, the memory-map limit, RAM and swap, an early
-   out-of-memory handler, resizable BAR, NVIDIA modesetting and the CPU's
-   performance profile
+Then start **Pluto Launcher** from the app menu, or run `./play.sh`.
 
-Then start **Pluto Launcher** from the app menu, or run `./play.sh`. The
-launcher window opens; its **Logs** tab shows the game's messages, which are
-also kept under `~/.local/state/pluto-launcher`. The first start compiles
-shaders: expect some stutter for a few minutes. `setup.sh` offers to run that
-pass at the end (about 4 minutes), and `./play.sh --warm` does it later. After a session, the shaders you played with
-that are not made yet are made in the background (a few minutes; Ctrl-C or the
-launcher's Stop ends it, `PLUTO_PRELOAD_AFTER=0` turns it off); the next
-launch then starts without those first-encounter stalls.
+## Supported today
+
+| | |
+|---|---|
+| Profile | 720 render / 1080 output, Series S, RT/DLSS/frame generation off; 20–25 fps |
+| 4K | refused on a 12 GB card; it runs for seconds and collapses once memory fills |
+| AMD | experimental, opted in with `PLUTO_EXPERIMENTAL_AMD=1`; never run on an AMD card |
+| 10 GB cards | not supported or measured |
+| Ray tracing | experimental, not verified; it is slower and can hang the driver (Xid 109) |
+| HDR | not supported in this build |
+| Launch | start on a fresh boot; startup driver faults are the biggest open issue |
+
+## How it runs
+
+```
+  the title's own x86-64 code
+        │  Xbox OS and D3D12Xbox calls
+  Pluto layer (foxhound + our patches)        ← native CPU execution
+        │  Win32 and D3D12
+  Proton / Wine                                ← the Windows boundary
+        │  D3D12 and the title's shaders
+  vkd3d-proton + our shader translator
+        │  Vulkan
+  NVIDIA driver and GPU                        ← translated graphics
+```
+
+The runtime is not clean-room: it is GPL-3.0 upstream code plus our patches,
+shipped as source with the binary. Nothing from the game is in this repository.
 
 ## Everyday use
 
@@ -261,6 +344,28 @@ binary-annotation project. **Kept by review**, not by a tool.
 applying this repository's patches to GPL-3.0 sources (foxhound, upstream), so
 the patched tree and every binary built from it are derivative works and stay
 GPL-3.0. Those projects are credited in [CREDITS.md](CREDITS.md).
+
+## How this is made
+
+This is a solo project made by a fan. It is not affiliated with any game
+publisher, or with NVIDIA or Microsoft, and every copy of the game is the
+player's own.
+
+A lot of the work here is done with AI agents: Claude, OpenCode and NVIDIA's
+free NIM endpoints, local models, and college student discounts when I can,
+plus careful prompting and stretching tokens as far as they go. I
+research the prompts, tools, swarms and agent setups other people publish, then
+test them on this one PC. What I do not do is hand an agent "make no mistakes"
+and ship whatever comes back. Every change is measured here, and the record of what passed and what did not
+stays in the development tree.
+
+It has made me a lot more interested in game development and in actually
+reading and learning how this layer works. Fixes are coming. This stays a solo
+project on purpose. One person's quality bar, one tone, no meme names, and none
+of the drama that projects leaning heavily on AI attract. It is my side hobby
+and I want it taken seriously as one.
+
+Enjoy. :)
 
 ## Credits
 
