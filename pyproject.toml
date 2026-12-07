@@ -1,0 +1,62 @@
+# Lint and type gates for AI-assisted code.
+# Rules are chosen from the mistakes AI-written code actually makes:
+# swallowed errors, untyped boundaries, dead code, naive time, shell/SQL
+# construction, and non-exhaustive dispatch. Tools are pinned by the caller;
+# the config is a contract, not a suggestion.
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["gui", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F",      # pycodestyle errors, pyflakes
+    "B",           # bugbear: mutable defaults, loop capture, blind raise
+    "BLE",         # blind except
+    "S",           # bandit: shell/SQL/eval and secrets
+    "DTZ",         # naive datetimes
+    "ASYNC",       # blocking calls in async code
+    "UP",          # pyupgrade: old syntax the model copied
+    "SIM",         # simplify
+    "C90",         # cyclomatic complexity
+    "I",           # import order
+    "PGH",         # blanket noqa / type: ignore
+    "RUF",         # ruff-specific, unused noqa
+]
+ignore = [
+    "E501",  # line length is the formatter's job
+    "S101",  # asserts are the test language here
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.per-file-ignores]
+"gui/tests/**" = ["S101", "S105", "S106"]
+"scripts/**" = ["T201"]
+"gui/pages/**" = ["T201"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+disallow_any_generics = true
+disallow_untyped_decorators = true
+show_error_codes = true
+pretty = true
+exclude = ["site/", "__pycache__/"]
+
+[[tool.mypy.overrides]]
+module = ["gi.*", "gi.repository.*"]
+ignore_missing_imports = true
+
+[tool.pyright]
+include = ["gui"]
+exclude = ["gui/tests", "**/__pycache__"]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+reportMissingModuleSource = false

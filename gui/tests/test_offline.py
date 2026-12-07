@@ -28,7 +28,7 @@ class GateTests(unittest.TestCase):
             self.assertTrue(g.no_gpu)
             self.assertFalse(g.allows("play"))
             self.assertFalse(g.allows("warm"))
-            self.assertFalse(g.allows("ab"))
+            self.assertFalse(g.allows("fullscreen"))
             self.assertFalse(g.allows("evidence"))
             self.assertTrue(g.allows("doctor"))
             self.assertTrue(g.allows("setup"))

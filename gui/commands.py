@@ -12,11 +12,18 @@ import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, Literal
+
+Action = Literal[
+    "setup", "setup-terminal", "play", "stop", "doctor", "warm",
+    "evidence", "fullscreen", "saves-backup", "fetch", "commits-behind",
+    "set-game",
+]
 
 REPO = Path(__file__).resolve().parent.parent
 
 # Purpose -> argv (relative paths, resolved against REPO). No shell interpolation.
-ALLOWED: dict[str, tuple[str, ...]] = {
+ALLOWED: Final[dict[Action, tuple[str, ...]]] = {
     "setup": ("./setup.sh",),
     # A prompt needs a terminal: the GUI must not answer setup's questions.
     "setup-terminal": ("./scripts/setup-in-terminal.sh",),
@@ -25,7 +32,6 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "doctor": ("./play.sh", "--doctor"),
     "warm": ("./play.sh", "--warm"),
     "evidence": ("./scripts/evidence.sh",),
-    "ab": ("./bench/ab.sh",),
     "fullscreen": ("./scripts/fullscreen.sh", "240"),
     # Before each GUI launch: a timestamped copy of the save folder
     # (scripts/saves.sh refuses while the game runs).
@@ -42,12 +48,12 @@ ALLOWED: dict[str, tuple[str, ...]] = {
 }
 
 # Actions whose argv is fixed: an argument would stop it matching the table.
-NO_ARG_ACTIONS = frozenset({
+NO_ARG_ACTIONS: Final[frozenset[Action]] = frozenset({
     "saves-backup", "fetch", "commits-behind", "setup-terminal",
 })
 
-GAME_LAUNCHING = {"play", "warm", "ab", "stop", "fullscreen"}
-GPU_TOOL = {"evidence"}  # offline by design; still gated in the no-GPU window
+GAME_LAUNCHING: Final[frozenset[Action]] = frozenset({"play", "warm", "stop", "fullscreen"})
+GPU_TOOL: Final[frozenset[Action]] = frozenset({"evidence"})  # offline by design; still gated
 
 
 @dataclass
@@ -69,14 +75,14 @@ class Gate:
     def no_gpu(self) -> bool:
         return self.lock.startswith("NONE")
 
-    def allows(self, action: str) -> bool:
+    def allows(self, action: Action) -> bool:
         if self.sentinel:
             return False
         if action in GAME_LAUNCHING | GPU_TOOL:
             return not self.no_gpu
         return True
 
-    def reason(self, action: str) -> str:
+    def reason(self, action: Action) -> str:
         if self.sentinel:
             return ("The graphics card reported a fault. Restart the PC, then delete "
                     "bench/REBOOT-REQUIRED.")
@@ -94,7 +100,7 @@ class CommandRunner:
         self.gate = gate or Gate.read(self.repo)
         self.children: dict[str, subprocess.Popen] = {}
 
-    def argv(self, action: str, *args: str, env: dict[str, str] | None = None) -> list[str]:
+    def argv(self, action: Action, *args: str, env: dict[str, str] | None = None) -> list[str]:
         if action not in ALLOWED:
             raise ValueError(f"command not allowlisted: {action}")
         if not self.gate.allows(action):
@@ -111,7 +117,7 @@ class CommandRunner:
         # callers pass env={"PLUTO_NVIDIA_RES": "1440"} only for that launch.
         return [*ALLOWED[action], *args]
 
-    def run(self, action: str, *args: str, env: dict[str, str] | None = None,
+    def run(self, action: Action, *args: str, env: dict[str, str] | None = None,
             capture: bool = False,
             timeout: float | None = None) -> subprocess.CompletedProcess:
         full_env = os.environ.copy()
