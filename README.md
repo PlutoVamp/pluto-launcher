@@ -6,7 +6,6 @@
   <b>A launcher that brings the Xbox Series build to Linux.</b><br>
   <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
-  <a href="https://plutovamp.github.io/pluto-launcher/">Project site</a> ·
   <a href="#if-something-goes-wrong">Troubleshooting</a>
 </p>
 
@@ -254,8 +253,7 @@ Resolution and Upscaler lists):
 - **`fsr-<mode>`** uses the title's own FidelityFX path and works on any card.
 - **No frame rate is published for these presets yet.** They are tested
   offline (the preset checks); the first measurements are still to be
-  run, and a number appears on the
-  [project site](https://plutovamp.github.io/pluto-launcher/) only after its own run.
+  run, and a number appears only after its own run.
 
 ### HDR (experimental, source builds)
 
