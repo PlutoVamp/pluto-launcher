@@ -368,6 +368,18 @@ class PlayPage(Gtk.Box):
         # 3. RAY TRACING & GPU PIPELINE card
         rt_card, rt_body = _card("RAY TRACING & GPU PIPELINE")
 
+        # The switches below are independent and two pull against each other
+        # (Headroom keeps VRAM down, High Textures uses more), so a new user
+        # cannot tell what to pick. One click sets the tested 12 GB profile;
+        # each switch stays editable afterwards.
+        self.recommend_button = Gtk.Button(label="Recommended for this GPU")
+        self.recommend_button.set_halign(Gtk.Align.START)
+        self.recommend_button.set_tooltip_text(
+            "DXR off, Scoped Barriers on, 12 GB VRAM Headroom Mode on and High Textures on: the profile measured on a 12 GB NVIDIA card (about 20 fps base, about 40 shown with 2x frame generation). Every switch stays editable."
+        )
+        self.recommend_button.connect("clicked", self._on_recommend_clicked)
+        rt_body.append(self.recommend_button)
+
         self.dxr_toggle = Gtk.Switch()
         self.dxr_toggle.set_valign(Gtk.Align.CENTER)
         self.dxr_toggle.connect("notify::active", self._on_hw_rt_toggled)
@@ -865,6 +877,21 @@ class PlayPage(Gtk.Box):
             return
         if switch.get_active() and self.rt_check.get_active():
             self._with_sync(lambda: self.rt_check.set_active(False))
+        self._save_gui_prefs()
+        self.refresh()
+
+    def _on_recommend_clicked(self, _button: Gtk.Button) -> None:
+        # The tested 12 GB profile: DXR off, scoped barriers on, VRAM headroom
+        # on, 2K streamed textures on. Setting them together removes the
+        # "Headroom vs High Textures" contradiction for a new user; every
+        # switch stays editable afterwards.
+        def apply() -> None:
+            self.dxr_toggle.set_active(False)
+            self.barriers_toggle.set_active(True)
+            self.vram_saver_toggle.set_active(True)
+            self.high_textures_toggle.set_active(True)
+
+        self._with_sync(apply)
         self._save_gui_prefs()
         self.refresh()
 
