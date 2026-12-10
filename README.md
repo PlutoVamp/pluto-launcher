@@ -131,9 +131,11 @@ simulation still run at the base figure.
 
 Turn on **Frame-rate display** (DISPLAY) and the game's top-left corner shows
 the rate it is actually showing; with frame generation on, the base rate and
-the multiplier sit under it (`41.3 FPS` / `21.1 BASE  FG 2X`). It is drawn by
-the runtime itself — no overlay program is loaded — and costs one small
-rectangle copy a frame.
+the multiplier sit under it (`41.3 FPS` / `21.1 BASE  FG 2X`). Below those: the
+GPU share (the runtime's own card-busy count), this process's CPU share, and
+VRAM in use in GB (`GPU 87%  CPU 41%` / `VRAM 10.4 GB`). It is drawn by the
+runtime itself — no overlay program is loaded — and costs one small rectangle
+copy a frame.
 
 ### By profile (frame generation off)
 
