@@ -46,6 +46,7 @@ from ..play_state import (
     read_play_alert,
     read_preset_results,
     read_shader_load_status,
+    state_dir,
     release_version_label,
     save_gui_prefs,
     saved_profile_note,
@@ -219,6 +220,32 @@ class PlayPage(Gtk.Box):
         shader.append(self._shader_note)
         self.shader_revealer.set_child(shader)
         top.append(self.shader_revealer)
+
+        # Between Play and the game's first frame: the opening shaders are made
+        # on the first launch (a few minutes), so say so instead of leaving the
+        # press looking ignored. It hides itself when the title starts drawing.
+        self.launch_revealer = Gtk.Revealer()
+        self.launch_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.launch_revealer.set_transition_duration(140)
+        launch = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        launch.add_css_class("pluto-status")
+        launch.set_margin_top(8)
+        launch.set_size_request(460, -1)
+        launch.set_halign(Gtk.Align.START)
+        self.launch_title = _label("Starting Pluto", "pluto-status-title", wrap=True)
+        launch.append(self.launch_title)
+        self.launch_bar = Gtk.ProgressBar()
+        self.launch_bar.add_css_class("pluto-progress")
+        self.launch_bar.set_pulse_step(0.06)
+        launch.append(self.launch_bar)
+        self.launch_note = _label(
+            "Making the shaders the game starts with. The first launch takes a few "
+            "minutes; after that it starts straight away.",
+            "pluto-meta", wrap=True)
+        launch.append(self.launch_note)
+        self.launch_revealer.set_child(launch)
+        top.append(self.launch_revealer)
+        self._launch_pending = False
 
         # Last-run exit report card
         self.exit_revealer = Gtk.Revealer()
@@ -799,6 +826,27 @@ class PlayPage(Gtk.Box):
             child.returncode, self._user_stopped,
             ran_seconds=time.time() - self._launch_ts, message=message)
 
+    def _game_is_up(self) -> bool:
+        """Whether the runtime has presented a frame since this launch."""
+        try:
+            with open(state_dir() / "play.log", "rb") as log:
+                log.seek(0, 2)
+                size = log.tell()
+                log.seek(max(0, size - 8192))
+                tail = log.read().decode("utf-8", "replace")
+        except OSError:
+            return False
+        return "ms/frame" in tail
+
+    def _update_launch(self) -> None:
+        if not self._launch_pending:
+            return
+        if self._exit_report is not None or self._game_is_up():
+            self._launch_pending = False
+            self.launch_revealer.set_reveal_child(False)
+            return
+        self.launch_bar.pulse()
+
     def _update_exit(self) -> None:
         report = self._exit_report
         self.exit_revealer.set_reveal_child(report is not None)
@@ -829,6 +877,7 @@ class PlayPage(Gtk.Box):
         self._update_game(game)
         self._update_controls_and_tiles(view.options_enabled)
         self._update_shader(self.shader_status)
+        self._update_launch()
         self._update_exit()
 
         for cls in _STATUS_CLASSES:
@@ -1161,6 +1210,9 @@ class PlayPage(Gtk.Box):
             high_textures=self.high_textures_toggle.get_active(),
         )
         env.update(display_env(self.selected_display()))
+        self._launch_pending = True
+        self.launch_revealer.set_reveal_child(True)
+        self.launch_bar.pulse()
         self._launch_ts = time.time()
         self._skipped_shaders = False
         self._user_stopped = False
