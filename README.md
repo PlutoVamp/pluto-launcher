@@ -59,7 +59,7 @@ vkd3d-proton on Vulkan.
 |---|---|
 | Linux | CachyOS (Arch) is the tested system; kernel 7.3 or newer |
 | Graphics | NVIDIA card of the 12 GB class; RTX 5070 is the reference; driver 620.85.02 exactly |
-| Memory | 32 GB of RAM; 16 GB is not viable, 24 GB is untested |
+| Memory | 32 GB recommended (26–27 GB working set with High Textures; 17–18 GB on the default profile). 16 GB swaps hard; 24 GB is untested |
 | Proton | Proton Experimental (HDR also needs GE-Proton11-14) |
 | Microsoft DLL | `d3dcompiler_47.dll` version 10 or newer; `setup.sh` finds it |
 | Title | your own copy; nothing is bundled |
