@@ -3,21 +3,22 @@
 <h1 align="center">Pluto Launcher</h1>
 
 <p align="center">
-  <b>The Xbox Series build of one title, running on Linux.</b><br>
-  <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest">Download</a> ·
+  <b>The console build of a Series title, running on a Linux PC.</b><br>
+  <a href="https://github.com/PlutoVamp/pluto-launcher/releases/latest"><b>Download</b></a> ·
   <a href="#install">Install</a> ·
+  <a href="#what-makes-it-different">What makes it different</a> ·
   <a href="#if-something-goes-wrong">Troubleshooting</a>
 </p>
 
-Pluto Launcher runs the Xbox Series build of a title on a Linux PC through
-Proton and an open-source compatibility layer, tuned for one card: an NVIDIA
-RTX 5070 with 12 GB. It is an early public alpha, made by one person in their
-spare time. Every source is credited in [CREDITS.md](CREDITS.md), and every
-number published here comes with the log it was read from.
+Pluto Launcher runs the Xbox Series build of a title on a Linux PC: the console
+executable's own machine code on your CPU, with the console layer, the Windows
+boundary and the graphics API translated underneath it. One person, one card
+(an RTX 5070 with 12 GB), and every number published with the log it was read
+from.
 
 | | |
 |---|---|
-| Status | Public alpha; a 20–25 fps preview, not a 30 fps build |
+| Status | Public alpha: plays from the first cutscene to free play; a 20–25 fps preview, not a 30 fps build |
 | Default profile | 720 render / 1080 output, Series S — a starting point: DLSS, 2×–4× frame generation, HDR10, the ray-tracing build and High Textures are each one switch away |
 | Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
 | Licence | GPL-3.0-or-later |
@@ -25,45 +26,68 @@ number published here comes with the log it was read from.
 > **No original title files are in this repository**, nor any NVIDIA or Microsoft files.
 > You supply your own copy of the title and Microsoft's `d3dcompiler_47.dll`.
 
-## New in this build
+## What makes it different
 
-- **Hardware ray tracing** works and is measured: host-built acceleration
-  structures, the title's ray-tracing shaders rewritten into DXR inline ray
-  queries, **27.5 fps / 35.2 ms in a 150 s arm with 0 faults** and real
-  reflections. Opt-in, off by default.
-- **Frame-rate display**: a DISPLAY switch draws the rate in the game's
-  top-left corner, and with frame generation the base rate and the multiplier.
-  Drawn by the runtime; no overlay program is loaded any more.
-- **Honest memory numbers**: 17–18 GB working set on the default profile,
-  26–27 GB with High Textures.
+**The shaders are translated once, not at runtime.** The title's console shader
+programs are rewritten ahead of time into PC shader code and cached one by one:
+the opening set takes about four minutes on the first launch, and every launch
+after that reuses it. Nothing compiles in the middle of a fight. A warm canary
+checks the driver's cache on each start and says so when it is cold, so the
+rebuild happens up front instead of as a stutter you cannot explain.
+
+**Its ray tracing runs on your RT cores.** The console's ray-tracing programs
+have no PC equivalent, so the translator rewrites them — 13 compute shaders, at
+0 MB of extra VRAM — into DXR 1.1 inline ray queries. That is hardware ray
+tracing on the title's own content: **27.5 fps / 35.2 ms median in a 150 s arm
+with 0 faults**, real reflections and shadows on screen. Opt-in, off by default.
+
+**Frame generation and HDR10 work.** DLSS 2×–4× frame generation takes a 17–18
+fps base to **47–50 shown fps**, and the output is HDR10 on a Wayland session.
+The frame-rate display is drawn by the runtime itself, with the base rate and
+the multiplier beside it — no overlay program is loaded.
+
+**The memory numbers are honest.** 17–18 GB working set on the default profile,
+26–27 GB with High Textures. When a run ends badly, the launcher names what
+happened instead of saying "an error occurred".
 
 ## Status
 
-**Playable, not release-ready.** The story, its cutscenes and free play run on
-this build. The densest downtown blocks still have limited stutter, and frame
-time sits in the 20–25 fps band at the Series S profile. Launch reliability is
-the biggest open issue: on some boots the NVIDIA driver faults at startup.
-Start a session on a fresh boot, and read
-[If something goes wrong](#if-something-goes-wrong).
+**Playable from the first cutscene to free play, not yet release-ready.** The
+story, its cutscenes and free play have all been played through on this build.
+Two things stand between it and a release candidate:
+
+- **Frame time** holds the 20–25 fps band at the Series S profile; the densest
+  downtown blocks are the one place it dips visibly.
+- **Launch reliability** is the biggest open issue. On some boots the NVIDIA
+  driver faults while the game is starting, and in three default runs on the
+  reference card, two ran the card out of memory. The memory accounting behind
+  that is being rebuilt, not patched around.
+
+Start each session on a fresh boot — that is where it is most stable. If a
+launch does go wrong, [If something goes wrong](#if-something-goes-wrong)
+names what happened and what to change.
 
 ## What it does
 
-- **The console build, not a PC port.** The console executable's x86-64 code
-  runs directly on your CPU; the Xbox layer, the Windows boundary and the
-  graphics API are translated underneath it.
-- **One measured PC.** One card, one driver, one profile. Numbers are published
-  with the run they came from, including the bad ones.
 - **A launcher, not a script.** A GTK4 window with Play, Logs, resolution,
   upscaler, frame generation, HDR and presets; everything is also available as
   switches under `./play.sh`.
-- **Shaders translated once and cached.** The first launch compiles the opening
-  set (about four minutes); later launches reuse it and the title makes only
-  what you touch.
+- **One measured PC.** One card, one driver, one profile. Numbers are published
+  with the run they came from, including the bad ones.
+- **Diagnosis, not a stack trace.** When a run dies, the launcher says which
+  driver fault it was and which switch is worth changing first.
 
 **"Native" here means the CPU side is native and the graphics side is
 translated.** There is no emulator and no recompiled port: the console's
 machine code runs as host code, while D3D12 and the title's shaders go through
 vkd3d-proton on Vulkan.
+
+## Who it is for
+
+For someone with an NVIDIA 12 GB card on Linux, 32 GB of RAM, a Wayland
+session and their own copy of the title — who wants to see the console build
+run on a PC today and can live with an alpha. It is **not** for a 16 GB
+machine (it swaps), an AMD card (untested), or anyone expecting 60 fps.
 
 ## What you need
 
@@ -211,6 +235,14 @@ No original title files, no shader dumps, no decompiled code. The runtime is
 GPL-3 upstream plus our patches; the title is read from your copy at run time.
 `setup.sh` finds Microsoft's `d3dcompiler_47.dll` on your PC and never bundles
 it.
+
+---
+
+**If this is the project you were hoping someone would build, a ⭐ helps more
+than you would think** — it is one person's work, and stars are how the next
+person with a 12 GB card finds it. Bug reports and card reports go to
+[Issues](https://github.com/PlutoVamp/pluto-launcher/issues): GPU, driver,
+distro, profile, and the output of `./play.sh --doctor`.
 
 ## Credits and licence
 
