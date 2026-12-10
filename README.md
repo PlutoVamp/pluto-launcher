@@ -115,7 +115,26 @@ output, Series S), on one in-game session:
 | 4x frame generation | ~21 fps | ~84 fps (scales; not measured in this build) |
 
 Frame generation raises what you see, not the game's own rate: input and
-simulation still run at the base figure. The base rate with frame generation
+simulation still run at the base figure.
+
+### By profile (frame generation off)
+
+Measured on the reference card; each row is one 100 s trial, not a paired arm,
+so read them as a band.
+
+| Profile | Render -> output | Upscaler | Median | Base fps |
+|---|---|---|---:|---:|
+| Series S (default) | 720 -> 1080 | title FSR | 39.4 ms | 25 |
+| Series S | 720 -> 1080 | DLSS Quality | 37.4 ms | 27 |
+| Series S | 720 -> 1080 | DLSS Balanced | 35.5 ms | 28 |
+| **Series S** | **720 -> 1080** | **DLSS Performance** | **33.3 ms** | **30** |
+| **Series S** | **720 -> 1080** | **DLSS Ultra Performance** | **33.3 ms** | **30** |
+| Series X | 1080 -> 1440 | DLSS Performance | ~45-48 ms | ~21 |
+| 4K | any -> 4K | DLSS Quality | 377 ms | 3 |
+
+So the **30 fps profiles are the 720 render / 1080 output ones** with DLSS
+Performance or Ultra Performance; the 1440p output profile sits around 21 fps.
+Frame generation multiplies whichever base you pick (2x, 3x, 4x). The base rate with frame generation
 off, at the same profile, is the same ~20-25 fps band.
 
 ## Settings that matter
