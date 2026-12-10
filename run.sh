@@ -192,6 +192,17 @@ else
     rt_settings orig
 fi
 
+# The thread budget (owner, 2026-12-10): the title's workers plus ours were 43
+# threads on 16 CPUs; these caps measured 20.6 -> 22.1 fps and 48.6 -> 45.2 ms
+# in paired arms, and CARD_CPU_HEAP moves ~1.3 GB of copy sides off pinned
+# memory (+1.3 GB free RAM, -2.9 GB swap). This sits before the both-builds
+# defaults so their UPLOAD_AHEAD=1 cannot refill it; defaults() still lets an
+# explicit PLUTO_* win, and protonida is untouched.
+if [[ "$build" == pluto-nvidia* ]]; then
+    defaults THIN_THREADS=4 WIDE_THREADS=2 DSTORAGE_WORKERS=2 UPLOAD_AHEAD=0 \
+        CARD_CPU_HEAP=1
+fi
+
 # Both builds, the same values (foxhound's play-nvidia.ps1 and Protonida's
 # the warm paths agree on these): the thin list path, copies relayed and
 # joined, card buffers, indirect batches, uploads ahead.

@@ -1,7 +1,8 @@
-"""GTK4 / Libadwaita application: two tabs, Play and Logs."""
+"""GTK4 / Libadwaita application: Vicki-inspired sidebar + hero stage + settings/logs."""
 from __future__ import annotations
 
 import sys
+import threading
 
 import gi
 
@@ -14,7 +15,12 @@ from .commands import CommandRunner  # noqa: E402
 from .pages.logs import LogsPage  # noqa: E402
 from .pages.play import PlayPage  # noqa: E402
 from .pages.welcome import WelcomePage  # noqa: E402
-from .play_state import ShaderLoadStatus, read_game_selection  # noqa: E402
+from .play_state import (  # noqa: E402
+    ShaderLoadStatus,
+    detect_hardware_summary,
+    read_game_selection,
+    release_version_label,
+)
 
 # 5 s idle/playing cadence (tiny files only while visible, zero CPU thief
 # beside a scored run); 1 s cadence only while shaders are actively compiling.
@@ -35,8 +41,8 @@ def _wrap_page(page: Gtk.Widget, width: int) -> Gtk.Widget:
     clamp.set_maximum_size(width)
     clamp.set_tightening_threshold(width - 160)
     clamp.set_unit(Adw.LengthUnit.PX)
-    clamp.set_margin_top(40)
-    clamp.set_margin_bottom(40)
+    clamp.set_margin_top(28)
+    clamp.set_margin_bottom(36)
     clamp.set_margin_start(24)
     clamp.set_margin_end(24)
     clamp.set_child(page)
@@ -52,10 +58,10 @@ class PlutoApp(Adw.Application):
         self.start_on_open = False
         self._was_playing = False
         self._sync_source_id: int | None = None
-        # No copy configured yet: the window opens on the first-run page.
         self._first_run = read_game_selection().source == "unset"
         self.play: PlayPage | None = None
         self.logs: LogsPage | None = None
+        self.sidebar: branding.Sidebar | None = None
 
     def _start_game(self) -> bool:
         """``--play``: the window is already on screen; now start the game."""
@@ -74,14 +80,14 @@ class PlutoApp(Adw.Application):
         return GLib.SOURCE_REMOVE
 
     def _sync_state(self, win: Gtk.Widget) -> None:
-        """Keep the top rail state and shader badge synchronized with live state."""
+        """Keep the top rail, sidebar busy state, and shader badge synchronized."""
         if not win.get_visible():
             self._schedule_sync(win, STATE_SECONDS)
             return
         gate = self.runner.refresh_gate()
         running = self.runner.running_pid("play") is not None
+        warming = self.runner.running_pid("warm") is not None
         if self._was_playing and not running:
-            # The game ended: come back to the window instead of staying behind.
             win.present()
         self._was_playing = running
 
@@ -90,14 +96,15 @@ class PlutoApp(Adw.Application):
             self.play.refresh()
             shader = self.play.shader_status
 
+        if self.sidebar is not None:
+            self.sidebar.set_busy(running or warming)
+
         self.header.set_shader_tab_badge(
             shader.active,
             percent=shader.percent,
             indeterminate=shader.indeterminate,
         )
 
-        # A state word only for what matters off the Play page; shader progress
-        # is already on the Play tab's label, so it is not said again here.
         if shader.active:
             self.header.set_state("idle")
         elif running:
@@ -109,6 +116,24 @@ class PlutoApp(Adw.Application):
 
         self._schedule_sync(win, SHADER_TICK_SECONDS if shader.active else STATE_SECONDS)
 
+    def _load_hardware_worker(self) -> None:
+        gpu, disp = detect_hardware_summary()
+        GLib.idle_add(self._apply_hardware, gpu, disp)
+
+    def _apply_hardware(self, gpu: str, disp: str) -> bool:
+        if self.sidebar is not None:
+            self.sidebar.set_hardware(gpu, disp)
+        return False
+
+    def _on_window_close(self, _win: Gtk.Window) -> bool:
+        """Ensure no shader warm process keeps running after the launcher closes."""
+        self.runner.cleanup_on_exit()
+        return False
+
+    def do_shutdown(self) -> None:
+        self.runner.cleanup_on_exit()
+        Adw.Application.do_shutdown(self)
+
     def do_activate(self) -> None:
         if self.get_active_window():
             self.get_active_window().present()
@@ -117,7 +142,8 @@ class PlutoApp(Adw.Application):
             return
         branding.install_theme()
         win = Adw.ApplicationWindow(application=self, title="Pluto Launcher")
-        win.set_default_size(960, 760)
+        win.set_default_size(1140, 740)
+        win.set_size_request(980, 640)
         try:
             win.set_icon_name(branding.MARK_NAME)
         except Exception:
@@ -131,53 +157,88 @@ class PlutoApp(Adw.Application):
         self.stack = stack
 
         def _on_tab(name: str) -> None:
-            # Before a copy is configured the Play tab shows the first-run page.
             if name == "Play" and self._first_run:
                 name = "Welcome"
             stack.set_visible_child_name(name)
             if name == "Logs" and self.logs is not None:
                 self.logs.refresh()
 
+        def _navigate(name: str) -> None:
+            self.header.select_tab(name)
+            _on_tab(name)
+
         def _show_play() -> None:
             self._first_run = False
-            stack.set_visible_child_name("Play")
+            _navigate("Play")
             if self.play is not None:
                 self.play.refresh()
 
-        def _game_set() -> None:
-            _show_play()
+        def _on_console_selected(console: str) -> None:
+            if self.play is not None:
+                self.play.set_console_profile(console)
+            if not self._first_run:
+                _navigate("Play")
 
-        self.header = branding.Header(on_tab_selected=_on_tab)
+        def _on_tool_selected(tool: str) -> None:
+            if tool == "settings":
+                _navigate("Settings")
+            elif tool == "backup" and self.play is not None:
+                _navigate("Settings")
+                self.play.backup_saves()
+            elif tool == "logs":
+                _navigate("Logs")
 
-        play = PlayPage(self.runner, on_state_changed=lambda: self._sync_state(win))
+        self.sidebar = branding.Sidebar(
+            on_console_selected=_on_console_selected,
+            on_tool_selected=_on_tool_selected,
+            version_label=release_version_label(self.runner.repo),
+        )
+        self.header = branding.Header(on_tab_selected=_on_tab, show_brand=False)
+
+        play = PlayPage(
+            self.runner,
+            on_state_changed=lambda: self._sync_state(win),
+            on_navigate=_navigate,
+            on_console_changed=lambda c: self.sidebar.set_console(c) if self.sidebar else None,
+        )
         logs = LogsPage(self.runner)
-        welcome = WelcomePage(self.runner, on_game_set=_game_set, on_skip=_show_play)
+        welcome = WelcomePage(self.runner, on_game_set=_show_play, on_skip=_show_play)
         self.play = play
         self.logs = logs
 
-        # The picture choice is shown once, in the Play page's sentence; the
-        # header no longer repeats it (no profile badge to bind).
+        # Play is a full-bleed hero stage; Settings and Logs scroll cleanly.
         stack.add_named(_wrap_page(welcome, 680), "Welcome")
-        stack.add_named(_wrap_page(play, 680), "Play")
+        stack.add_named(play, "Play")
+        stack.add_named(_wrap_page(play.settings_view, 740), "Settings")
         stack.add_named(_wrap_page(logs, 1040), "Logs")
         stack.set_visible_child_name("Welcome" if self._first_run else "Play")
 
-        # Layer the static Cairo orbital backdrop behind the content stack.
+        # Right side: top nav header floating cleanly over the full-bleed backdrop
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right_col.set_hexpand(True)
+        right_col.set_vexpand(True)
+        right_col.append(self.header.widget)
+        right_col.append(stack)
+
         stage = Gtk.Overlay()
-        stage.set_child(branding.orbital_backdrop())
-        stage.add_overlay(stack)
-        stage.set_vexpand(True)
         stage.set_hexpand(True)
+        stage.set_vexpand(True)
+        stage.set_child(branding.orbital_backdrop())
+        stage.add_overlay(right_col)
 
-        toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(self.header.widget)
-        toolbar.set_content(stage)
+        # Horizontal root split: 248px Vicki-inspired left rail + full-bleed stage
+        shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        shell.set_hexpand(True)
+        shell.set_vexpand(True)
+        shell.append(self.sidebar.widget)
+        shell.append(stage)
 
-        win.set_content(toolbar)
+        win.set_content(shell)
+        win.connect("close-request", self._on_window_close)
+        threading.Thread(target=self._load_hardware_worker, daemon=True).start()
         self._sync_state(win)
         win.present()
         if self.start_on_open:
-            # Shown first, started second: a launch always goes through the UI.
             GLib.timeout_add(500, self._start_game)
 
 

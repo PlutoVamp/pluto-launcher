@@ -256,15 +256,20 @@ if (( prebuilt )); then
     # that skips this never breaks a launch.
     pb_dll="${D3DCOMPILER_47:-$PLUTO_DATA/d3dcompiler_47.dll}"
     if [[ -f "$pb_dll" ]] && real_dll "$pb_dll"; then
+        pb_target="$ROOT/prebuilt"
+        if [[ ! -w "$pb_target" ]]; then
+            pb_target="$PLUTO_CACHE/prebuilt"
+        fi
         if (( CHECK )); then
-            if [[ -f "$ROOT/prebuilt/d3dcompiler_47.dll" ]]; then
+            if [[ -f "$pb_target/d3dcompiler_47.dll" ]]; then
                 ok "d3dcompiler_47.dll is beside the bundled game layer"
             else
                 warn "d3dcompiler_47.dll will be copied beside the bundled game layer (run this without --check)"
             fi
         else
-            cmp -s "$pb_dll" "$ROOT/prebuilt/d3dcompiler_47.dll" ||
-                cp -f "$pb_dll" "$ROOT/prebuilt/d3dcompiler_47.dll"
+            mkdir -p "$pb_target"
+            cmp -s "$pb_dll" "$pb_target/d3dcompiler_47.dll" ||
+                cp -f "$pb_dll" "$pb_target/d3dcompiler_47.dll"
             ok "d3dcompiler_47.dll put beside the bundled game layer (version $(dll_version "$pb_dll" || echo unknown))"
         fi
     fi

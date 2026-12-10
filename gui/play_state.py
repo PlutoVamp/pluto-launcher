@@ -10,9 +10,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping
+from typing import Any, Literal, Mapping
 
 from . import warm_parser
 from .commands import Gate
@@ -23,6 +24,40 @@ DisplayChoice = Literal["window", "borderless", "fullscreen"]
 DISPLAY_CHOICES = (("window", "a window"),
                    ("borderless", "borderless (keeps aspect)"),
                    ("fullscreen", "fullscreen"))
+
+FRAMEGEN_CHOICES = (
+    ("off", "Off"),
+    ("2", "2×  (DLSS Frame Gen)"),
+    ("3", "3×  (DLSS Multi-Frame Gen · RTX 50)"),
+    ("4", "4×  (DLSS Multi-Frame Gen · RTX 50)"),
+)
+FRAMEGEN_VALID_FRAMES = (2, 3, 4)
+
+
+def gui_prefs_path() -> Path:
+    """User-local JSON file for opt-in launcher toggles (never touches pluto.conf)."""
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local" / "state")
+    return base / "pluto-launcher" / "gui-prefs.json"
+
+
+def load_gui_prefs(path: Path | None = None) -> dict[str, Any]:
+    """Read persisted opt-in GUI toggles; returns an empty dict on any error."""
+    target = gui_prefs_path() if path is None else path
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_gui_prefs(prefs: Mapping[str, Any], path: Path | None = None) -> None:
+    """Persist opt-in GUI toggles atomically."""
+    target = gui_prefs_path() if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(prefs), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(target)
 
 
 def display_env(choice: str) -> dict[str, str]:
@@ -442,6 +477,29 @@ def preset_console(res_id: str) -> str:
     raise ValueError(f"unknown resolution preset: {res_id}")
 
 
+def read_release_info(repo: Path) -> dict[str, str]:
+    """Read key=value metadata from ``prebuilt/BUILD_INFO.txt`` if bundled."""
+    info: dict[str, str] = {}
+    path = repo / "prebuilt" / "BUILD_INFO.txt"
+    try:
+        for line in path.read_text(errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                info[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return info
+
+
+def release_version_label(repo: Path) -> str:
+    """Short version string for the sidebar / Settings (empty outside a bundle)."""
+    info = read_release_info(repo)
+    commit = info.get("launcher_commit", "")
+    if commit:
+        return f"Release {commit[:8]}"
+    return ""
+
+
 def read_preset_results(path: Path) -> dict[str, dict]:
     """Measured presets, keyed "<res>/<upscaler>", from the measurement
     runner's file. Missing or unreadable: no entries."""
@@ -479,14 +537,21 @@ def preset_measured_label(res_id: str, upscaler_id: str,
 
 def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
                      upscaler: str | None = None, quality: str | None = None,
-                     rt: bool = False) -> dict[str, str]:
+                     rt: bool = False, hw_rt: bool = False,
+                     framegen: bool = False, framegen_frames: int = 2,
+                     hdr: bool = False, gsync: bool = False,
+                     scoped_barriers: bool = False,
+                     vram_saver: bool = False,
+                     high_textures: bool = False) -> dict[str, str]:
     """Build the exact per-launch environment for CommandRunner.spawn_play().
 
     Always passes PLUTO_GUI=1 and PLUTO_NO_NOTIFY=1 (in-app shader loader
     replaces desktop notifications). A chosen resolution preset other than the
     default goes as PLUTO_RES, else the Series X opt-in as PLUTO_NVIDIA_RES;
     an upscaler other than the title's as PLUTO_UPSCALER; PLUTO_HUD=1 only
-    when the user toggles the FPS HUD on. Never injects RT or FG env vars.
+    when the user toggles the FPS HUD on. Opt-in graphics features (`hw_rt`,
+    `framegen` / `framegen_frames` 2..4, `hdr`, `gsync`, `scoped_barriers`,
+    `vram_saver`) are only injected when explicitly requested by the user.
 
     `quality` (gui/quality.py): "auto" sends nothing (run.sh's own default,
     and builds that refuse an explicit tier still start); a tier sends
@@ -495,10 +560,85 @@ def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
     None keeps the behaviour from before the quality choice existed.
     """
     env = {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1"}
-    if rt:
-        # Opt-in ray tracing (PLUTO_RT=1 in run.sh): the title's own RT light
-        # and reflections, a 10 GB+ NVIDIA card only, never a scored row.
+    if hw_rt:
+        # Verified Hardware DXR S2 (pluto-nvidia-rt, Patch 19, /).
+        env["PLUTO_BUILD"] = "pluto-nvidia-rt"
         env["PLUTO_RT"] = "1"
+        env["PLUTO_RT_HOST_AS"] = "3"
+        env["PLUTO_RT_RAY_QUERY"] = "1"
+        env["PLUTO_BVH_BUILDER"] = "0"
+    elif rt:
+        # Opt-in legacy software ray tracing (PLUTO_RT=1 in run.sh).
+        env["PLUTO_RT"] = "1"
+    if framegen:
+        if framegen_frames not in FRAMEGEN_VALID_FRAMES:
+            raise ValueError(f"unknown framegen multiplier: {framegen_frames} (expected 2, 3, or 4)")
+        env["PLUTO_FRAMEGEN"] = "1"
+        if framegen_frames != 2:
+            env["PLUTO_FRAMEGEN_FRAMES"] = str(framegen_frames)
+    if hdr:
+        env.setdefault("PLUTO_BUILD", "pluto-nvidia-rt")
+        env["PLUTO_HDR"] = "1"
+    if gsync:
+        env["PLUTO_GSYNC"] = "1"
+    if scoped_barriers:
+        env.setdefault("PLUTO_BUILD", "pluto-nvidia-rt")
+        env["PLUTO_BARRIER_GROUPS_SCOPED"] = "1"
+        env["PLUTO_SYNC_CACHE_SKIP"] = "1"
+    if vram_saver:
+        # Patch 28 shared code table (-2.5 GB VRAM, ) + 12 GB allocation
+        # profile + Patch 22 RTAS LRU + Patch 23 Series X
+        # stream-budget clamp + Patch 24 DLSS-G save-switch reset + Patch 25
+        # idle target eviction + Patch 27 active 2.2 GB texture-slab ceiling &
+        # lazy depth twins + Patch 31 decoupled staging/PC texture pooling &
+        # 1 GB IN_PC cap + Patch 32 128 MB send-spare cap.
+        effective_res = None
+        if quality in (None, "custom"):
+            if res is not None:
+                effective_res = res
+            elif series_x:
+                effective_res = "1440"
+        is_series_x = effective_res is not None and preset_console(effective_res) == "series-x"
+        env.setdefault("PLUTO_BUILD", "pluto-nvidia-rt")
+        env["PLUTO_SHADER_CODE_TABLE_SHARED"] = "1"
+        env["PLUTO_VRAM_BUDGET_MB"] = "9200"
+        env["PLUTO_CARD_WINDOWS_MB"] = "0"
+        env["PLUTO_WINDOWS_BAR_MB"] = "512" if is_series_x else "1024"
+        env["PLUTO_CARD_BUFFERS_MB"] = "1024"
+        env["PLUTO_TEXTURE_STAGE_MS"] = "16"
+        env["PLUTO_EARLY_TEXTURES_MS"] = "12"
+        env["PLUTO_DYNAMIC_SLOTS"] = "491520"
+        env["PLUTO_DEPTH_TWINS"] = "lazy"
+        env["PLUTO_STAGING_POOL"] = "1"
+        env["PLUTO_PC_TEXTURE_POOL"] = "1"
+        env["PLUTO_IN_PC_BUDGET_MB"] = "1024"
+        env["PLUTO_SEND_SPARE_MB"] = "128"
+        if hw_rt:
+            env["PLUTO_RT_HOST_AS_LRU"] = "1"
+        if is_series_x:
+            env["PLUTO_STREAM_BUDGET_MB"] = "3000"
+            env["PLUTO_TEXTURE_BUDGET_MB"] = "2200"
+            env["PLUTO_TEXTURE_BUDGET_SWEEP"] = "1"
+            env["PLUTO_TARGET_EVICT"] = "1"
+            env["PLUTO_SHOW_AFTER"] = "1"  # grey neutral for fresh slots, not null/black
+            if effective_res in ("1440", "1080-1440"):
+                env["PLUTO_1440P_LEGACY_UI"] = "1"
+            if effective_res == "1080-1440":
+                env["PLUTO_CARD_ROOM_FOR_TARGETS_MB"] = "2048"
+        if framegen:
+            env["PLUTO_FRAMEGEN_STALL_RESET_MS"] = "2500"
+    if high_textures:
+        # Owner report 2026-12-10: cloth read soft and textures popped to a
+        # stand-in. The launcher's 1024 px cap (run.sh TEXTURE_MAX) is the
+        # softness; NO_WAIT showing the stand-in is the pop-in; and with RT
+        # off the filled reflections can read green. Raise the cap to 2K
+        # (not every level, which is what overruns 12 GB), let a texture
+        # that has no card room land in PC memory instead of waiting, and
+        # turn the reflection fill off. Shirt is the jacket; the trade is
+        # VRAM/RAM, so it stays an opt-in and is not implied by vram_saver.
+        env["PLUTO_TEXTURE_MAX"] = "2048"
+        env["PLUTO_TEXTURES_IN_PC"] = "1"
+        env["PLUTO_AMBIENT_SPECULAR"] = "0"
     if quality is not None:
         from .quality import QUALITY_IDS
         if quality not in QUALITY_IDS:
@@ -519,9 +659,80 @@ def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
         if upscaler not in dict(UPSCALER_PRESETS):
             raise ValueError(f"unknown upscaler preset: {upscaler}")
         env["PLUTO_UPSCALER"] = upscaler
+    if env.get("PLUTO_UPSCALER", "").startswith("dlss"):
+        # Owner report 2026-12-10: at dlss-performance a shirt read soft.
+        # DLSS's own sharpening (0..1); 0.4 is the mild setting. A user can
+        # override it in the environment (the runtime reads PLUTO_DLSS_SHARPNESS).
+        env.setdefault("PLUTO_DLSS_SHARPNESS", "0.4")
     if hud:
         env["PLUTO_HUD"] = "1"
     return env
+
+
+def detect_hardware_summary() -> tuple[str, str]:
+    """Read-only hardware summary ``(gpu_label, display_label)`` for the sidebar.
+
+    Safe to call on a background worker thread; never raises.
+    """
+    gpu_label = ""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+            name = parts[0].removeprefix("NVIDIA GeForce ").removeprefix("NVIDIA ")
+            if len(parts) > 1 and parts[1].isdigit():
+                gb = round(int(parts[1]) / 1024)
+                gpu_label = f"{name} · {gb} GB"
+            else:
+                gpu_label = name
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not gpu_label:
+        vendor = detect_gpu_vendor()
+        gpu_label = {"nvidia": "NVIDIA GPU", "amd": "AMD GPU"}.get(vendor, "Graphics adapter")
+
+    display_label = ""
+    try:
+        proc = subprocess.run(
+            ["kscreen-doctor", "-o"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            clean = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+            cur_name, prio, vrr, hdr = "", 0, "", ""
+            best: tuple[str, str, str] | None = None
+            for line in clean.splitlines():
+                if line.startswith("Output:"):
+                    if cur_name and prio == 1:
+                        best = (cur_name, vrr, hdr)
+                    toks = line.split()
+                    cur_name = toks[2] if len(toks) > 2 else ""
+                    prio, vrr, hdr = 0, "", ""
+                elif "priority " in line:
+                    try:
+                        prio = int(line.split("priority", 1)[1].strip().split()[0])
+                    except ValueError:
+                        pass
+                elif "Vrr:" in line:
+                    vrr = line.split("Vrr:", 1)[1].strip().split()[0]
+                elif "HDR:" in line:
+                    hdr = line.split("HDR:", 1)[1].strip().split()[0]
+            if cur_name and prio == 1:
+                best = (cur_name, vrr, hdr)
+            if best:
+                out_name, out_vrr, out_hdr = best
+                tags = [out_name]
+                if out_vrr in ("Automatic", "Always"):
+                    tags.append("G-Sync")
+                if out_hdr == "enabled":
+                    tags.append("HDR")
+                display_label = " · ".join(tags)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return gpu_label, display_label
 
 
 def compute_launch_state(

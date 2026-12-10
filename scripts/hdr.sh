@@ -25,6 +25,37 @@
 
 _hdr_say() { echo "hdr: $*; continuing in SDR" >&2; }
 
+# Find an installed Wayland-capable Proton (preferring our view-tree build of
+# GE-Proton when it matches the installed GE-Proton version, else stock
+# GE-Proton11-14 proven in ) when PLUTO_HDR is requested and PROTON was
+# not explicitly set.
+_hdr_find_proton() {
+    local base="${PLUTO_STEAM_COMPAT_DIR:-$HOME/.local/share/Steam/compatibilitytools.d}"
+    local data="${PLUTO_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/pluto}"
+    local vt="$data/proton-viewtree-ge"
+    local stock="" cand
+    for cand in "$base"/GE-Proton11-14* "$base"/GE-Proton* "$base"/Proton-GE*; do
+        if [[ -f "$cand/files/lib/wine/x86_64-windows/winewayland.drv" ]]; then
+            stock="$cand"
+            break
+        fi
+    done
+    if [[ -f "$vt/files/lib/wine/x86_64-windows/winewayland.drv" && -f "$vt/.pluto-viewtree" ]]; then
+        local mver sver=""
+        mver="$(awk '{print $1}' "$vt/.pluto-viewtree" 2>/dev/null || true)"
+        [[ -n "$stock" && -f "$stock/version" ]] && sver="$(awk '{print $2}' "$stock/version" 2>/dev/null || true)"
+        if [[ -z "$sver" || "$mver" == "$sver" ]]; then
+            echo "$vt"
+            return 0
+        fi
+    fi
+    if [[ -n "$stock" ]]; then
+        echo "$stock"
+        return 0
+    fi
+    return 1
+}
+
 # kscreen-doctor -o for output $1 (empty: the priority-1 output), printed as
 # "<name> <hdr> <min> <peak> <average>" (<hdr>: enabled, disabled,
 # incapable; nits; the peak is KDE's override when one is set). Nothing if
@@ -60,8 +91,20 @@ pluto_hdr_setup() {
         unset PLUTO_HDR; return 0
     fi
     local proton="${PROTON:-}"
-    if [[ -z "$proton" ]] && declare -F proton_dir >/dev/null; then
-        proton="$(proton_dir 2>/dev/null)" || proton=""
+    local proton_explicit=1
+    if [[ -z "$proton" ]]; then
+        proton_explicit=0
+        if declare -F proton_dir >/dev/null; then
+            proton="$(proton_dir 2>/dev/null)" || proton=""
+        fi
+    fi
+    if [[ ! -f "$proton/files/lib/wine/x86_64-windows/winewayland.drv" ]] && (( ! proton_explicit )); then
+        local auto_proton=""
+        if auto_proton="$(_hdr_find_proton)"; then
+            proton="$auto_proton"
+            export PROTON="$proton"
+            echo "hdr: using Wayland-capable Proton $(basename "$proton")" >&2
+        fi
     fi
     if [[ ! -f "$proton/files/lib/wine/x86_64-windows/winewayland.drv" ]]; then
         _hdr_say "this Proton has no Wine Wayland driver (${proton:-none}); set PROTON to one that has (GE-Proton11-14)"
@@ -91,6 +134,9 @@ pluto_hdr_setup() {
     local layer="$proton/files/share/hdr-colorspace/explicit_layer.d"
     if [[ -d "$layer" ]]; then
         export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$layer"
+        if [[ -n "${VK_LAYER_PATH:-}" ]]; then
+            export VK_LAYER_PATH="$VK_LAYER_PATH:$layer"
+        fi
         export WINE_HDR_COLORSPACE_LAYER=1
     fi
     if [[ "$mode" == sdr-wayland ]]; then
@@ -103,11 +149,15 @@ pluto_hdr_setup() {
     export DXVK_HDR=1
     export PLUTO_HDR=1
     if [[ -z "${PLUTO_HDR_INFO:-}" ]]; then
+        # Clamp min luminance to <= 0.01 nits: KDE reports an IPS panel's
+        # physical backlight floor (~0.25 nits), which lifts the PQ black code
+        # to ~8.5% of the range and washes out shadows on top of the panel.
         # Full frame never above the peak (KDE's override can be lower).
-        local full
+        local min_c full
+        min_c="$(awk -v m="$min" 'BEGIN { if (m < 0) m = 0; print (m > 0.01 ? "0.01" : m) }')"
         full="$(awk -v a="$avg" -v p="$peak" 'BEGIN { print ((a > 0 && a < p) ? a : p) }')"
-        if awk -v m="$min" -v p="$peak" 'BEGIN { exit !(p > 0 && m < p) }'; then
-            export PLUTO_HDR_INFO="$min,$peak,$full"
+        if awk -v m="$min_c" -v p="$peak" 'BEGIN { exit !(p > 0 && m < p) }'; then
+            export PLUTO_HDR_INFO="$min_c,$peak,$full"
         fi
     fi
     echo "hdr: on for $name (${PLUTO_HDR_INFO:-luminance from DXGI} nits; Wine Wayland driver)" >&2

@@ -1,8 +1,10 @@
-"""Play page: the launch as one sentence, then one action.
+"""Play hero stage & frosted-glass Settings page (Vicki-inspired layout).
 
-Layout: the game, a three-line
-sentence whose underlined words are the choices, the Play / Stop slot with its
-status, and everything else under "More options".
+``PlayPage`` renders the atmospheric hero view (game title, luminous chrome
+PLAY button, Settings shortcut, live status, and four clickable frosted-glass
+quick-status tiles). Its companion ``self.settings_view`` hosts all graphics,
+DLSS / Multi-Frame Generation (2x/3x/4x), Hardware DXR, HDR10, NVIDIA G-Sync,
+and maintenance cards for the SETTINGS tab.
 """
 from __future__ import annotations
 
@@ -13,16 +15,16 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-from .. import config_table, quality as q
+from .. import quality as q
 from ..commands import CommandRunner
 from ..first_run import parse_commits_behind, update_sentence
 from ..play_state import (
     DEFAULT_RES,
-    DISPLAY_CHOICES,
-    display_env,
     DEFAULT_UPSCALER,
+    DISPLAY_CHOICES,
+    FRAMEGEN_CHOICES,
     RES_PRESETS,
     ExitReport,
     GameSelection,
@@ -32,24 +34,27 @@ from ..play_state import (
     describe_exit,
     detect_gpu_vendor,
     detect_profile,
+    display_env,
     gui_log_path,
     last_launcher_message,
+    load_gui_prefs,
     log_size,
-    read_play_alert,
     mangohud_available,
     preset_console,
     preset_measured_label,
     read_game_selection,
     read_log_since,
+    read_play_alert,
     read_preset_results,
     read_shader_load_status,
+    release_version_label,
+    save_gui_prefs,
     saved_profile_note,
     upscaler_choices,
 )
 
 _STATUS_CLASSES = ("state-ready", "state-running", "state-warming", "state-held",
                    "state-missing-game", "state-blocked")
-_VERDICT_WORDS = {"PASS": "Passed", "FAIL": "Failed", "UNREADABLE": "Unreadable"}
 
 
 def _label(text: str = "", *classes: str, wrap: bool = False) -> Gtk.Label:
@@ -62,23 +67,44 @@ def _label(text: str = "", *classes: str, wrap: bool = False) -> Gtk.Label:
     return label
 
 
-def _word_dropdown(items: list[str], tooltip: str) -> Gtk.DropDown:
-    """A choice that reads as an underlined word inside the sentence."""
+def _select_dropdown(items: list[str], tooltip: str) -> Gtk.DropDown:
     dd = Gtk.DropDown.new_from_strings(items)
-    dd.add_css_class("pluto-word")
-    dd.set_halign(Gtk.Align.START)
+    dd.add_css_class("pluto-select")
+    dd.set_halign(Gtk.Align.END)
+    dd.set_valign(Gtk.Align.CENTER)
     dd.set_tooltip_text(tooltip)
     return dd
 
 
+def _card(kicker: str) -> tuple[Gtk.Box, Gtk.Box]:
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    outer.add_css_class("pluto-card")
+    hdr = _label(kicker, "pluto-section-kicker")
+    outer.append(hdr)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    outer.append(body)
+    return outer, body
+
+
 class PlayPage(Gtk.Box):
-    def __init__(self, runner: CommandRunner,
-                 on_state_changed: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        runner: CommandRunner,
+        on_state_changed: Callable[[], None] | None = None,
+        on_navigate: Callable[[str], None] | None = None,
+        on_console_changed: Callable[[str], None] | None = None,
+    ):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.add_css_class("pluto-play")
-        self.set_valign(Gtk.Align.START)
+        self.add_css_class("pluto-hero-stage")
+        self.set_vexpand(True)
+        self.set_hexpand(True)
+
         self.runner = runner
         self._on_state_changed = on_state_changed
+        self._on_navigate = on_navigate
+        self._on_console_changed = on_console_changed
+
         self._notice = ""
         self._last_game = GameSelection(path="", source="unset", exists=False)
         self._has_mangohud = mangohud_available()
@@ -91,179 +117,101 @@ class PlayPage(Gtk.Box):
         self.shader_status = ShaderLoadStatus()
         self._gpu_vendor = detect_gpu_vendor()
         self._upscalers = upscaler_choices(self._gpu_vendor)
-        # The quality choice (gui/quality.py). Card memory and each tier's
-        # values come from scripts/presets.sh on a worker thread; until they
-        # arrive, picking a tier fills nothing in.
         self._card_mb: int | None = None
         self._auto_tier: str | None = None
         self._tiers: dict[str, q.TierValues] = {}
         self._needs: dict[str, int] = {}
         self._syncing = False
         self._choice_error = ""
-        # One text axis: the sentence's lead words hang in the left margin and
-        # every other block starts where the chosen words start.
-        self._lead = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        self._restored_quality = "auto"
 
-        self.append(self._build_game())
-        self.append(self._build_sentence())
-        self.append(self._build_action())
-        self.append(self._build_more())
+        # Build the settings view first so all controls exist before hero wiring.
+        self.settings_view = self._build_settings()
+        self._build_hero()
+
         self._install_keyboard_shortcuts()
         self._restore_choices()
+        self._restore_gui_prefs()
         threading.Thread(target=self._quality_worker, daemon=True).start()
         self.refresh()
 
-    def _hang(self, child: Gtk.Widget) -> Gtk.Box:
-        """A block whose content starts on the text axis."""
-        block = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        block.add_css_class("pluto-block")
-        gutter = Gtk.Box()
-        self._lead.add_widget(gutter)
-        block.append(gutter)
-        child.set_hexpand(True)
-        block.append(child)
-        return block
-
     # ------------------------------------------------------------------
-    # Game
+    # Hero Play Stage (Vicki-inspired full-bleed stage)
     # ------------------------------------------------------------------
-    def _build_game(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    def _build_hero(self) -> None:
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        top.set_valign(Gtk.Align.START)
+        top.set_margin_top(16)
 
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        text.set_hexpand(True)
-        text.set_valign(Gtk.Align.CENTER)
-        self.game_title = _label("", "pluto-game-name", wrap=True)
-        self.game_where = _label("", "pluto-meta")
-        self.game_where.set_ellipsize(Pango.EllipsizeMode.START)
-        text.append(self.game_title)
-        text.append(self.game_where)
-        row.append(text)
+        pill_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        pill_row.set_halign(Gtk.Align.START)
+        self._hero_pill = _label("XBOX SERIES S · 1080P", "pluto-badge-pill")
+        self._hero_game_chip = _label("", "pluto-meta")
+        self._hero_game_chip.set_ellipsize(Pango.EllipsizeMode.END)
+        pill_row.append(self._hero_pill)
+        pill_row.append(self._hero_game_chip)
+        top.append(pill_row)
 
-        self.choose = Gtk.Button.new_with_mnemonic("_Change…")
-        self.choose.add_css_class("pluto-btn-quiet")
-        self.choose.set_valign(Gtk.Align.CENTER)
-        self.choose.connect("clicked", self._on_choose_game)
-        row.append(self.choose)
-        box.append(row)
+        hero_title = _label("PLUTO", "pluto-hero-title")
+        top.append(hero_title)
 
-        self.game_feedback = _label("", "pluto-meta", wrap=True)
-        self.game_feedback.set_visible(False)
-        box.append(self.game_feedback)
-        return self._hang(box)
+        self._hero_sub = _label("", "pluto-hero-sub", wrap=True)
+        self._hero_sub.set_max_width_chars(62)
+        top.append(self._hero_sub)
 
-    # ------------------------------------------------------------------
-    # The sentence: picture, upscaler, window
-    # ------------------------------------------------------------------
-    def _build_sentence(self) -> Gtk.Widget:
-        grid = Gtk.Grid(column_spacing=16, row_spacing=8)
-        grid.add_css_class("pluto-block")
-        grid.add_css_class("pluto-sentence")
+        # Primary action row: luminous chrome PLAY (or STOP) + Settings outline
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        actions.set_margin_top(16)
+        actions.set_halign(Gtk.Align.START)
 
-        self.quality_dropdown = _word_dropdown(
-            [label for _, label in q.QUALITY_CHOICES],
-            "How much detail and card memory the game uses; Auto picks it from "
-            "this PC's video memory")
-        quality_words = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        quality_words.append(self.quality_dropdown)
-        quality_tail = Gtk.Label(label="quality", xalign=0.0)
-        quality_tail.add_css_class("pluto-lead")
-        quality_words.append(quality_tail)
-        self.quality_note = _label("", "pluto-meta", wrap=True)
-
-        # One control for console and resolution: each picture names its console.
-        self.res_dropdown = _word_dropdown(
-            [r[1] for r in RES_PRESETS],
-            "The size of the picture, and how much detail the game draws")
-        self.upscaler_dropdown = _word_dropdown(
-            [u[1] for u in self._upscalers],
-            "What sharpens the picture up to that size (DLSS is listed on NVIDIA cards only)")
-        self.display_dropdown = _word_dropdown(
-            [d[1] for d in DISPLAY_CHOICES], "A window, borderless (keeps the picture's aspect), or fullscreen")
-
-        lead_label = Gtk.Label(label="Play at", xalign=1.0)
-        lead_label.add_css_class("pluto-lead")
-        lead_label.set_valign(Gtk.Align.BASELINE_CENTER)
-        self._lead.add_widget(lead_label)
-        quality_words.set_valign(Gtk.Align.BASELINE_CENTER)
-        grid.attach(lead_label, 0, 0, 1, 1)
-        grid.attach(quality_words, 1, 0, 1, 1)
-        grid.attach(self.quality_note, 1, 1, 1, 1)
-
-        for row, (lead, control) in enumerate((
-                ("Show it at", self.res_dropdown),
-                ("upscaled by", self.upscaler_dropdown),
-                ("in", self.display_dropdown)), start=2):
-            lead_label = Gtk.Label(label=lead, xalign=1.0)
-            lead_label.add_css_class("pluto-lead")
-            lead_label.set_valign(Gtk.Align.BASELINE_CENTER)
-            self._lead.add_widget(lead_label)
-            control.set_valign(Gtk.Align.BASELINE_CENTER)
-            grid.attach(lead_label, 0, row, 1, 1)
-            grid.attach(control, 1, row, 1, 1)
-
-        # Ray tracing is the title's own: opt-in, unverified (structure pages
-        # open), never part of a scored row; run.sh refuses it under 10 GB.
-        self.rt_check = Gtk.CheckButton(label="Ray tracing (experimental)")
-        self.rt_check.set_tooltip_text(
-            "The title's own ray-traced light and reflections. Needs a 10 GB or "
-            "larger NVIDIA card; not verified yet, and slower")
-        self.rt_check.add_css_class("pluto-option-title")
-        rt_lead = Gtk.Label(label="and", xalign=1.0)
-        rt_lead.add_css_class("pluto-lead")
-        rt_lead.set_valign(Gtk.Align.BASELINE_CENTER)
-        self._lead.add_widget(rt_lead)
-        grid.attach(rt_lead, 0, 5, 1, 1)
-        grid.attach(self.rt_check, 1, 5, 1, 1)
-
-        # The measured contract: a number only from its own run, else "not measured yet".
-        self.preset_measured = _label("", "pluto-meta", wrap=True)
-        self.preset_measured.set_margin_top(4)
-        grid.attach(self.preset_measured, 1, 6, 1, 1)
-        self.saved_note = _label("", "pluto-meta", wrap=True)
-        self.saved_note.set_visible(False)
-        grid.attach(self.saved_note, 1, 7, 1, 1)
-
-        self.quality_dropdown.connect("notify::selected", self._on_quality_changed)
-        self.res_dropdown.connect("notify::selected", self._on_picture_changed)
-        self.upscaler_dropdown.connect("notify::selected", self._on_picture_changed)
-        self.display_dropdown.connect("notify::selected", self._on_option_changed)
-        return grid
-
-    # ------------------------------------------------------------------
-    # The action: Play or Stop, its status, shader progress, how it ended
-    # ------------------------------------------------------------------
-    def _build_action(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-
-        self.play = Gtk.Button.new_with_mnemonic("_Play")
+        self.play = Gtk.Button.new_with_mnemonic("_PLAY")
         self.play.add_css_class("pluto-btn-primary")
         self.play.connect("clicked", self._on_play)
-        self.stop = Gtk.Button.new_with_mnemonic("_Stop game")
+
+        self.stop = Gtk.Button.new_with_mnemonic("_STOP GAME")
         self.stop.add_css_class("pluto-btn-stop")
         self.stop.connect("clicked", self._on_stop)
         self.stop.set_visible(False)
-        slot = Gtk.Box()
-        slot.set_halign(Gtk.Align.START)
-        slot.append(self.play)
-        slot.append(self.stop)
-        box.append(slot)
 
-        # Under the slot, so it never squeezes beside it; hidden when simply ready.
+        self.settings_hero_btn = Gtk.Button(label="Settings")
+        self.settings_hero_btn.add_css_class("pluto-btn-outline")
+        self.settings_hero_btn.set_tooltip_text("Configure graphics, ray tracing, HDR10, and display sync")
+        self.settings_hero_btn.connect("clicked", lambda _b: self._go_tab("Settings"))
+
+        actions.append(self.play)
+        actions.append(self.stop)
+        actions.append(self.settings_hero_btn)
+        top.append(actions)
+
+        # Active profile one-line link -> jumps to Settings tab
+        self._hero_summary_btn = Gtk.Button()
+        self._hero_summary_btn.add_css_class("pluto-hero-link")
+        self._hero_summary_btn.set_halign(Gtk.Align.START)
+        self._hero_summary_btn.connect("clicked", lambda _b: self._go_tab("Settings"))
+        self._hero_summary_lbl = _label("", "pluto-meta")
+        self._hero_summary_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._hero_summary_lbl.set_max_width_chars(78)
+        self._hero_summary_btn.set_child(self._hero_summary_lbl)
+        top.append(self._hero_summary_btn)
+
+        # Live status (hidden when simply ready)
         self._status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self._status_box.add_css_class("pluto-status")
+        self._status_box.set_margin_top(6)
         self.status_title = _label("", "pluto-status-title", wrap=True)
         self.status = _label("", "pluto-meta", wrap=True)
         self._status_box.append(self.status_title)
         self._status_box.append(self.status)
-        box.append(self._status_box)
+        top.append(self._status_box)
 
-        # Shader progress (warm, or the opt-in preload before the game).
+        # Shader compile progress bar
         self.shader_revealer = Gtk.Revealer()
         self.shader_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         self.shader_revealer.set_transition_duration(140)
-        shader = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        shader = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        shader.set_margin_top(8)
+        shader.set_size_request(460, -1)
+        shader.set_halign(Gtk.Align.START)
         self.shader_bar = Gtk.ProgressBar()
         self.shader_bar.add_css_class("pluto-progress")
         self.shader_bar.set_pulse_step(0.18)
@@ -272,14 +220,15 @@ class PlayPage(Gtk.Box):
         self._shader_note.set_visible(False)
         shader.append(self._shader_note)
         self.shader_revealer.set_child(shader)
-        box.append(self.shader_revealer)
+        top.append(self.shader_revealer)
 
-        # How the last launch ended, when it did not end well.
+        # Last-run exit report card
         self.exit_revealer = Gtk.Revealer()
         self.exit_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         self.exit_revealer.set_transition_duration(140)
         exit_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         exit_box.add_css_class("pluto-exit")
+        exit_box.set_margin_top(8)
         self.exit_title = _label("", "pluto-exit-title", wrap=True)
         self.exit_detail = _label("", "pluto-meta", wrap=True)
         self.exit_detail.set_selectable(True)
@@ -297,69 +246,280 @@ class PlayPage(Gtk.Box):
         exit_box.append(self.exit_detail)
         exit_box.append(links)
         self.exit_revealer.set_child(exit_box)
-        box.append(self.exit_revealer)
-        return self._hang(box)
+        top.append(self.exit_revealer)
+
+        self.append(top)
+
+        # Spacer pushes quick-status glass tiles to the bottom of the stage
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        self.append(spacer)
+
+        # Four clickable frosted-glass quick-status tiles
+        tiles = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        tiles.set_homogeneous(True)
+        tiles.set_margin_top(20)
+        self._tile_console = self._make_tile("CONSOLE", "Series S", "720→1080p")
+        self._tile_upscale = self._make_tile("UPSCALING", "DLSS Quality", "Frame Gen Off")
+        self._tile_rt = self._make_tile("RAY TRACING", "RT Off", "Standard Barriers")
+        self._tile_display = self._make_tile("DISPLAY", "Windowed", "SDR · Standard")
+        for btn, _val, _det in (
+            self._tile_console, self._tile_upscale, self._tile_rt, self._tile_display,
+        ):
+            tiles.append(btn)
+        self.append(tiles)
+
+    def _make_tile(self, kicker: str, value: str, detail: str) -> tuple[Gtk.Button, Gtk.Label, Gtk.Label]:
+        btn = Gtk.Button()
+        btn.add_css_class("pluto-tile")
+        btn.connect("clicked", lambda _b: self._go_tab("Settings"))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_halign(Gtk.Align.FILL)
+        k = _label(kicker, "pluto-tile-kicker")
+        v = _label(value, "pluto-tile-value")
+        v.set_ellipsize(Pango.EllipsizeMode.END)
+        d = _label(detail, "pluto-tile-detail")
+        d.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(k)
+        box.append(v)
+        box.append(d)
+        btn.set_child(box)
+        return btn, v, d
 
     # ------------------------------------------------------------------
-    # More options: overlay, last test run, setup, what is not available
+    # Settings View (Frosted Glass Cards for the SETTINGS tab)
     # ------------------------------------------------------------------
-    def _build_more(self) -> Gtk.Widget:
-        self.advanced = Gtk.Expander(label="More options")
-        self.advanced.add_css_class("pluto-more")
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        body.add_css_class("pluto-more-body")
+    def _build_settings(self) -> Gtk.Box:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        root.set_valign(Gtk.Align.START)
+
+        # 1. GAME card
+        game_card, game_body = _card("GAME EXECUTABLE & SAVES")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        row.add_css_class("pluto-row")
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text.set_hexpand(True)
+        text.set_valign(Gtk.Align.CENTER)
+        self.game_title = _label("", "pluto-game-name", wrap=True)
+        self.game_where = _label("", "pluto-meta")
+        self.game_where.set_ellipsize(Pango.EllipsizeMode.START)
+        text.append(self.game_title)
+        text.append(self.game_where)
+        row.append(text)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btns.set_valign(Gtk.Align.CENTER)
+        self.choose = Gtk.Button.new_with_mnemonic("_Change…")
+        self.choose.add_css_class("pluto-btn-quiet")
+        self.choose.connect("clicked", self._on_choose_game)
+        self.backup_btn = Gtk.Button(label="Backup saves")
+        self.backup_btn.add_css_class("pluto-btn-quiet")
+        self.backup_btn.connect("clicked", lambda _b: self.backup_saves())
+        btns.append(self.choose)
+        btns.append(self.backup_btn)
+        row.append(btns)
+        game_body.append(row)
+
+        self.game_feedback = _label("", "pluto-meta", wrap=True)
+        self.game_feedback.set_visible(False)
+        game_body.append(self.game_feedback)
+        root.append(game_card)
+
+        # 2. GRAPHICS & UPSCALING card
+        gfx_card, gfx_body = _card("GRAPHICS & UPSCALING")
+        self.quality_dropdown = _select_dropdown(
+            [label for _, label in q.QUALITY_CHOICES],
+            "Auto picks the best verified profile for this GPU's VRAM; Custom unlocks manual resolution and upscaler",
+        )
+        self.quality_note = _label("", "pluto-meta", wrap=True)
+        gfx_body.append(self._setting_row("Quality preset", self.quality_note, self.quality_dropdown))
+
+        self.res_dropdown = _select_dropdown(
+            [r[1] for r in RES_PRESETS],
+            "Output resolution and Xbox console profile (Series S vs Series X)",
+        )
+        self.preset_measured = _label("", "pluto-meta", wrap=True)
+        gfx_body.append(self._setting_row("Resolution & console", self.preset_measured, self.res_dropdown))
+
+        self.upscaler_dropdown = _select_dropdown(
+            [u[1] for u in self._upscalers],
+            "Super-resolution upscaler (DLSS available on NVIDIA cards)",
+        )
+        self.saved_note = _label("", "pluto-meta", wrap=True)
+        self.saved_note.set_visible(False)
+        gfx_body.append(self._setting_row(
+            "Upscaler",
+            "DLSS replaces the title's FSR pass via NVIDIA Streamline.",
+            self.upscaler_dropdown,
+        ))
+
+        self.fg_dropdown = _select_dropdown(
+            [f[1] for f in FRAMEGEN_CHOICES],
+            "DLSS Frame Generation (2× on RTX 40/50; 3× and 4× Multi-Frame Generation on RTX 50)",
+        )
+        self._fg_note = _label(
+            "2× works on RTX 40/50 series; 3× and 4× Multi-Frame Generation targets RTX 50 series (requires a DLSS upscaler).",
+            "pluto-meta", wrap=True,
+        )
+        gfx_body.append(self._setting_row("DLSS Frame Generation", self._fg_note, self.fg_dropdown))
+        gfx_body.append(self.saved_note)
+        root.append(gfx_card)
+
+        # 3. RAY TRACING & GPU PIPELINE card
+        rt_card, rt_body = _card("RAY TRACING & GPU PIPELINE")
+
+        # The switches below are independent and two pull against each other
+        # (Headroom keeps VRAM down, High Textures uses more), so a new user
+        # cannot tell what to pick. One click sets the tested 12 GB profile;
+        # each switch stays editable afterwards.
+        self.recommend_button = Gtk.Button(label="Recommended for this GPU")
+        self.recommend_button.set_halign(Gtk.Align.START)
+        self.recommend_button.set_tooltip_text(
+            "DXR off, Scoped Barriers on, 12 GB VRAM Headroom Mode on and High Textures on: the profile measured on a 12 GB NVIDIA card (about 20 fps base, about 40 shown with 2x frame generation). Every switch stays editable."
+        )
+        self.recommend_button.connect("clicked", self._on_recommend_clicked)
+        rt_body.append(self.recommend_button)
+
+        self.dxr_toggle = Gtk.Switch()
+        self.dxr_toggle.set_valign(Gtk.Align.CENTER)
+        self.dxr_toggle.connect("notify::active", self._on_hw_rt_toggled)
+        rt_body.append(self._setting_row(
+            "Hardware Ray Tracing (DXR)",
+            "Uses hardware acceleration structures and inline ray queries on the RT runtime (1080p Series S, or 1440p Series X with Headroom Mode).",
+            self.dxr_toggle,
+        ))
+
+        self.barriers_toggle = Gtk.Switch()
+        self.barriers_toggle.set_valign(Gtk.Align.CENTER)
+        self.barriers_toggle.connect("notify::active", self._on_pref_changed)
+        rt_body.append(self._setting_row(
+            "Scoped GPU Barriers",
+            "Reduces full-GPU pipeline stalls for lower frame times and fewer hitches.",
+            self.barriers_toggle,
+        ))
+
+        self.vram_saver_toggle = Gtk.Switch()
+        self.vram_saver_toggle.set_valign(Gtk.Align.CENTER)
+        self.vram_saver_toggle.connect("notify::active", self._on_pref_changed)
+        rt_body.append(self._setting_row(
+            "12 GB VRAM Headroom Mode",
+            "Keeps 12 GB cards comfortably below the VRAM wall: shared shader tables, active texture-budget recycling, lazy depth twins, wider descriptor pool, and smooth Frame Gen resets.",
+            self.vram_saver_toggle,
+        ))
+
+        self.high_textures_toggle = Gtk.Switch()
+        self.high_textures_toggle.set_valign(Gtk.Align.CENTER)
+        self.high_textures_toggle.connect("notify::active", self._on_pref_changed)
+        rt_body.append(self._setting_row(
+            "High Textures",
+            "2K streamed textures instead of the 1024 px cap (sharper cloth), textures spill to memory instead of waiting (less pop-in), and no filled reflections. Uses more VRAM and RAM.",
+            self.high_textures_toggle,
+        ))
+
+        self.rt_check = Gtk.CheckButton(label="Legacy software ray tracing (experimental)")
+        self.rt_check.set_tooltip_text(
+            "The title's own software-walked ray tracing. Slower and less complete than Hardware Ray Tracing (DXR)."
+        )
+        self.rt_check.add_css_class("pluto-meta")
+        self.rt_check.set_margin_top(8)
+        self.rt_check.connect("toggled", self._on_legacy_rt_toggled)
+        rt_body.append(self.rt_check)
+        root.append(rt_card)
+
+        # 4. DISPLAY & SYNC card
+        disp_card, disp_body = _card("DISPLAY & SYNC")
+
+        self.display_dropdown = _select_dropdown(
+            [d[1] for d in DISPLAY_CHOICES],
+            "Windowed, borderless (preserves aspect), or fullscreen",
+        )
+        disp_body.append(self._setting_row(
+            "Window mode",
+            "Fullscreen allows direct-scanout VRR on Wayland compositors.",
+            self.display_dropdown,
+        ))
+
+        self.hdr_toggle = Gtk.Switch()
+        self.hdr_toggle.set_valign(Gtk.Align.CENTER)
+        self.hdr_toggle.connect("notify::active", self._on_pref_changed)
+        disp_body.append(self._setting_row(
+            "HDR10 Output",
+            "Enables wide-colour HDR10 output on HDR-capable Wayland displays (auto-selects GE-Proton11-14 when installed).",
+            self.hdr_toggle,
+        ))
+
+        self.gsync_toggle = Gtk.Switch()
+        self.gsync_toggle.set_valign(Gtk.Align.CENTER)
+        self.gsync_toggle.connect("notify::active", self._on_pref_changed)
+        disp_body.append(self._setting_row(
+            "NVIDIA G-Sync / VRR",
+            "Tear-free variable refresh rate on supported displays (pairs cleanly with DLSS Frame Gen).",
+            self.gsync_toggle,
+        ))
 
         self.hud_switch = Gtk.Switch()
         self.hud_switch.set_valign(Gtk.Align.CENTER)
-        self.hud_switch.connect("notify::active", self._on_option_changed)
-        hud_sub = ("Shows the frame rate in the game; Right Shift + F12 hides it. "
-                   "Leave it off for normal play: every early crash we recorded had it on."
-                   if self._has_mangohud else
-                   "Needs MangoHud. Install the mangohud package to use it.")
-        body.append(self._option_row("Frame-rate counter", hud_sub, self.hud_switch))
+        self.hud_switch.connect("notify::active", self._on_pref_changed)
+        hud_sub = (
+            "Shows live frame rate via MangoHud (Right Shift + F12 toggles). Leave off if troubleshooting crashes."
+            if self._has_mangohud else
+            "Needs MangoHud. Install the mangohud package to enable."
+        )
+        disp_body.append(self._setting_row("Frame-rate counter", hud_sub, self.hud_switch))
+        root.append(disp_card)
 
-        updates = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
-        updates.add_css_class("pluto-option")
-        update_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        update_text.set_hexpand(True)
-        update_text.append(_label("Updates", "pluto-option-title"))
-        self._update_sub = _label(
-            "Looks at this project's own repository and counts the new changes. "
-            "Your copy is never changed unless you update it yourself.",
-            "pluto-meta", wrap=True)
-        update_text.append(self._update_sub)
-        updates.append(update_text)
-        self.update_btn = Gtk.Button.new_with_mnemonic("_Check for updates")
-        self.update_btn.add_css_class("pluto-btn-quiet")
-        self.update_btn.set_valign(Gtk.Align.CENTER)
-        self.update_btn.connect("clicked", self._on_check_updates)
-        updates.append(self.update_btn)
-        body.append(updates)
+        # 5. TOOLS & UPDATES card
+        tools_card, tools_body = _card("MAINTENANCE & UPDATES")
 
         self.setup = Gtk.Button.new_with_mnemonic("Run _setup")
         self.setup.add_css_class("pluto-btn-quiet")
         self.setup.set_valign(Gtk.Align.CENTER)
         self.setup.connect("clicked", self._on_setup)
-        body.append(self._option_row(
-            "Setup", "Finds the game and checks what Pluto needs to run it.", self.setup))
+        tools_body.append(self._setting_row(
+            "Setup wizard",
+            "Finds the game and verifies Proton, Streamline, and runtime dependencies.",
+            self.setup,
+        ))
 
-        unavailable = _label("Ray tracing and frame generation aren't available yet.",
-                             "pluto-meta", wrap=True)
-        unavailable.add_css_class("pluto-option")
-        body.append(unavailable)
+        has_git = (self.runner.repo / ".git").exists()
+        rel_ver = release_version_label(self.runner.repo)
+        self._update_sub = _label(
+            "Checks this repository for new commits without modifying your local copy."
+            if has_git else
+            f"Packaged build ({rel_ver or 'standalone release'}). Download newer releases from the project page.",
+            "pluto-meta", wrap=True,
+        )
+        self.update_btn = Gtk.Button.new_with_mnemonic("_Check for updates")
+        self.update_btn.add_css_class("pluto-btn-quiet")
+        self.update_btn.set_valign(Gtk.Align.CENTER)
+        self.update_btn.connect("clicked", self._on_check_updates)
+        if has_git:
+            tools_body.append(self._setting_row("Updates", self._update_sub, self.update_btn))
+        else:
+            ver_badge = _label(rel_ver or "Release", "pluto-badge-pill")
+            ver_badge.set_valign(Gtk.Align.CENTER)
+            tools_body.append(self._setting_row("Version", self._update_sub, ver_badge))
+        root.append(tools_card)
 
-        self.advanced.set_child(body)
-        more = self._hang(self.advanced)
-        more.add_css_class("pluto-more-block")
-        return more
+        # Wire dropdown signals
+        self.quality_dropdown.connect("notify::selected", self._on_quality_changed)
+        self.res_dropdown.connect("notify::selected", self._on_picture_changed)
+        self.upscaler_dropdown.connect("notify::selected", self._on_picture_changed)
+        self.fg_dropdown.connect("notify::selected", self._on_pref_changed)
+        self.display_dropdown.connect("notify::selected", self._on_pref_changed)
+        return root
 
-    def _option_row(self, title: str, sub: str, control: Gtk.Widget) -> Gtk.Widget:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
-        row.add_css_class("pluto-option")
+    def _setting_row(self, title: str, sub: str | Gtk.Widget, control: Gtk.Widget) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+        row.add_css_class("pluto-row")
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         text.set_hexpand(True)
+        text.set_valign(Gtk.Align.CENTER)
         text.append(_label(title, "pluto-option-title"))
-        text.append(_label(sub, "pluto-meta", wrap=True))
+        if isinstance(sub, str):
+            text.append(_label(sub, "pluto-meta", wrap=True))
+        else:
+            text.append(sub)
         row.append(text)
         row.append(control)
         return row
@@ -378,8 +538,18 @@ class PlayPage(Gtk.Box):
         (self.play if self.play.get_sensitive() else self.choose).grab_focus()
         return True
 
+    def _go_tab(self, name: str) -> None:
+        if self._on_navigate is not None:
+            self._on_navigate(name)
+            return
+        root = self.get_root()
+        app = root.get_application() if isinstance(root, Gtk.Window) else None
+        header = getattr(app, "header", None)
+        if header is not None and hasattr(header, "select_tab"):
+            header.select_tab(name)
+
     # ------------------------------------------------------------------
-    # State
+    # State accessors
     # ------------------------------------------------------------------
     def selected_res(self) -> str:
         i = self.res_dropdown.get_selected()
@@ -389,23 +559,82 @@ class PlayPage(Gtk.Box):
         i = self.upscaler_dropdown.get_selected()
         return self._upscalers[i][0] if 0 <= i < len(self._upscalers) else DEFAULT_UPSCALER
 
+    def selected_framegen(self) -> tuple[bool, int]:
+        """Return ``(enabled, multiplier)`` where multiplier is 2, 3, or 4."""
+        i = self.fg_dropdown.get_selected()
+        key = FRAMEGEN_CHOICES[i][0] if 0 <= i < len(FRAMEGEN_CHOICES) else "off"
+        if key in ("2", "3", "4"):
+            return True, int(key)
+        return False, 2
+
     def series_x(self) -> bool:
-        """The console follows the picture choice: one control, one fact."""
         return preset_console(self.selected_res()) == "series-x"
 
     def selected_quality(self) -> str:
         i = self.quality_dropdown.get_selected()
         return q.QUALITY_CHOICES[i][0] if 0 <= i < len(q.QUALITY_CHOICES) else "auto"
 
+    def selected_display(self) -> str:
+        i = self.display_dropdown.get_selected()
+        return DISPLAY_CHOICES[i][0] if 0 <= i < len(DISPLAY_CHOICES) else "window"
+
     def fullscreen(self) -> bool:
-        return DISPLAY_CHOICES[self.display_dropdown.get_selected()][0] == "fullscreen"
+        return self.selected_display() == "fullscreen"
 
     def borderless(self) -> bool:
-        return DISPLAY_CHOICES[self.display_dropdown.get_selected()][0] == "borderless"
+        return self.selected_display() == "borderless"
 
     def _hud_on(self) -> bool:
         return self._has_mangohud and self.hud_switch.get_active()
 
+    # ------------------------------------------------------------------
+    # Sidebar & external actions
+    # ------------------------------------------------------------------
+    def set_console_profile(self, console: str) -> None:
+        """Switch between Xbox Series S (1080p) and Xbox Series X (1440p) from the sidebar."""
+        target_res = "1080-1440" if console == "series-x" else DEFAULT_RES
+        res_ids = [r[0] for r in RES_PRESETS]
+        if target_res not in res_ids:
+            return
+        idx = res_ids.index(target_res)
+        if self.res_dropdown.get_selected() == idx:
+            self.refresh()
+            return
+        self.res_dropdown.set_selected(idx)
+
+    def backup_saves(self) -> None:
+        """Run allowlisted save backup on a worker thread and show a brief notice."""
+        if self.runner.running_pid("play") is not None:
+            self._notice = "Stop the game before backing up saves."
+            self.refresh()
+            return
+        self.backup_btn.set_sensitive(False)
+        self._notice = "Backing up live save folder…"
+        self.refresh()
+
+        def _worker() -> None:
+            try:
+                proc = self.runner.run("saves-backup", capture=True, timeout=60)
+                if proc.returncode == 0:
+                    line = (proc.stdout or "").strip().splitlines()
+                    msg = line[-1] if line else "Save backup created."
+                else:
+                    msg = (proc.stderr or proc.stdout or f"Backup failed (code {proc.returncode})").strip()
+            except (PermissionError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                msg = f"Save backup failed: {exc}"
+            GLib.idle_add(self._on_backup_done, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_backup_done(self, message: str) -> bool:
+        self.backup_btn.set_sensitive(True)
+        self._notice = message
+        self.refresh()
+        return False
+
+    # ------------------------------------------------------------------
+    # Refresh & UI Synchronization
+    # ------------------------------------------------------------------
     def _update_game(self, game: GameSelection) -> None:
         self._last_game = game
         self.game_title.remove_css_class("is-missing")
@@ -414,38 +643,144 @@ class PlayPage(Gtk.Box):
             self.game_where.set_label("Pick the game's .exe file to start.")
             self.game_where.set_tooltip_text(None)
             self.choose.set_label("_Choose game…")
+            self._hero_game_chip.set_label("No executable configured")
+            self._hero_sub.set_label("Choose your game executable in Settings to launch.")
         elif game.exists:
-            # Break points after "_" so a long file name wraps between words.
             self.game_title.set_label(game.display_name.replace("_", "_\u200b"))
             where = game.short_folder
             if game.source == "env":
-                where = f"{where} · set by the GAME variable" if where else "set by the GAME variable"
+                where = f"{where} · set by GAME" if where else "set by GAME"
             self.game_where.set_label(where)
             self.game_where.set_tooltip_text(game.path)
             self.choose.set_label("_Change…")
+            self._hero_game_chip.set_label(game.display_name)
+            console_name = "Xbox Series X" if self.series_x() else "Xbox Series S"
+            self._hero_sub.set_label(f"{console_name} runtime profile · Ready on Linux via Proton & NVIDIA")
         else:
             self.game_title.set_label("Can't find the game")
             self.game_title.add_css_class("is-missing")
             self.game_where.set_label(f"It was {game.display_name} in {game.short_folder}")
             self.game_where.set_tooltip_text(game.path)
             self.choose.set_label("_Find it…")
+            self._hero_game_chip.set_label("Game file missing")
+            self._hero_sub.set_label("The saved game executable could not be found. Re-select it in Settings.")
         self.game_feedback.set_label(self._notice)
         self.game_feedback.set_visible(bool(self._notice))
 
-    def _update_sentence(self, enabled: bool) -> None:
-        for dd in (self.quality_dropdown, self.res_dropdown, self.upscaler_dropdown,
-                   self.display_dropdown):
-            dd.set_sensitive(enabled)
+    def _update_controls_and_tiles(self, enabled: bool) -> None:
+        for w in (
+            self.quality_dropdown, self.res_dropdown, self.upscaler_dropdown,
+            self.fg_dropdown, self.display_dropdown,
+            self.dxr_toggle, self.barriers_toggle, self.vram_saver_toggle,
+            self.high_textures_toggle,
+            self.rt_check, self.hdr_toggle, self.gsync_toggle,
+        ):
+            w.set_sensitive(enabled)
+
         self._update_quality_note()
         results = read_preset_results(self.runner.repo / "presets-measured.json")
         measured = preset_measured_label(self.selected_res(), self.selected_upscaler(), results)
-        self.preset_measured.set_label(f"On this PC: {measured}.")
+        if measured == "not measured yet":
+            console_name = "Xbox Series X" if self.series_x() else "Xbox Series S"
+            self.preset_measured.set_label(f"{console_name} console profile.")
+        else:
+            self.preset_measured.set_label(f"On this PC: {measured}.")
         note = saved_profile_note(detect_profile()) if self.selected_res() == DEFAULT_RES else ""
         self.saved_note.set_label(note)
         self.saved_note.set_visible(bool(note))
+
         self.hud_switch.set_sensitive(self._has_mangohud and enabled)
         if not self._has_mangohud:
             self.hud_switch.set_active(False)
+
+        # Update hero badge, summary line, and quick-status tiles
+        res_id = self.selected_res()
+        console_short = "Series X" if self.series_x() else "Series S"
+        res_short = {
+            "720-1080": "1080p",
+            "1080": "1080p Native",
+            "1080-1440": "1440p",
+            "1440": "1440p Native",
+            "4k": "4K",
+        }.get(res_id, res_id)
+        self._hero_pill.set_label(f"XBOX {console_short.upper()} · {res_short.upper()}")
+
+        up_id = self.selected_upscaler()
+        up_short = {
+            "title": "Title FSR",
+            "dlss-quality": "DLSS Quality",
+            "dlss-balanced": "DLSS Balanced",
+            "dlss-performance": "DLSS Perf",
+            "fsr-quality": "FSR Quality",
+            "fsr-balanced": "FSR Balanced",
+            "fsr-performance": "FSR Perf",
+        }.get(up_id, up_id)
+
+        fg_on, fg_mult = self.selected_framegen()
+        if fg_on:
+            fg_short = f"{fg_mult}× DLSS MFG" if fg_mult >= 3 else "2× DLSS FG"
+        else:
+            fg_short = "Frame Gen Off"
+
+        if self.dxr_toggle.get_active():
+            rt_short = "Hardware DXR"
+        elif self.rt_check.get_active():
+            rt_short = "Software RT"
+        else:
+            rt_short = "RT Off"
+
+        barrier_short = "Scoped Barriers On" if self.barriers_toggle.get_active() else "Standard Barriers"
+
+        disp_short = {
+            "window": "Windowed",
+            "borderless": "Borderless",
+            "fullscreen": "Fullscreen",
+        }.get(self.selected_display(), "Windowed")
+        sync_bits = []
+        if self.hdr_toggle.get_active():
+            sync_bits.append("HDR10")
+        if self.gsync_toggle.get_active():
+            sync_bits.append("G-Sync")
+        sync_detail = " · ".join(sync_bits) if sync_bits else "SDR · Standard"
+
+        # Fill the 4 frosted-glass tiles
+        self._tile_console[1].set_label(console_short)
+        self._tile_console[2].set_label(res_short)
+        self._tile_upscale[1].set_label(up_short)
+        self._tile_upscale[2].set_label(fg_short)
+        self._tile_rt[1].set_label(rt_short)
+        self._tile_rt[2].set_label(barrier_short)
+        self._tile_display[1].set_label(disp_short)
+        self._tile_display[2].set_label(sync_detail)
+
+        # Hero clickable profile summary
+        q_choice = self.selected_quality()
+        q_label = f"Auto ({self._auto_tier.title()})" if q_choice == "auto" and self._auto_tier else q_choice.title()
+        summary_parts = [q_label, up_short]
+        if fg_on:
+            summary_parts.append(fg_short)
+        if rt_short != "RT Off":
+            summary_parts.append(rt_short)
+        if self.barriers_toggle.get_active():
+            summary_parts.append("Scoped Barriers")
+        if self.vram_saver_toggle.get_active():
+            summary_parts.append("VRAM Headroom")
+        if sync_bits:
+            summary_parts.extend(sync_bits)
+        self._hero_summary_lbl.set_label(" · ".join(summary_parts))
+
+        # Warn subtly if Frame Gen is selected while using non-DLSS upscaler under Custom quality
+        if fg_on and q_choice == "custom" and not up_id.startswith("dlss-"):
+            self._fg_note.set_label(
+                "Note: DLSS Frame Generation requires a DLSS upscaler (pick DLSS Quality, Balanced, or Performance above)."
+            )
+        else:
+            self._fg_note.set_label(
+                "2× works on RTX 40/50 series; 3× and 4× Multi-Frame Generation targets RTX 50 series (requires a DLSS upscaler)."
+            )
+
+        if self._on_console_changed is not None:
+            self._on_console_changed("series-x" if self.series_x() else "series-s")
 
     def _update_shader(self, st: ShaderLoadStatus) -> None:
         self.shader_revealer.set_reveal_child(st.active)
@@ -459,7 +794,6 @@ class PlayPage(Gtk.Box):
         self._shader_note.set_visible(bool(st.note))
 
     def _check_exit(self) -> None:
-        """Turn a finished launch into a plain sentence on the page."""
         child = self._watched_child
         if child is None or child.poll() is None:
             return
@@ -497,9 +831,10 @@ class PlayPage(Gtk.Box):
             warm_pid=warm_pid, fullscreen=self.fullscreen(), hud=self._hud_on(),
             shader_load=self.shader_status)
         self._update_game(game)
-        self._update_sentence(view.options_enabled)
+        self._update_controls_and_tiles(view.options_enabled)
         self._update_shader(self.shader_status)
         self._update_exit()
+
         for cls in _STATUS_CLASSES:
             self._status_box.remove_css_class(cls)
         self._status_box.add_css_class(f"state-{view.state_code}")
@@ -509,19 +844,19 @@ class PlayPage(Gtk.Box):
         self.status.set_label(alert or view.status_detail)
         self.status.set_visible(bool(alert or view.status_detail))
 
-        # One slot: Play, or the Stop button that says what it stops.
         self.stop.set_visible(view.stop_enabled)
         self.play.set_visible(not view.stop_enabled)
         self.play.set_sensitive(view.play_enabled)
-        self.stop.set_label(view.stop_label)
+        self.stop.set_label(view.stop_label.upper())
+        self.settings_hero_btn.set_visible(not view.stop_enabled)
+        self.backup_btn.set_sensitive(view.options_enabled)
         self.setup.set_sensitive(view.setup_enabled)
         self.choose.set_sensitive(view.choose_enabled)
 
     # ------------------------------------------------------------------
-    # Actions
+    # Actions & Persistence
     # ------------------------------------------------------------------
     def start(self) -> bool:
-        """Start the game if the gate and game path allow it; same path as Play."""
         self.refresh()
         gate = self.runner.gate
         if not gate.allows("play"):
@@ -537,11 +872,86 @@ class PlayPage(Gtk.Box):
         if self._on_state_changed is not None:
             self._on_state_changed()
 
-    def _on_option_changed(self, *_args) -> None:
+    def _on_hw_rt_toggled(self, switch: Gtk.Switch, _pspec) -> None:
+        if self._syncing:
+            return
+        if switch.get_active() and self.rt_check.get_active():
+            self._with_sync(lambda: self.rt_check.set_active(False))
+        self._save_gui_prefs()
         self.refresh()
 
+    def _on_recommend_clicked(self, _button: Gtk.Button) -> None:
+        # The tested 12 GB profile: DXR off, scoped barriers on, VRAM headroom
+        # on, 2K streamed textures on. Setting them together removes the
+        # "Headroom vs High Textures" contradiction for a new user; every
+        # switch stays editable afterwards.
+        def apply() -> None:
+            self.dxr_toggle.set_active(False)
+            self.barriers_toggle.set_active(True)
+            self.vram_saver_toggle.set_active(True)
+            self.high_textures_toggle.set_active(True)
+
+        self._with_sync(apply)
+        self._save_gui_prefs()
+        self.refresh()
+
+    def _on_legacy_rt_toggled(self, check: Gtk.CheckButton) -> None:
+        if self._syncing:
+            return
+        if check.get_active() and self.dxr_toggle.get_active():
+            self._with_sync(lambda: self.dxr_toggle.set_active(False))
+        self._save_gui_prefs()
+        self.refresh()
+
+    def _on_pref_changed(self, *_args) -> None:
+        if not self._syncing:
+            self._save_gui_prefs()
+        self.refresh()
+
+    def _restore_gui_prefs(self) -> None:
+        prefs = load_gui_prefs()
+        fg_ids = [f[0] for f in FRAMEGEN_CHOICES]
+        disp_ids = [d[0] for d in DISPLAY_CHOICES]
+
+        def restore() -> None:
+            self.dxr_toggle.set_active(bool(prefs.get("hw_rt", False)))
+            self.barriers_toggle.set_active(bool(prefs.get("scoped_barriers", False)))
+            self.vram_saver_toggle.set_active(bool(prefs.get("vram_saver", False)))
+            self.high_textures_toggle.set_active(bool(prefs.get("high_textures", False)))
+            self.hdr_toggle.set_active(bool(prefs.get("hdr", False)))
+            self.gsync_toggle.set_active(bool(prefs.get("gsync", False)))
+            if self._has_mangohud:
+                self.hud_switch.set_active(bool(prefs.get("hud", False)))
+            fg_mode = str(prefs.get("framegen_mode", "off"))
+            if fg_mode in fg_ids:
+                self.fg_dropdown.set_selected(fg_ids.index(fg_mode))
+            disp_mode = str(prefs.get("display_mode", "window"))
+            if disp_mode in disp_ids:
+                self.display_dropdown.set_selected(disp_ids.index(disp_mode))
+
+        self._with_sync(restore)
+
+    def _save_gui_prefs(self) -> None:
+        fg_idx = self.fg_dropdown.get_selected()
+        fg_mode = FRAMEGEN_CHOICES[fg_idx][0] if 0 <= fg_idx < len(FRAMEGEN_CHOICES) else "off"
+        prefs = {
+            "hw_rt": self.dxr_toggle.get_active(),
+            "scoped_barriers": self.barriers_toggle.get_active(),
+            "vram_saver": self.vram_saver_toggle.get_active(),
+            "high_textures": self.high_textures_toggle.get_active(),
+            "framegen_mode": fg_mode,
+            "hdr": self.hdr_toggle.get_active(),
+            "gsync": self.gsync_toggle.get_active(),
+            "display_mode": self.selected_display(),
+            "hud": self._hud_on(),
+        }
+        try:
+            save_gui_prefs(prefs)
+        except OSError:
+            pass
+
     # ------------------------------------------------------------------
-    # Quality: a tier fills the picture words; changing them makes it Custom
+    # Quality tier synchronization (gui/quality.py)
     # ------------------------------------------------------------------
     def _quality_worker(self) -> None:
         repo = self.runner.repo
@@ -560,7 +970,7 @@ class PlayPage(Gtk.Box):
                 self._quality_index(self._restored_quality)))
         if self.selected_quality() != "custom":
             self._apply_tier()
-        self._update_quality_note()
+        self.refresh()
         return False
 
     def _with_sync(self, fn: Callable[[], object]) -> None:
@@ -654,7 +1064,7 @@ class PlayPage(Gtk.Box):
         self.quality_note.set_label(note)
 
     # ------------------------------------------------------------------
-    # Update check (look only: never pulls, merges or installs)
+    # Updates, dialogs, launch & stop
     # ------------------------------------------------------------------
     def _on_check_updates(self, _button) -> None:
         self.update_btn.set_sensitive(False)
@@ -685,11 +1095,7 @@ class PlayPage(Gtk.Box):
         return False
 
     def _on_open_logs(self, _button) -> None:
-        root = self.get_root()
-        app = root.get_application() if isinstance(root, Gtk.Window) else None
-        header = getattr(app, "header", None)
-        if header is not None:
-            header.tab_logs.set_active(True)
+        self._go_tab("Logs")
 
     def _on_dismiss_exit(self, _button) -> None:
         self._exit_report = None
@@ -742,15 +1148,24 @@ class PlayPage(Gtk.Box):
         self.refresh()
 
     def _on_play(self, _button) -> None:
-        env = build_launch_env(series_x=self.series_x(), hud=self._hud_on(),
-                               res=self.selected_res(), upscaler=self.selected_upscaler(),
-                               quality=self.selected_quality(),
-                               rt=self.rt_check.get_active())
-        # The runtime's own display mode (lifecycle.rs): borderless keeps the
-        # picture's aspect at its own size, which is what a 21:9, 16:10 or 4:3
-        # panel needs; "window" overrides an inherited value. Fullscreen stays
-        # the fullscreen promotion scripts/fullscreen.sh does.
-        env.update(display_env(DISPLAY_CHOICES[self.display_dropdown.get_selected()][0]))
+        fg_on, fg_mult = self.selected_framegen()
+        env = build_launch_env(
+            series_x=self.series_x(),
+            hud=self._hud_on(),
+            res=self.selected_res(),
+            upscaler=self.selected_upscaler(),
+            quality=self.selected_quality(),
+            rt=self.rt_check.get_active(),
+            hw_rt=self.dxr_toggle.get_active(),
+            framegen=fg_on,
+            framegen_frames=fg_mult,
+            hdr=self.hdr_toggle.get_active(),
+            gsync=self.gsync_toggle.get_active(),
+            scoped_barriers=self.barriers_toggle.get_active(),
+            vram_saver=self.vram_saver_toggle.get_active(),
+            high_textures=self.high_textures_toggle.get_active(),
+        )
+        env.update(display_env(self.selected_display()))
         self._launch_ts = time.time()
         self._skipped_shaders = False
         self._user_stopped = False
@@ -768,10 +1183,8 @@ class PlayPage(Gtk.Box):
     def _on_stop(self, _button) -> None:
         warm = self.runner.children.get("warm")
         if warm is not None and warm.poll() is None:
-            warm.send_signal(signal.SIGINT)  # never SIGKILL a warm: cache writes
+            self.runner.stop_warm()
         elif self.shader_status.active and self.shader_status.can_skip_to_game:
-            # SIGINT during play.sh's shader preload skips the rest and the
-            # game starts as usual.
             self._skipped_shaders = True
             self.runner.stop_play()
         else:
@@ -780,8 +1193,6 @@ class PlayPage(Gtk.Box):
         self._notify()
 
     def _on_setup(self, _button) -> None:
-        # Interactive: opens allowlisted setup.sh in a real terminal so the
-        # player answers the prompts instead of the GUI taking every default.
         try:
             self.runner.run("setup-terminal")
         except (PermissionError, ValueError) as exc:
