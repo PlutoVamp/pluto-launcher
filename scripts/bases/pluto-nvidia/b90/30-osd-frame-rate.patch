@@ -1,7 +1,7 @@
 diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
---- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:31:17.860960373 -0800
-+++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:31:17.861543386 -0800
-@@ -10647,6 +10647,8 @@
+--- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:43:26.121471848 -0800
++++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:43:26.122668406 -0800
+@@ -10581,6 +10581,8 @@
      ahead: Vec<(HostList, u64)>,
      hwnd: HWND,
      meter: Meter,
@@ -10,7 +10,7 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
      composer: Option<crate::compose::Composer>,
      /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
      /// resizes; and whether presents still ask for it (a refused one turns it off).
-@@ -11527,6 +11529,7 @@
+@@ -11445,6 +11447,7 @@
              };
              #[cfg(feature = "diagnostics")]
              p.panel.draw(self, copy, &back, (width, height), format);
@@ -18,7 +18,7 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
              #[cfg(not(feature = "diagnostics"))]
              let _ = frame;
              if composed {
-@@ -11600,6 +11603,7 @@
+@@ -11518,6 +11521,7 @@
              showing.next("the frame meter");
              #[cfg(feature = "diagnostics")]
              p.panel.frame(p.meter.line_due());
@@ -26,7 +26,7 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
              p.meter.frame(p.hwnd);
              showing.end();
              #[cfg(feature = "diagnostics")]
-@@ -11691,6 +11695,7 @@
+@@ -11607,6 +11611,7 @@
                  ahead: Vec::new(),
                  hwnd,
                  meter: Meter::new(),
@@ -35,9 +35,9 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
                  tearing,
                  presents_tearing: tearing,
 diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
---- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:31:17.862012251 -0800
-+++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:31:17.862366064 -0800
-@@ -84,6 +84,7 @@
+--- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:43:26.123096807 -0800
++++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:43:26.123351138 -0800
+@@ -68,6 +68,7 @@
  #[cfg(windows)]
  mod picked;
  #[cfg(windows)]
@@ -47,7 +47,7 @@ diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
  mod popwatch;
 diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 --- a/crates/pluto-gpu/src/osd.rs	1969-12-31 16:00:00.000000000 -0800
-+++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:31:17.863551006 -0800
++++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:43:26.124534822 -0800
 @@ -0,0 +1,365 @@
 +//! The frame-rate display on the picture (`PLUTO_OSD=1`; off by default):
 +//! the rate frames are shown at, and, when frame generation is on, the rate
@@ -415,9 +415,9 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +    }
 +}
 diff -ruN a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
---- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:31:17.862781639 -0800
-+++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:31:17.863218313 -0800
-@@ -2161,6 +2161,21 @@
+--- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:43:26.123943370 -0800
++++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:43:26.124262381 -0800
+@@ -2007,6 +2007,21 @@
      made.ok_or_else(windows::core::Error::empty)
  }
  
