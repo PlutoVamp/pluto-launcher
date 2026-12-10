@@ -656,9 +656,11 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         env["PLUTO_UPSCALER"] = upscaler
     if env.get("PLUTO_UPSCALER", "").startswith("dlss"):
         # Owner report 2026-12-10: at dlss-performance a shirt read soft.
-        # DLSS's own sharpening (0..1); 0.4 is the mild setting. A user can
-        # override it in the environment (the runtime reads PLUTO_DLSS_SHARPNESS).
-        env.setdefault("PLUTO_DLSS_SHARPNESS", "0.4")
+        # DLSS's own sharpening (0..1); 0.4 is the mild setting. A setting in
+        # the environment wins, so a soft-picture complaint can be answered
+        # without a rebuild (PLUTO_DLSS_SHARPNESS=0.7 ./play.sh).
+        if "PLUTO_DLSS_SHARPNESS" not in os.environ:
+            env.setdefault("PLUTO_DLSS_SHARPNESS", "0.4")
     if osd:
         env["PLUTO_OSD"] = "1"
     return env
