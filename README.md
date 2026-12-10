@@ -79,6 +79,37 @@ vkd3d-proton on Vulkan.
 Steam is only where Proton comes from. The title is not added to Steam, Steam
 does not need to run, and nothing signs in to it.
 
+## The machine this is tested on
+
+Every number here comes from one PC, because that is what the project owns:
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 7 9800X3D (8 cores, 16 threads) |
+| GPU | NVIDIA GeForce RTX 5070, 12 GB (12,227 MB usable) |
+| Driver | 620.85.02 exactly |
+| RAM | 32 GB |
+| OS | CachyOS, kernel 7.3.7 |
+| Display | 2560×1440, Wayland session |
+
+## Testers welcome
+
+This is one person's project on one card. A report from *your* machine is worth
+more than our guess, and it is how the "experimental" labels turn into numbers:
+
+- **Other NVIDIA cards** — 8, 10, 16 GB; 30-, 40- and 50-series.
+- **AMD** — RDNA 2, 3 or 4. The layer has an AMD path that has never been run on
+  an AMD card; you would be the first.
+- **Other systems** — a different distro, kernel, Proton build or compositor.
+- **Paths we have not measured** — HDR10, 1440p and 4K, 3× and 4× frame
+  generation, hardware ray tracing.
+
+The fastest useful report: your GPU model and VRAM, driver version, distro and
+kernel, Proton version, the profile and switches you used, the output of
+`./play.sh --doctor`, and the run log. A report with numbers and a log can move
+a label; "it crashed" cannot. Thank you — every one of these so far has become a
+fix.
+
 ## Install
 
 **The AppImage is the download.** It installs nothing and builds nothing:
