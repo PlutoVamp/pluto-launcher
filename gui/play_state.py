@@ -918,6 +918,17 @@ def read_log_since(path: Path, offset: int, limit: int = 65536) -> str:
         return ""
 
 
+def game_presented(path: Path, offset: int = 0) -> bool:
+    """Whether the runtime presented a frame since ``offset`` bytes into ``path``.
+
+    The runtime's own host line is "N fps, X ms/frame (..." every few seconds.
+    Reading from a launch-time offset means a frame line left by the previous
+    session cannot report the new launch as up, and a rotated (smaller) log
+    reads from its start because read_log_since falls back to the tail.
+    """
+    return "ms/frame" in read_log_since(path, offset)
+
+
 def last_launcher_message(text: str, max_chars: int = 240) -> str:
     """The launcher's own last message, "" when there is none.
 

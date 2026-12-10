@@ -114,7 +114,9 @@ class PlutoApp(Adw.Application):
         else:
             self.header.set_state("idle")
 
-        self._schedule_sync(win, SHADER_TICK_SECONDS if shader.active else STATE_SECONDS)
+        launching = self.play is not None and self.play.launch_pending
+        busy = shader.active or launching
+        self._schedule_sync(win, SHADER_TICK_SECONDS if busy else STATE_SECONDS)
 
     def _load_hardware_worker(self) -> None:
         gpu, disp = detect_hardware_summary()

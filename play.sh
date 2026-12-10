@@ -9,7 +9,6 @@
 #                                  --warm all makes every one (the long pass)
 #                                  created, so new places don't stutter
 #                                  (after a session; goes on where it stopped)
-#                                  (PLUTO_HUD=1 in the config: always)
 #   ./play.sh --doctor             read-only runtime and cache health check
 #   ./play.sh --report             a shareable file: this PC, the settings, the last
 #                                  session and driver faults (names and paths taken out)
@@ -256,8 +255,7 @@ mkdir -p "$PLUTO_STATE_DIR"
 # every pipeline new; "all" makes the rest. By default play.sh makes only the
 # used ones, before the game, and stops there: the whole catalogue is ~92,000
 # pipelines and warming it after the game held the machine for ~34 minutes.
-# PLUTO_PRELOAD_SPLIT=1 brings the after-game pass back (it resumes where the
-# last one stopped). Ctrl-C stops either pass and it goes on next time.
+# Ctrl-C stops either pass and it goes on next time.
 preload_shaders() {
     local mode=$1 used=()
     [[ "$mode" == used ]] && used=(--used)

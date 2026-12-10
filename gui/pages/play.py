@@ -45,6 +45,8 @@ from ..play_state import (
     read_log_since,
     read_play_alert,
     read_preset_results,
+    game_presented,
+    log_size,
     read_shader_load_status,
     state_dir,
     release_version_label,
@@ -108,6 +110,7 @@ class PlayPage(Gtk.Box):
         self._notice = ""
         self._last_game = GameSelection(path="", source="unset", exists=False)
         self._launch_ts = 0.0
+        self._launch_log_offset = 0
         self._skipped_shaders = False
         self._watched_child = None
         self._user_stopped = False
@@ -828,20 +831,23 @@ class PlayPage(Gtk.Box):
 
     def _game_is_up(self) -> bool:
         """Whether the runtime has presented a frame since this launch."""
-        try:
-            with open(state_dir() / "play.log", "rb") as log:
-                log.seek(0, 2)
-                size = log.tell()
-                log.seek(max(0, size - 8192))
-                tail = log.read().decode("utf-8", "replace")
-        except OSError:
-            return False
-        return "ms/frame" in tail
+        return game_presented(state_dir() / "play.log", self._launch_log_offset)
+
+    @property
+    def launch_pending(self) -> bool:
+        """Whether Play was pressed and the title has not drawn yet."""
+        return self._launch_pending
 
     def _update_launch(self) -> None:
         if not self._launch_pending:
             return
-        if self._exit_report is not None or self._game_is_up():
+        # A clean exit (or Stop) before the first frame leaves no exit report,
+        # so the child's own state has to end the wait too: otherwise the card
+        # pulses "Starting Pluto" for the rest of the session.
+        child = self._watched_child
+        done = (self._exit_report is not None or child is None
+                or child.poll() is not None or self._game_is_up())
+        if done:
             self._launch_pending = False
             self.launch_revealer.set_reveal_child(False)
             return
@@ -1210,6 +1216,7 @@ class PlayPage(Gtk.Box):
             high_textures=self.high_textures_toggle.get_active(),
         )
         env.update(display_env(self.selected_display()))
+        self._launch_log_offset = log_size(state_dir() / "play.log")
         self._launch_pending = True
         self.launch_revealer.set_reveal_child(True)
         self.launch_bar.pulse()
