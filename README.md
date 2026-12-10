@@ -81,7 +81,16 @@ does not need to run, and nothing signs in to it.
 
 ## Install
 
-From the release bundle (no build):
+**The AppImage is the download.** It installs nothing and builds nothing:
+
+```sh
+chmod +x PlutoLauncher-*-x86_64.AppImage
+./PlutoLauncher-*-x86_64.AppImage
+```
+
+The `.tar.gz` beside it on the release page is the same build as plain files,
+for anyone who cannot run an AppImage (and it carries the GPL source in the
+same archive):
 
 ```sh
 tar -xzf pluto-launcher-*.tar.gz
