@@ -19,7 +19,7 @@ from.
 | | |
 |---|---|
 | Status | Public alpha: plays from the first cutscene to free play; a 20–25 fps preview, not a 30 fps build |
-| Default profile | 720 render / 1080 output, Series S — a starting point: DLSS, 2×–4× frame generation, HDR10, the ray-tracing build and High Textures are each one switch away |
+| Profiles | five, from the Series S default to 4K — see [Profiles](#profiles); each takes DLSS, 2×–4× frame generation, HDR10, the ray-tracing build and High Textures |
 | Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
 | Licence | GPL-3.0-or-later |
 
@@ -54,17 +54,10 @@ happened instead of saying "an error occurred".
 
 **Playable from the first cutscene to free play, not yet release-ready.** The
 story, its cutscenes and free play have all been played through on this build.
-Two things stand between it and a release candidate:
+What is left is frame time: it holds the 20–25 fps band at the Series S
+profile, and the densest downtown blocks are the one place it dips visibly.
 
-- **Frame time** holds the 20–25 fps band at the Series S profile; the densest
-  downtown blocks are the one place it dips visibly.
-- **Launch reliability** is the biggest open issue. On some boots the NVIDIA
-  driver faults while the game is starting, and in three default runs on the
-  reference card, two ran the card out of memory. The memory accounting behind
-  that is being rebuilt, not patched around.
-
-Start each session on a fresh boot — that is where it is most stable. If a
-launch does go wrong, [If something goes wrong](#if-something-goes-wrong)
+If a launch does go wrong, [If something goes wrong](#if-something-goes-wrong)
 names what happened and what to change.
 
 ## What it does
@@ -81,6 +74,21 @@ names what happened and what to change.
 translated.** There is no emulator and no recompiled port: the console's
 machine code runs as host code, while D3D12 and the title's shaders go through
 vkd3d-proton on Vulkan.
+
+## Profiles
+
+The resolution preset decides the console profile and the memory the launch is
+sized for; the quality menu sizes everything else (and on a 12 GB card it picks
+*high* by itself). Every profile takes the same switches: DLSS or the title's
+own scaler, 2×–4× frame generation, HDR10, ray tracing and High Textures.
+
+| Preset | What it is | Good for |
+|---|---|---|
+| **720 → 1080** (default) | Series S. The smallest memory and the safest frame time: 20–25 fps. | First runs, and any card that is not a 12 GB one |
+| **1080** | The same Series S memory, with the title's own FidelityFX scaling to 1080 | A sharper picture at the default cost |
+| **1080 → 1440** | Series X. DLSS scales 1080 to 1440; the profile the ray-tracing arm was measured on: **27.5 fps / 35.2 ms**, about 50 shown with 3× frame generation | The card this project is tuned for |
+| **1440** | Series X at native 1440 | The sharpest picture that still holds |
+| **4K** | Offered, and does not hold on a 12 GB card (1–3 fps once memory fills) | A 16 GB card, one day |
 
 ## Who it is for
 
