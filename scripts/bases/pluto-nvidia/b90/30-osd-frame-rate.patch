@@ -1,6 +1,6 @@
 diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
---- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:43:26.121471848 -0800
-+++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:43:26.122668406 -0800
+--- a/crates/pluto-gpu/src/host.rs	2026-12-10 13:11:04.600785482 -0800
++++ b/crates/pluto-gpu/src/host.rs	2026-12-10 13:11:04.602147236 -0800
 @@ -10581,6 +10581,8 @@
      ahead: Vec<(HostList, u64)>,
      hwnd: HWND,
@@ -35,8 +35,8 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
                  tearing,
                  presents_tearing: tearing,
 diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
---- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:43:26.123096807 -0800
-+++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:43:26.123351138 -0800
+--- a/crates/pluto-gpu/src/lib.rs	2026-12-10 13:11:04.602706481 -0800
++++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 13:11:04.603075085 -0800
 @@ -68,6 +68,7 @@
  #[cfg(windows)]
  mod picked;
@@ -47,8 +47,8 @@ diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
  mod popwatch;
 diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 --- a/crates/pluto-gpu/src/osd.rs	1969-12-31 16:00:00.000000000 -0800
-+++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:43:26.124534822 -0800
-@@ -0,0 +1,365 @@
++++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 13:11:04.604438318 -0800
+@@ -0,0 +1,366 @@
 +//! The frame-rate display on the picture (`PLUTO_OSD=1`; off by default):
 +//! the rate frames are shown at, and, when frame generation is on, the rate
 +//! the title renders at beside the multiplier. Seven rows of five dots a
@@ -107,7 +107,6 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
 +        b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
 +        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-+        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
 +        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
 +        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
 +        b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
@@ -297,6 +296,8 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +        self.lines.push(format!("{shown:.1} FPS"));
 +        if mult > 1 {
 +            self.lines.push(format!("{base:.1} BASE  FG {mult}X"));
++        } else {
++            self.lines.push(String::new());
 +        }
 +        self.changed = true;
 +        (self.since, self.frames) = (Instant::now(), 0);
@@ -396,7 +397,7 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +    #[test]
 +    fn no_two_characters_look_the_same() {
 +        let mut seen = Vec::new();
-+        for c in b"0123456789ABCEFGPSX.- " {
++        for c in b"0123456789ABEFGPSX.- " {
 +            let rows = glyph(*c);
 +            assert!(!seen.contains(&rows), "{:?} looks like an earlier one", *c as char);
 +            seen.push(rows);
@@ -415,8 +416,8 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +    }
 +}
 diff -ruN a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
---- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:43:26.123943370 -0800
-+++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:43:26.124262381 -0800
+--- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 13:11:04.603523459 -0800
++++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 13:11:04.604007614 -0800
 @@ -2007,6 +2007,21 @@
      made.ok_or_else(windows::core::Error::empty)
  }

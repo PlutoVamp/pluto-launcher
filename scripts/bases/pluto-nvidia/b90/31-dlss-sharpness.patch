@@ -1,0 +1,33 @@
+diff -ruN a/crates/pluto-gpu/src/streamline/abi.rs b/crates/pluto-gpu/src/streamline/abi.rs
+--- a/crates/pluto-gpu/src/streamline/abi.rs	2026-12-10 13:31:52.044814884 -0800
++++ b/crates/pluto-gpu/src/streamline/abi.rs	2026-12-10 13:31:52.045243817 -0800
+@@ -380,6 +380,20 @@
+     pub alpha_upscaling_enabled: u8,
+ }
+ 
++/// The sharpening DLSS applies after upscaling, 0..1 (`PLUTO_DLSS_SHARPNESS`,
++/// default 0: none). The launcher has sent this since the soft-shirt report
++/// and nothing read it, so the option stayed at the header's zero.
++fn sharpness() -> f32 {
++    static ASKED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++    *ASKED.get_or_init(|| {
++        std::env::var("PLUTO_DLSS_SHARPNESS")
++            .ok()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
++            .unwrap_or(0.0)
++    })
++}
++
+ impl DlssOptions {
+     /// The header's defaults, with `mode` for an output of `output`.
+     pub fn new(mode: u32, output: [u32; 2], preset: u32) -> Self {
+@@ -388,7 +402,7 @@
+             mode,
+             output_width: output[0],
+             output_height: output[1],
+-            sharpness: 0.0,
++            sharpness: sharpness(),
+             pre_exposure: 1.0,
+             exposure_scale: 1.0,
+             color_buffers_hdr: TRUE,
