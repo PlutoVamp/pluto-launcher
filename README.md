@@ -18,7 +18,7 @@ number published here comes with the log it was read from.
 | | |
 |---|---|
 | Status | Public alpha; a 20–25 fps preview, not a 30 fps build |
-| Default profile | 720 render / 1080 output, Series S; HDR, RT and frame generation off |
+| Default profile | 720 render / 1080 output, Series S — a starting point: DLSS, 2×–4× frame generation, HDR10, the ray-tracing build and High Textures are each one switch away |
 | Card | NVIDIA 12 GB class (RTX 5070 reference), 32 GB RAM |
 | Licence | GPL-3.0-or-later |
 
