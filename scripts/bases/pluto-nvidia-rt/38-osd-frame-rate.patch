@@ -1,0 +1,426 @@
+diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+--- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:12:39.818911999 -0800
++++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:12:39.819912009 -0800
+@@ -10647,6 +10647,8 @@
+     ahead: Vec<(HostList, u64)>,
+     hwnd: HWND,
+     meter: Meter,
++    /// The frame-rate display ([`PLUTO_OSD=1`]).
++    osd: crate::osd::Osd,
+     composer: Option<crate::compose::Composer>,
+     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
+     /// resizes; and whether presents still ask for it (a refused one turns it off).
+@@ -11527,6 +11529,7 @@
+             };
+             #[cfg(feature = "diagnostics")]
+             p.panel.draw(self, copy, &back, (width, height), format);
++            p.osd.draw(self, copy, &back, (width, height), format);
+             #[cfg(not(feature = "diagnostics"))]
+             let _ = frame;
+             if composed {
+@@ -11600,6 +11603,7 @@
+             showing.next("the frame meter");
+             #[cfg(feature = "diagnostics")]
+             p.panel.frame(p.meter.line_due());
++            p.osd.frame();
+             p.meter.frame(p.hwnd);
+             showing.end();
+             #[cfg(feature = "diagnostics")]
+@@ -11691,6 +11695,7 @@
+                 ahead: Vec::new(),
+                 hwnd,
+                 meter: Meter::new(),
++                osd: crate::osd::Osd::new(),
+                 composer: None,
+                 tearing,
+                 presents_tearing: tearing,
+diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+--- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:12:39.820553927 -0800
++++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:12:39.820890481 -0800
+@@ -84,6 +84,7 @@
+ #[cfg(windows)]
+ mod picked;
+ #[cfg(windows)]
++mod osd;
+ mod pool;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod popwatch;
+diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
+--- a/crates/pluto-gpu/src/osd.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:12:39.817955199 -0800
+@@ -0,0 +1,352 @@
++//! The frame-rate display on the picture (`PLUTO_OSD=1`; off by default):
++//! the rate frames are shown at, and, when frame generation is on, the rate
++//! the title renders at beside the multiplier. Seven rows of five dots a
++//! character, white on a black box in the upper left corner of what is
++//! shown, copied onto the swap chain's buffer after the picture is
++//! composed, so it is on the screen and not in the title's frame.
++//!
++//! It is drawn without a shader or a pipeline: the box is rasterised on the
++//! CPU when the numbers change (twice a second), put in an upload buffer
++//! and copied into the back buffer, as the diagnostics panel does.
++
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use crate::host::{Host, HostList, transition};
++
++/// How often the numbers change.
++const EVERY: Duration = Duration::from_millis(500);
++
++/// A character's dots, and with the space beside and below it.
++const GLYPH: (u32, u32) = (5, 7);
++const CELL: (u32, u32) = (6, 9);
++/// Characters in a line, lines, and the box's rim in dots. The box's size
++/// never changes (a blank second line when frame generation is off), so the
++/// card's buffer is made once.
++const COLUMNS: u32 = 24;
++const LINES: u32 = 2;
++const RIM: u32 = 3;
++
++/// The texts are put into one of these in turn: the card reads the others,
++/// at most half a second old.
++const UPLOADS: usize = 4;
++
++/// Whether it is shown (`PLUTO_OSD=1`).
++fn asked() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| crate::switch::on("PLUTO_OSD"))
++}
++
++/// Seven rows of five dots, the leftmost the highest bit.
++#[rustfmt::skip]
++const fn glyph(c: u8) -> [u8; 7] {
++    match c {
++        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
++        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
++        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
++        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
++        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
++        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
++        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
++        b'7' => [0b11111, 0b00001, 0b00010, 0b00010, 0b00100, 0b00100, 0b00100],
++        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
++        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
++        b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
++        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
++        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
++        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
++        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
++        b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
++        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
++        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
++        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
++        b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
++        b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
++        b' ' => [0; 7],
++        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
++    }
++}
++
++/// The box's size in pixels, a dot being `scale` of them each way.
++const fn size(scale: u32) -> (u32, u32) {
++    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
++}
++
++/// Pixels to a dot for a picture that high: a 720-line picture shows one
++/// and a third, 1080 and above two.
++fn scale(height: u32) -> u32 {
++    (height / 540).max(1)
++}
++
++/// Whether a dot of the picture of `lines` is white.
++fn lit(lines: &[String], x: u32, y: u32) -> bool {
++    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
++        return false;
++    };
++    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
++        return false;
++    }
++    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
++        return false;
++    };
++    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
++}
++
++/// The bytes of a black and a white pixel of a swap chain's format.
++///
++/// The white is a plain 1.0 in 8-bit and half-float formats; in HDR10 it is
++/// a PQ code for about 150 nits rather than the maximum, which would be
++/// blinding on an HDR screen for a number that changes twice a second.
++fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
++    Some(match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
++        // 0xE328CA32: 562/1023 on each of red, green and blue, alpha 3.
++        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0x32, 0xCA, 0x28, 0xE3]],
++        // Halves of 0 and 1.
++        DXGI_FORMAT_R16G16B16A16_FLOAT => [
++            &[0, 0, 0, 0, 0, 0, 0, 0x3C],
++            &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
++        ],
++        _ => return None,
++    })
++}
++
++/// The box as rows of `pitch` bytes.
++fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
++    let (width, height) = size(scale);
++    let bytes = colours[0].len();
++    let mut out = vec![0; pitch * height as usize];
++    for y in 0..height / scale {
++        let top = pitch * (y * scale) as usize;
++        for x in 0..width / scale {
++            let colour = colours[usize::from(lit(lines, x, y))];
++            for i in 0..scale {
++                let at = top + (x * scale + i) as usize * bytes;
++                out[at..at + bytes].copy_from_slice(colour);
++            }
++        }
++        for i in 1..scale as usize {
++            out.copy_within(top..top + pitch, top + i * pitch);
++        }
++    }
++    out
++}
++
++/// The buffers of a box that size and format.
++struct Buffers {
++    format: DXGI_FORMAT,
++    scale: u32,
++    pitch: u32,
++    uploads: Vec<(ID3D12Resource, *mut u8)>,
++    card: ID3D12Resource,
++    /// The upload written last.
++    turn: usize,
++    /// It is not in the card's buffer yet.
++    fresh: bool,
++}
++
++// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
++unsafe impl Send for Buffers {}
++
++impl Buffers {
++    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
++        let (width, height) = size(scale);
++        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
++        let bytes = u64::from(pitch) * u64::from(height);
++        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: bytes,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut card: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a buffer.
++        unsafe {
++            host.device
++                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
++                .ok()?;
++        }
++        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
++    }
++
++    fn write(&mut self, lines: &[String]) {
++        let Some(colours) = colours(self.format) else { return };
++        let picture = painted(lines, self.scale, colours, self.pitch as usize);
++        self.turn = (self.turn + 1) % UPLOADS;
++        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
++        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
++        self.fresh = true;
++    }
++}
++
++/// The frame-rate display of a presenter.
++pub(crate) struct Osd {
++    since: Instant,
++    frames: u32,
++    lines: Vec<String>,
++    changed: bool,
++    buffers: Option<Buffers>,
++    failed: bool,
++}
++
++impl Osd {
++    pub(crate) fn new() -> Osd {
++        Osd {
++            since: Instant::now(),
++            frames: 0,
++            lines: Vec::new(),
++            changed: false,
++            buffers: None,
++            failed: false,
++        }
++    }
++
++    /// A frame was presented: count it, and twice a second write the new
++    /// numbers (if the display is asked for).
++    pub(crate) fn frame(&mut self) {
++        if !asked() {
++            return;
++        }
++        self.frames += 1;
++        let elapsed = self.since.elapsed();
++        if elapsed < EVERY {
++            return;
++        }
++        // The presents this runtime makes are the title's rendered frames;
++        // frame generation shows more than that, so the shown rate is the
++        // rendered one times what it generates.
++        let base = f64::from(self.frames) / elapsed.as_secs_f64();
++        let mult = crate::streamline::frame_gen_shown();
++        self.lines.clear();
++        self.lines.push(format!("{:.1} FPS", base * f64::from(mult)));
++        if mult > 1 {
++            self.lines.push(format!("{base:.1} BASE  FG {mult}X"));
++        }
++        self.changed = true;
++        (self.since, self.frames) = (Instant::now(), 0);
++    }
++
++    /// Records the copy of the box onto `back`, a buffer of the swap chain of
++    /// that size and format in the state to be copied into.
++    pub(crate) fn draw(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        (width, height): (u32, u32),
++        format: DXGI_FORMAT,
++    ) {
++        if !asked() || self.lines.is_empty() || self.failed {
++            return;
++        }
++        // Not the title's: the frame recorder leaves it out.
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        let scale = scale(height);
++        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
++            // (What the card may still read stays: a picture's size changes once or twice in a run.)
++            std::mem::forget(self.buffers.take());
++            self.buffers = Buffers::new(host, format, scale);
++            self.failed = self.buffers.is_none();
++            self.changed = true;
++        }
++        let Some(buffers) = &mut self.buffers else { return };
++        if std::mem::take(&mut self.changed) {
++            buffers.write(&self.lines);
++        }
++        let (w, h) = size(scale);
++        let list = &list.list;
++        // SAFETY: an open list and live resources; the box lies within both.
++        unsafe {
++            if std::mem::take(&mut buffers.fresh) {
++                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
++                list.ResourceBarrier(&[transition(
++                    &buffers.card,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    D3D12_RESOURCE_STATE_COPY_SOURCE,
++                )]);
++            }
++            let from = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&buffers.card),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                            Format: format,
++                            Width: w,
++                            Height: h,
++                            Depth: 1,
++                            RowPitch: buffers.pitch,
++                        },
++                    },
++                },
++            };
++            let to = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(back),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let part = D3D12_BOX {
++                left: 0,
++                top: 0,
++                front: 0,
++                right: w.min(width),
++                bottom: h.min(height),
++                back: 1,
++            };
++            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every character the lines use has its own picture, and the box's
++    /// first line of the sample is not blank.
++    #[test]
++    fn the_lines_have_pictures() {
++        let lines = vec!["41.3 FPS".to_string(), "21.1 BASE  FG 2X".to_string()];
++        for line in &lines {
++            assert!(line.len() as u32 <= COLUMNS, "{line:?} is longer than the box");
++        }
++        let dots = (0..size(1).0).filter(|&x| lit(&lines, x, 1 + CELL.1)).count();
++        assert!(dots > 0, "the first line has no dots");
++    }
++
++    /// Graph paper: no two characters of a line look the same.
++    #[test]
++    fn no_two_characters_look_the_same() {
++        let mut seen = Vec::new();
++        for c in b"0123456789ABCEFGPSX.- " {
++            let rows = glyph(*c);
++            assert!(!seen.contains(&rows), "{:?} looks like an earlier one", *c as char);
++            seen.push(rows);
++        }
++    }
++
++    /// The dots of the box sit inside it, and the scale doubles it.
++    #[test]
++    fn the_box_scales() {
++        let (w, h) = size(1);
++        assert_eq!((w, h), (COLUMNS * CELL.0 + 2 * RIM, LINES * CELL.1 + 2 * RIM));
++        assert_eq!(size(2), (w * 2, h * 2));
++        let lines = vec!["0".to_string()];
++        assert!(!lit(&lines, w, 1), "a dot outside the box");
++        assert!(!lit(&lines, 1, h), "a dot below the box");
++    }
++}
+diff -ruN a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
+--- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:12:39.821375646 -0800
++++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:12:39.821848952 -0800
+@@ -2161,6 +2161,19 @@
+     made.ok_or_else(windows::core::Error::empty)
+ }
+ 
++/// How many frames each rendered frame is shown as now: the multiplier the
++/// display can print (`PLUTO_OSD`), 1 when frame generation is not running.
++pub(crate) fn frame_gen_shown() -> u32 {
++    let Some(plan) = PLAN.get() else { return 1 };
++    if !plan.framegen || !FG_READY.load(Relaxed) || !SWAP_CHAIN_PROXIED.load(Relaxed) {
++        return 1;
++    }
++    match FG_FRAMES_ASKED.load(Relaxed) {
++        0 => 1,
++        asked => asked + 1,
++    }
++}
++
+ /// For the frame-rate line.
+ pub(crate) fn line(frames: f64) {
+     let Some(plan) = PLAN.get() else { return };

@@ -81,7 +81,7 @@ _CONFIG_KEYS = frozenset({
     "PLUTO_RT",
     "PLUTO_NVIDIA_RES",
     "PLUTO_DLSS",
-    "PLUTO_HUD",
+    "PLUTO_OSD",
     "PLUTO_FRAMEGEN",
     "PLUTO_PROTONIDA_RT",
 })
@@ -160,7 +160,7 @@ def format_title(env: Mapping[str, str] | None = None) -> tuple[str, bool]:
     parts.append("RT ON" if rt_on else "RT OFF")
     parts.append("FG ON" if fg_on else "FG OFF")
 
-    if _effective("PLUTO_HUD", environ, saved) == "1":
+    if _effective("PLUTO_OSD", environ, saved) == "1":
         parts.append("HUD")
 
     return f"Pluto  │  {' · '.join(parts)}", series_x

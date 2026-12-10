@@ -300,11 +300,6 @@ def saved_profile_note(detected: DetectedProfile) -> str:
             "the first picture choice keeps that.")
 
 
-def mangohud_available() -> bool:
-    """Pure PATH lookup; never spawns a subprocess or touches the GPU."""
-    return shutil.which("mangohud") is not None
-
-
 def _file_mtime(path: Path) -> float | None:
     try:
         return path.stat().st_mtime
@@ -535,7 +530,7 @@ def preset_measured_label(res_id: str, upscaler_id: str,
     return f"{fps:.0f} fps median · {vram / 1024:.1f} GB card{tag}"
 
 
-def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
+def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
                      upscaler: str | None = None, quality: str | None = None,
                      rt: bool = False, hw_rt: bool = False,
                      framegen: bool = False, framegen_frames: int = 2,
@@ -548,8 +543,8 @@ def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
     Always passes PLUTO_GUI=1 and PLUTO_NO_NOTIFY=1 (in-app shader loader
     replaces desktop notifications). A chosen resolution preset other than the
     default goes as PLUTO_RES, else the Series X opt-in as PLUTO_NVIDIA_RES;
-    an upscaler other than the title's as PLUTO_UPSCALER; PLUTO_HUD=1 only
-    when the user toggles the FPS HUD on. Opt-in graphics features (`hw_rt`,
+    an upscaler other than the title's as PLUTO_UPSCALER; PLUTO_OSD=1 only
+    when the user turns the in-game frame-rate display on. Opt-in graphics features (`hw_rt`,
     `framegen` / `framegen_frames` 2..4, `hdr`, `gsync`, `scoped_barriers`,
     `vram_saver`) are only injected when explicitly requested by the user.
 
@@ -646,8 +641,8 @@ def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
         if quality != "custom":
             if quality != "auto":
                 env["PLUTO_QUALITY"] = quality
-            if hud:
-                env["PLUTO_HUD"] = "1"
+            if osd:
+                env["PLUTO_OSD"] = "1"
             return env
         env["PLUTO_QUALITY"] = "off"
     if res is not None and res != DEFAULT_RES:
@@ -664,8 +659,8 @@ def build_launch_env(series_x: bool, hud: bool = False, res: str | None = None,
         # DLSS's own sharpening (0..1); 0.4 is the mild setting. A user can
         # override it in the environment (the runtime reads PLUTO_DLSS_SHARPNESS).
         env.setdefault("PLUTO_DLSS_SHARPNESS", "0.4")
-    if hud:
-        env["PLUTO_HUD"] = "1"
+    if osd:
+        env["PLUTO_OSD"] = "1"
     return env
 
 

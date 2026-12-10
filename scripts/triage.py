@@ -172,7 +172,7 @@ SIGNATURES: list[Signature] = [
         "mangohud-overlay",
         "The MangoHud overlay was loaded",
         "Every fault log on record loaded the MangoHud overlay and none without it did; the mechanism is unknown, so the overlay is a suspect in startup faults, not a proven cause.",
-        "Run without the overlay: launch without ./play.sh --hud and with PLUTO_HUD=0. Keep it out of scored runs until a follow-up check has run.",
+        "The overlay has been removed from the launcher (2026-12-10): play.sh no longer sets MANGOHUD and the GUI has no overlay switch, so a log that still loads it was launched by hand. No scored run may set PLUTO_HUD.",
         "the fault notes; play.sh",
         patterns=(r"(?-i:\bMANGOHUD\b)",),
         find_in=("log", "report", "journal"),

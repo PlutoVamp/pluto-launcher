@@ -39,7 +39,6 @@ from ..play_state import (
     last_launcher_message,
     load_gui_prefs,
     log_size,
-    mangohud_available,
     preset_console,
     preset_measured_label,
     read_game_selection,
@@ -107,7 +106,6 @@ class PlayPage(Gtk.Box):
 
         self._notice = ""
         self._last_game = GameSelection(path="", source="unset", exists=False)
-        self._has_mangohud = mangohud_available()
         self._launch_ts = 0.0
         self._skipped_shaders = False
         self._watched_child = None
@@ -448,6 +446,16 @@ class PlayPage(Gtk.Box):
             self.hdr_toggle,
         ))
 
+        self.osd_switch = Gtk.Switch()
+        self.osd_switch.set_valign(Gtk.Align.CENTER)
+        self.osd_switch.connect("notify::active", self._on_pref_changed)
+        disp_body.append(self._setting_row(
+            "Frame-rate display",
+            "Shows frames per second, and the rendered rate beside the multiplier when DLSS Frame Generation is on, "
+            "in the game's top-left corner. Drawn by the runtime itself: no overlay program, nothing else on screen.",
+            self.osd_switch,
+        ))
+
         self.gsync_toggle = Gtk.Switch()
         self.gsync_toggle.set_valign(Gtk.Align.CENTER)
         self.gsync_toggle.connect("notify::active", self._on_pref_changed)
@@ -575,8 +583,8 @@ class PlayPage(Gtk.Box):
     def borderless(self) -> bool:
         return self.selected_display() == "borderless"
 
-    def _hud_on(self) -> bool:
-        return False  # the MangoHud overlay was removed (startup device removals)
+    def _osd_on(self) -> bool:
+        return self.osd_switch.get_active()
 
     # ------------------------------------------------------------------
     # Sidebar & external actions
@@ -908,6 +916,7 @@ class PlayPage(Gtk.Box):
             self.high_textures_toggle.set_active(bool(prefs.get("high_textures", False)))
             self.hdr_toggle.set_active(bool(prefs.get("hdr", False)))
             self.gsync_toggle.set_active(bool(prefs.get("gsync", False)))
+            self.osd_switch.set_active(bool(prefs.get("osd", False)))
             fg_mode = str(prefs.get("framegen_mode", "off"))
             if fg_mode in fg_ids:
                 self.fg_dropdown.set_selected(fg_ids.index(fg_mode))
@@ -928,6 +937,7 @@ class PlayPage(Gtk.Box):
             "framegen_mode": fg_mode,
             "hdr": self.hdr_toggle.get_active(),
             "gsync": self.gsync_toggle.get_active(),
+            "osd": self.osd_switch.get_active(),
             "display_mode": self.selected_display(),
         }
         try:
@@ -1136,7 +1146,7 @@ class PlayPage(Gtk.Box):
         fg_on, fg_mult = self.selected_framegen()
         env = build_launch_env(
             series_x=self.series_x(),
-            hud=False,
+            osd=self._osd_on(),
             res=self.selected_res(),
             upscaler=self.selected_upscaler(),
             quality=self.selected_quality(),

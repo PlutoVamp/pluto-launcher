@@ -241,24 +241,24 @@ class PlayStateTests(unittest.TestCase):
             env_x,
             {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1", "PLUTO_NVIDIA_RES": "1440"},
         )
-        env_hud = play_state.build_launch_env(series_x=False, hud=True)
+        env_hud = play_state.build_launch_env(series_x=False, osd=True)
         self.assertEqual(
             env_hud,
-            {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1", "PLUTO_HUD": "1"},
+            {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1", "PLUTO_OSD": "1"},
         )
         self.assertEqual(play_state.build_launch_env(series_x=False, rt=True),
                          {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1", "PLUTO_RT": "1"})
         tier_rt = play_state.build_launch_env(series_x=False, quality="high", rt=True)
         self.assertEqual(tier_rt.get("PLUTO_QUALITY"), "high")
         self.assertEqual(tier_rt.get("PLUTO_RT"), "1")
-        env_x_hud = play_state.build_launch_env(series_x=True, hud=True)
+        env_x_hud = play_state.build_launch_env(series_x=True, osd=True)
         self.assertEqual(
             env_x_hud,
             {
                 "PLUTO_GUI": "1",
                 "PLUTO_NO_NOTIFY": "1",
                 "PLUTO_NVIDIA_RES": "1440",
-                "PLUTO_HUD": "1",
+                "PLUTO_OSD": "1",
             },
         )
         for env in (env_s, env_x, env_hud, env_x_hud):
@@ -271,7 +271,8 @@ class PlayStateTests(unittest.TestCase):
             series_x=False, res="720-1080", upscaler="title"), base)
         self.assertEqual(play_state.build_launch_env(
             series_x=True, res="4k", upscaler="dlss-quality"),
-            {**base, "PLUTO_RES": "4k", "PLUTO_UPSCALER": "dlss-quality"})
+            {**base, "PLUTO_RES": "4k", "PLUTO_UPSCALER": "dlss-quality",
+             "PLUTO_DLSS_SHARPNESS": "0.4"})
         self.assertEqual(play_state.build_launch_env(series_x=True, res="720-1080"),
                          {**base, "PLUTO_NVIDIA_RES": "1440"})
         with self.assertRaises(ValueError):
@@ -713,7 +714,7 @@ class PlutoWindowTests(unittest.TestCase):
             title_up, sx_up = self.pw.format_title({
                 "PLUTO_CONFIG": str(cfg),
                 "PLUTO_NVIDIA_RES": "1080to1440",
-                "PLUTO_HUD": "1",
+                "PLUTO_OSD": "1",
             })
             self.assertTrue(sx_up)
             self.assertIn("1080→1440p", title_up)
@@ -1136,7 +1137,7 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(play_state.build_launch_env(
             series_x=False, res="1440", upscaler="dlss-quality", quality="custom"),
             {**base, "PLUTO_QUALITY": "off", "PLUTO_RES": "1440",
-             "PLUTO_UPSCALER": "dlss-quality"})
+             "PLUTO_UPSCALER": "dlss-quality", "PLUTO_DLSS_SHARPNESS": "0.4"})
         with self.assertRaises(ValueError):
             play_state.build_launch_env(series_x=False, quality="bogus")
 
