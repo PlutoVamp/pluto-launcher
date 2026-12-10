@@ -103,6 +103,21 @@ start **Pluto Launcher** from the app menu, or run `./play.sh`.
 | AMD | experimental, opted in with `PLUTO_EXPERIMENTAL_AMD=1` |
 | 10 GB cards | not supported or measured |
 
+## Frame rate
+
+Measured on the reference card at the default profile (720 render / 1080
+output, Series S), on one in-game session:
+
+| Setting | Base (the game's own rate) | Shown (with frame generation) |
+|---|---:|---:|
+| 2x frame generation | ~21 fps (17.9-30.1) | **~41 fps** (20 presents, 40 frames shown) |
+| 3x frame generation | ~21 fps | ~63 fps (scales; not measured in this build) |
+| 4x frame generation | ~21 fps | ~84 fps (scales; not measured in this build) |
+
+Frame generation raises what you see, not the game's own rate: input and
+simulation still run at the base figure. The base rate with frame generation
+off, at the same profile, is the same ~20-25 fps band.
+
 ## Settings that matter
 
 - **Recommended for this GPU** (Ray Tracing & GPU Pipeline): one click sets the
