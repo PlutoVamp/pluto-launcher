@@ -88,16 +88,8 @@ chmod +x PlutoLauncher-*-x86_64.AppImage
 ./PlutoLauncher-*-x86_64.AppImage
 ```
 
-The `.tar.gz` beside it on the release page is the same build as plain files,
-for anyone who cannot run an AppImage (and it carries the GPL source in the
-same archive):
-
-```sh
-tar -xzf pluto-launcher-*.tar.gz
-cd pluto-launcher-*
-./setup.sh
-./play.sh
-```
+No FUSE? Run it with `--appimage-extract-and-run`. The GPL corresponding
+source and the patches are inside the file, under `source/`.
 
 From source:
 
