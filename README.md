@@ -25,6 +25,18 @@ number published here comes with the log it was read from.
 > **No original title files are in this repository**, nor any NVIDIA or Microsoft files.
 > You supply your own copy of the title and Microsoft's `d3dcompiler_47.dll`.
 
+## New in this build
+
+- **Hardware ray tracing** works and is measured: host-built acceleration
+  structures, the title's ray-tracing shaders rewritten into DXR inline ray
+  queries, **27.5 fps / 35.2 ms in a 150 s arm with 0 faults** and real
+  reflections. Opt-in, off by default.
+- **Frame-rate display**: a DISPLAY switch draws the rate in the game's
+  top-left corner, and with frame generation the base rate and the multiplier.
+  Drawn by the runtime; no overlay program is loaded any more.
+- **Honest memory numbers**: 17–18 GB working set on the default profile,
+  26–27 GB with High Textures.
+
 ## Status
 
 **Playable, not release-ready.** The story, its cutscenes and free play run on
