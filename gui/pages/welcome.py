@@ -115,7 +115,7 @@ class WelcomePage(Gtk.Box):
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         text.set_hexpand(True)
         text.append(_label("This PC", "pluto-option-title"))
-        text.append(_label("The same checks as ./play.sh --doctor; nothing is started.",
+        text.append(_label("Checks your GPU, driver, Proton, and required packages; nothing is started.",
                            "pluto-meta", wrap=True))
         head.append(text)
         self.check_btn = Gtk.Button.new_with_mnemonic("_Check this PC")

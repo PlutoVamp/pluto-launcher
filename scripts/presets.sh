@@ -60,10 +60,11 @@ pluto_dlss_normalize() {
     return 2
 }
 
-# Applies PLUTO_RES and PLUTO_UPSCALER. $1: the GPU vendor (nvidia, amd, ...).
+# Applies PLUTO_RES and PLUTO_UPSCALER. $1: the GPU vendor (nvidia, amd, ...),
+# optional $2: card VRAM in MiB (used to gate 12 GB+ 4K/1440p memory defaults).
 # Sets preset_console (series-s or series-x) for run.sh's --console.
 pluto_apply_presets() {
-    local vendor="${1:-nvidia}" res up kind mode
+    local vendor="${1:-nvidia}" mb="${2:-}" res up kind mode
     pluto_dlss_normalize || return 2
     res=$(pluto_res_name) || return 2
     up="${PLUTO_UPSCALER:-title}"
@@ -102,8 +103,23 @@ pluto_apply_presets() {
     case "$res" in
         720-1080|1080) ;;
         1080-1440) preset_console=series-x; _preset_default PLUTO_RENDER_1080P 1 ;;
-        1440) preset_console=series-x; _preset_default PLUTO_NATIVE_1440P 1 ;;
-        4k) preset_console=series-x ;;
+        1440|4k)
+            preset_console=series-x
+            [[ "$res" == 1440 ]] && _preset_default PLUTO_NATIVE_1440P 1
+            # 2560x1440 Series X render memory allocation:
+            # keep the shader code table in shared memory (~2.5 GB driver local-mem
+            # pool removed -> no 4K cliff); on >=10 GB cards (or unknown VRAM),
+            # size the VRAM/target/window/buffer caps for the measured 8,920 MB
+            # crisp 4K floor and disable the hidden >=8 GiB card-window jump (+632 MB).
+            # Every setting uses _preset_default so explicit user/quality values win.
+            _preset_default PLUTO_SHADER_CODE_TABLE_SHARED 1
+            if [[ -z "$mb" || ( "$mb" =~ ^[0-9]+$ && "$mb" -ge 10240 ) ]]; then
+                _preset_default PLUTO_VRAM_BUDGET_MB 9200
+                _preset_default PLUTO_CARD_ROOM_FOR_TARGETS_MB 2560
+                _preset_default PLUTO_CARD_WINDOWS_MB 0
+                _preset_default PLUTO_WINDOWS_BAR_MB 1024
+                _preset_default PLUTO_CARD_BUFFERS_MB 1024
+            fi ;;
     esac
 
     case "$kind" in

@@ -82,6 +82,12 @@ today is the reconciled one in `scripts/bases/pluto-nvidia/b90/`, made against
 
 `opt-in/null-uav-raw/01-null-uav-raw` (build `pluto-nvidia-nulluav`; the null of an unordered buffer view, made raw where the title's view is raw or structured) follows [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) `32c7a37` (GPL-3.0-or-later), read as data and written here in our own words.
 
+Additional opt-in GPL-3.0-or-later adaptations (all default-OFF, gated, tested):
+
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later): DXR Tier 1.1 inline `RayQuery` emission and verified console BVH-walk site substitution, gated behind `PLUTO_RT_RAY_QUERY=1`, and two-plane HDR10 `PresentX` plane swap with linear BT.2020/PQ UI compositing, gated behind `PLUTO_HDR=1`.
+- **[DekompileDisDih/larp-xmem](https://github.com/DekompileDisDih/larp-xmem)** (GPL-3.0-or-later): frame-scoped wall-clock upload-ahead mip pacing  gated behind `PLUTO_MIPS_PACING_MS`; scoped enhanced global barrier-group translation/dedup and `sync_cache` (`0x418`) vs `sync_wait` (`0x420`) vtable split, gated behind `PLUTO_BARRIER_GROUPS_SCOPED=1` and `PLUTO_SYNC_CACHE_SKIP=1`.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)** & **[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)** (GPL-3.0-or-later): 24-24-16 quantized static BLAS vertex decoding and meshlet winding-flip handling , and the 1440p 4K-legacy-UI settings trampoline + 94 MiB UI pool sizing , gated behind `PLUTO_1440P_LEGACY_UI=1`, rewritten here as our own.
+
 Settings taken from elsewhere (in `run.sh` and `play.sh`):
 
 - VIctory-NVIDIA's `play-nvidia.ps1` switches, and `PLUTO_WINDOWS_BAR_MB`

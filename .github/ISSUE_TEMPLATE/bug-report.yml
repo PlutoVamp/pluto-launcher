@@ -1,0 +1,109 @@
+name: Bug report
+description: A crash, hang, black frame or visual defect
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: check **docs/known-issues.md** first — several of these
+        are already known and labelled.
+
+        Please do not attach game files, extracted assets, shader dumps or
+        decompiled code. One screenshot of the defect is enough.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The symptom, in one or two sentences.
+      placeholder: The screen goes black for two seconds after a cutscene, then recovers.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did just before it, and how reliably it repeats.
+      placeholder: |
+        1. Launch the alpha from the app
+        2. Load the save from the main menu
+        3. Drive to the bridge — happens every time
+    validations:
+      required: true
+
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: From the release you downloaded, or `./play.sh --version`.
+      placeholder: v0.1.0-alpha
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and VRAM
+      placeholder: RTX 5070, 12 GB
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver version
+      description: The alpha requires 620.85.02 exactly; a different version is refused rather than run.
+      placeholder: 620.85.02
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM, distribution and kernel
+      placeholder: 9800X3D, 32 GB, CachyOS, 7.3.4
+    validations:
+      required: true
+
+  - type: dropdown
+    id: session
+    attributes:
+      label: Session
+      options:
+        - Wayland (KDE)
+        - Wayland (GNOME)
+        - X11
+        - Other / not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Was the profile unchanged?
+      options:
+        - Default profile, nothing changed
+        - Changed a setting (say which below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Report bundle
+      description: |
+        Attach the archive from `./play.sh --report`. It carries the doctor
+        output, the log tail and the config with your home path scrubbed.
+      placeholder: pluto-report-<date>.tar.gz (drag the file here)
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Screenshot of the defect, settings you changed, whether it also happens on a fresh save.
+    validations:
+      required: false

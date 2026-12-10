@@ -1,20 +1,22 @@
-"""The Pluto visual identity: logo-derived palette, synthwave backdrop, and top rail.
+"""The Pluto visual identity: Vicki-inspired modern sidebar + hero stage + glass cards.
 
 The palette comes from the neon-sunset mark in ``pluto-launcher.png`` and the
-project banner:
+project banner ``github-banner.jpg``:
   * Deep space ``#0A0618`` & nebula plum ``#150C2B``
   * Chrome ice ``#E9E4FF`` & star white ``#FFFFFF``
-  * Neon pink ``#FF3FBF`` (Play, the active tab)
+  * Neon pink ``#FF3FBF`` (active accent, sidebar bar, active tab underline)
   * Neon cyan ``#45E6FF`` (focus, links, progress)
   * Orbital violet ``#7C4DFF``; sunset orange ``#FFB05C`` (the backdrop sun only)
   * Signal red ``#FF3B6B`` (blocked / error)
 
-Everything here is display-only: it reads ``pluto-launcher.png`` and nothing
-else, and it never launches, builds, or measures anything.
+Everything here is display-only: it reads ``pluto-launcher.png`` and
+``github-banner.jpg`` and nothing else, and it never launches, builds, or
+measures anything.
 """
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -24,29 +26,34 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gtk, Pango  # noqa: E402
 
-DESIGN = Path(__file__).resolve().parent.parent / "pluto-launcher.png"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DESIGN = REPO_ROOT / "pluto-launcher.png"
+BANNER = REPO_ROOT / "github-banner.jpg"
 MARK_NAME = "pluto-launcher"
 
 # Palette taken from the neon-sunset mark and the project banner.
 VOID = "#05030C"          # deepest space / top rail
+SIDEBAR_BG = "#0B0718"    # left navigation rail
 ABYSS = "#0A0618"         # @window_bg_color
 PLUM = "#150C2B"          # nebula body fill / panel surface
 PLUM_RAISED = "#221343"   # subtle hover / checked toggle
 CHROME = "#E9E4FF"        # primary foreground
 STAR = "#FFFFFF"          # bright display white
 MUTED = "#9C90C4"         # desaturated violet-chrome secondary text
-PINK = "#FF3FBF"          # the one player accent: Play, the active tab
+PINK = "#FF3FBF"          # the one player accent: active tab, sidebar bar, switch
 PINK_HOVER = "#FF6FD5"
 CYAN = "#45E6FF"          # focus, links, progress
-VIOLET = "#7C4DFF"        # violet half of the Play gradient
+VIOLET = "#7C4DFF"        # violet half of the badge / progress gradient
 ORANGE = "#FFB05C"        # the sunset disc in the backdrop only
 RED = "#FF3B6B"           # blocked sentinel / errors
 CRIMSON = PINK            # legacy alias kept for callers and older tests
 MAGENTA = PINK            # legacy alias
-HAIRLINE = "rgba(233, 228, 255, 0.10)"
-HAIRLINE_STRONG = "rgba(233, 228, 255, 0.28)"
+HAIRLINE = "rgba(233, 228, 255, 0.08)"
+HAIRLINE_STRONG = "rgba(233, 228, 255, 0.24)"
+GLASS_BG = "rgba(14, 9, 28, 0.84)"
+GLASS_CARD_BG = "rgba(15, 10, 30, 0.90)"
 
 # Legacy aliases kept for compatibility with callers/tests.
 INK = VOID
@@ -66,8 +73,8 @@ CSS = f"""
 @define-color view_bg_color {VOID};
 @define-color card_bg_color {PLUM};
 @define-color popover_bg_color {PLUM};
-@define-color headerbar_bg_color {VOID};
-@define-color headerbar_backdrop_color {VOID};
+@define-color headerbar_bg_color {ABYSS};
+@define-color headerbar_backdrop_color {ABYSS};
 @define-color accent_bg_color {CRIMSON};
 @define-color accent_color {PINK_HOVER};
 @define-color accent_fg_color #FFFFFF;
@@ -76,8 +83,6 @@ CSS = f"""
 @define-color card_fg_color {CHROME};
 @define-color popover_fg_color {CHROME};
 
-/* Type scale: 12 / 14 / 18 px. Spacing: 8 px grid. Crimson: Play, the
-   active tab, errors. Nothing else is coloured. */
 window {{
     background-color: {ABYSS};
     color: {CHROME};
@@ -86,8 +91,7 @@ window {{
 }}
 button:focus-visible,
 switch:focus-visible,
-dropdown:focus-visible > button,
-expander-widget title:focus-visible {{
+dropdown:focus-visible > button {{
     outline: 2px solid {CYAN};
     outline-offset: 2px;
 }}
@@ -98,14 +102,97 @@ scrollbar slider {{
     background-color: rgba(233, 228, 255, 0.16);
 }}
 
-/* ---- Header ---- */
+/* ---- Left Sidebar (Vicki-inspired 248px dark rail) ---- */
+.pluto-sidebar {{
+    background-color: {SIDEBAR_BG};
+    border-right: 1px solid {HAIRLINE};
+}}
+.pluto-sidebar-brand {{
+    padding: 20px 20px 14px 20px;
+}}
+.pluto-sidebar-wordmark {{
+    font-family: {DISPLAY};
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    color: {STAR};
+}}
+.pluto-sidebar-ver {{
+    font-size: 11px;
+    color: rgba(233, 228, 255, 0.45);
+}}
+.pluto-side-heading {{
+    padding: 18px 20px 6px 20px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: rgba(233, 228, 255, 0.48);
+}}
+button.pluto-side-item {{
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 10px 18px 10px 18px;
+    min-height: 54px;
+}}
+button.pluto-side-item:hover {{
+    background-color: rgba(255, 255, 255, 0.055);
+}}
+button.pluto-side-item.is-selected {{
+    background-color: rgba(255, 255, 255, 0.065);
+    box-shadow: inset 3px 0 0 {PINK};
+}}
+.pluto-side-badge {{
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 7px;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: {CHROME};
+    font-family: {DISPLAY};
+    font-size: 15px;
+    font-weight: 900;
+}}
+.pluto-side-badge.is-active {{
+    background-image: linear-gradient(155deg, {PINK} 0%, {VIOLET} 100%);
+    color: {STAR};
+    box-shadow: 0 2px 10px rgba(255, 63, 191, 0.30);
+}}
+.pluto-side-title {{
+    font-size: 13px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.88);
+}}
+button.pluto-side-item.is-selected .pluto-side-title {{
+    color: {STAR};
+    font-weight: 700;
+}}
+.pluto-side-sub {{
+    font-size: 11px;
+    color: rgba(233, 228, 255, 0.48);
+}}
+.pluto-sidebar-footer {{
+    padding: 14px 18px 18px 18px;
+    border-top: 1px solid {HAIRLINE};
+}}
+.pluto-hw-gpu {{
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(233, 228, 255, 0.72);
+}}
+.pluto-hw-disp {{
+    font-size: 11px;
+    color: {CYAN};
+}}
+
+/* ---- Top Navigation Bar ---- */
 headerbar.pluto {{
-    background-color: {VOID};
+    background-color: transparent;
     background-image: none;
     border-bottom: 1px solid {HAIRLINE};
     box-shadow: none;
-    min-height: 48px;
-    padding: 0 16px;
+    min-height: 52px;
+    padding: 0 20px;
 }}
 headerbar.pluto label.pluto-title {{
     font-family: {DISPLAY};
@@ -116,122 +203,218 @@ headerbar.pluto label.pluto-title {{
 }}
 headerbar.pluto label.pluto-state {{
     font-size: 12px;
+    font-weight: 600;
     color: {MUTED};
-    margin-right: 8px;
+    margin-right: 10px;
     font-feature-settings: "tnum" 1;
 }}
-headerbar.pluto.state-playing label.pluto-state {{ color: {CHROME}; }}
+headerbar.pluto.state-playing label.pluto-state {{ color: {CYAN}; }}
 headerbar.pluto.state-blocked label.pluto-state {{ color: {RED}; }}
 headerbar.pluto button.pluto-tab {{
     background: none;
     border: none;
     border-radius: 0;
     box-shadow: none;
-    min-height: 46px;
-    padding: 0 16px;
-    font-size: 14px;
-    font-weight: 500;
-    color: {MUTED};
+    min-height: 50px;
+    padding: 0 18px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: rgba(255, 255, 255, 0.56);
 }}
 headerbar.pluto button.pluto-tab:hover {{ color: {STAR}; }}
 headerbar.pluto button.pluto-tab:checked {{
     color: {STAR};
-    box-shadow: inset 0 -2px 0 {CRIMSON};
+    font-weight: 700;
+    box-shadow: inset 0 -2px 0 {PINK};
 }}
 
-/* ---- Play page: blocks on one column, hairlines between them ---- */
-.pluto-block {{
-    padding: 24px 0;
+/* ---- Hero Play Stage ---- */
+.pluto-hero-stage {{
+    padding: 36px 44px 32px 44px;
+}}
+.pluto-hero-title {{
+    font-family: {DISPLAY};
+    font-size: 68px;
+    font-weight: 900;
+    letter-spacing: 0.03em;
+    color: {STAR};
+}}
+.pluto-hero-sub {{
+    font-size: 16px;
+    color: rgba(233, 228, 255, 0.78);
+}}
+.pluto-hero-link {{
+    background: none;
+    border: none;
+    box-shadow: none;
+    padding: 4px 0;
+    min-height: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: rgba(233, 228, 255, 0.72);
+}}
+.pluto-hero-link:hover {{ color: {STAR}; }}
+
+/* High-contrast luminous chrome hero Play button (Vicki-inspired) */
+button.pluto-btn-primary {{
+    background-image: linear-gradient(180deg, #FFFFFF 0%, #D9D3F2 100%);
+    background-color: #FFFFFF;
+    color: #0E081F;
+    border: 1px solid rgba(255, 255, 255, 0.92);
+    border-radius: 7px;
+    font-family: {DISPLAY};
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    min-height: 56px;
+    min-width: 280px;
+    padding: 0 28px;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 0 22px rgba(255, 63, 191, 0.22);
+}}
+button.pluto-btn-primary:hover {{
+    background-image: linear-gradient(180deg, #FFFFFF 0%, #EFEAFF 100%);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), 0 0 28px rgba(255, 63, 191, 0.38);
+}}
+button.pluto-btn-primary:active {{
+    background-image: linear-gradient(180deg, #DCD6F7 0%, #C4BAE8 100%);
+}}
+button.pluto-btn-primary:disabled {{
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.48);
+}}
+button.pluto-btn-stop {{
+    background-image: none;
+    background-color: rgba(255, 59, 107, 0.14);
+    color: {STAR};
+    border: 1px solid rgba(255, 59, 107, 0.78);
+    border-radius: 7px;
+    font-family: {DISPLAY};
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    min-height: 56px;
+    min-width: 280px;
+    padding: 0 24px;
+}}
+button.pluto-btn-stop:hover {{
+    background-color: rgba(255, 59, 107, 0.24);
+}}
+button.pluto-btn-outline {{
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.04);
+    color: rgba(255, 255, 255, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.36);
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    min-height: 44px;
+    padding: 0 20px;
+}}
+button.pluto-btn-outline:hover {{
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.80);
+}}
+button.pluto-btn-outline:disabled {{
+    opacity: 0.45;
+}}
+
+/* ---- Quick-Status Frosted Glass Tiles (bottom of Play hero) ---- */
+button.pluto-tile {{
+    background-image: none;
+    background-color: {GLASS_BG};
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 13px 14px;
+    min-width: 148px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}}
+button.pluto-tile:hover {{
+    background-color: rgba(26, 15, 50, 0.92);
+    border-color: rgba(255, 63, 191, 0.65);
+}}
+.pluto-tile-kicker {{
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    color: {PINK};
+}}
+.pluto-tile-value {{
+    font-size: 15px;
+    font-weight: 700;
+    color: {STAR};
+}}
+.pluto-tile-detail {{
+    font-size: 11px;
+    color: rgba(233, 228, 255, 0.56);
+}}
+
+/* ---- Frosted Glass Settings Cards ---- */
+.pluto-card {{
+    background-color: {GLASS_CARD_BG};
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 20px 24px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
+}}
+.pluto-section-kicker {{
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    color: {PINK};
+    margin-bottom: 4px;
+}}
+.pluto-row {{
+    padding: 10px 0;
     border-top: 1px solid {HAIRLINE};
 }}
-.pluto-play > .pluto-block:first-child {{
-    padding-top: 0;
+.pluto-row:first-child {{
     border-top: none;
+    padding-top: 2px;
 }}
-.pluto-play > .pluto-more-block {{
-    border-top: none;
-    padding-top: 0;
+dropdown.pluto-select > button {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    padding: 6px 12px;
+    min-height: 36px;
+    min-width: 220px;
+    color: {STAR};
+    font-size: 13px;
+    font-weight: 500;
+}}
+dropdown.pluto-select > button:hover {{
+    border-color: rgba(255, 63, 191, 0.65);
+}}
+.pluto-badge-pill {{
+    background-color: rgba(69, 230, 255, 0.12);
+    border: 1px solid rgba(69, 230, 255, 0.36);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    color: {CYAN};
+}}
+
+/* ---- Shared / Legacy Widget Styles ---- */
+.pluto-block {{
+    padding: 20px 0;
+    border-top: 1px solid {HAIRLINE};
 }}
 .pluto-meta {{
     font-size: 12px;
     color: {MUTED};
 }}
 .pluto-game-name {{
-    font-size: 18px;
-    font-weight: 600;
+    font-size: 16px;
+    font-weight: 700;
     color: {STAR};
 }}
 .pluto-game-name.is-missing {{ color: {RED}; }}
-
-/* The sentence: muted lead words, the choices as underlined words. */
-.pluto-lead {{
-    font-size: 18px;
-    color: {MUTED};
-}}
-dropdown.pluto-word > button {{
-    background: none;
-    border: none;
-    border-radius: 0;
-    box-shadow: inset 0 -1px 0 rgba(233, 228, 255, 0.30);
-    min-height: 0;
-    padding: 2px 0 3px 0;
-    font-size: 18px;
-    color: {STAR};
-}}
-dropdown.pluto-word > button:hover {{
-    box-shadow: inset 0 -1px 0 {STAR};
-}}
-dropdown.pluto-word > button:disabled {{
-    color: {MUTED};
-    box-shadow: none;
-}}
-dropdown.pluto-word arrow {{
-    color: {MUTED};
-    margin-left: 6px;
-    -gtk-icon-size: 12px;
-}}
-popover.menu modelbutton, popover listview row {{
-    font-size: 14px;
-}}
-
-/* ---- The action slot ---- */
-button.pluto-btn-primary {{
-    background-image: linear-gradient(135deg, {PINK} 0%, {VIOLET} 100%);
-    background-color: {PINK};
-    color: #FFFFFF;
-    border: none;
-    border-radius: 6px;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    min-height: 48px;
-    min-width: 176px;
-    padding: 0 24px;
-    box-shadow: 0 0 18px rgba(255, 63, 191, 0.28);
-}}
-button.pluto-btn-primary:hover {{
-    background-image: linear-gradient(135deg, {PINK_HOVER} 0%, #9A72FF 100%);
-    box-shadow: 0 0 24px rgba(255, 63, 191, 0.42);
-}}
-button.pluto-btn-primary:disabled {{
-    background-color: transparent;
-    box-shadow: inset 0 0 0 1px {HAIRLINE_STRONG};
-    color: {MUTED};
-}}
-button.pluto-btn-stop {{
-    background-image: none;
-    background-color: transparent;
-    color: {STAR};
-    border: none;
-    box-shadow: inset 0 0 0 1px rgba(255, 59, 107, 0.70);
-    border-radius: 6px;
-    font-size: 14px;
-    font-weight: 600;
-    min-height: 48px;
-    min-width: 176px;
-    padding: 0 24px;
-}}
-button.pluto-btn-stop:hover {{ background-color: rgba(255, 59, 107, 0.12); }}
 .pluto-status-title {{
     font-size: 14px;
     font-weight: 600;
@@ -244,15 +427,21 @@ button.pluto-btn-stop:hover {{ background-color: rgba(255, 59, 107, 0.12); }}
 }}
 .pluto-status.state-blocked .pluto-status-title {{ color: {RED}; }}
 progressbar.pluto-progress trough {{
-    background-color: rgba(233, 228, 255, 0.08);
-    border-radius: 2px;
-    min-height: 4px;
+    background-color: rgba(233, 228, 255, 0.10);
+    border-radius: 3px;
+    min-height: 5px;
 }}
 progressbar.pluto-progress progress {{
     background-image: linear-gradient(90deg, {PINK} 0%, {CYAN} 100%);
     background-color: {PINK};
-    border-radius: 2px;
-    min-height: 4px;
+    border-radius: 3px;
+    min-height: 5px;
+}}
+.pluto-exit {{
+    background-color: rgba(14, 9, 28, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    padding: 12px 16px;
 }}
 .pluto-exit-title {{
     font-size: 14px;
@@ -260,24 +449,23 @@ progressbar.pluto-progress progress {{
     color: {CHROME};
 }}
 .pluto-exit-title.is-error {{ color: {RED}; }}
-
-/* ---- Buttons that are not the action ---- */
 button.pluto-btn-quiet {{
     background-image: none;
-    background-color: transparent;
+    background-color: rgba(255, 255, 255, 0.05);
     color: {CHROME};
-    border: none;
-    box-shadow: inset 0 0 0 1px {HAIRLINE_STRONG};
-    border-radius: 4px;
-    font-weight: 500;
-    min-height: 32px;
-    padding: 0 16px;
+    border: 1px solid {HAIRLINE_STRONG};
+    border-radius: 6px;
+    font-weight: 600;
+    font-size: 12px;
+    min-height: 34px;
+    padding: 0 14px;
 }}
 button.pluto-btn-quiet:hover {{
-    box-shadow: inset 0 0 0 1px {CHROME};
+    border-color: {STAR};
+    background-color: rgba(255, 255, 255, 0.10);
     color: {STAR};
 }}
-button.pluto-btn-quiet:disabled {{ color: {MUTED}; box-shadow: inset 0 0 0 1px {HAIRLINE}; }}
+button.pluto-btn-quiet:disabled {{ color: {MUTED}; border-color: {HAIRLINE}; }}
 button.pluto-link {{
     background: none;
     border: none;
@@ -289,19 +477,8 @@ button.pluto-link {{
 }}
 button.pluto-link:hover {{ color: {STAR}; }}
 button.pluto-link label {{ text-decoration: underline; }}
-
-/* ---- More options ---- */
-expander-widget.pluto-more title {{
-    color: {MUTED};
-    font-size: 14px;
-}}
-expander-widget.pluto-more title:hover {{ color: {STAR}; }}
-.pluto-more-body {{ margin-top: 8px; }}
-.pluto-option {{
-    padding: 16px 0;
-    border-top: 1px solid {HAIRLINE};
-}}
 .pluto-option-title {{
+    font-size: 14px;
     font-weight: 600;
     color: {STAR};
 }}
@@ -313,17 +490,15 @@ expander-widget.pluto-more title:hover {{ color: {STAR}; }}
 }}
 .pluto-number.is-fail {{ color: {RED}; }}
 switch:checked {{ background-color: {CRIMSON}; }}
-
-/* ---- Logs ---- */
 .pluto-page-title {{
-    font-size: 18px;
-    font-weight: 600;
+    font-size: 20px;
+    font-weight: 700;
     color: {STAR};
 }}
 .pluto-log-frame {{
     background-color: {VOID};
     border: 1px solid {HAIRLINE};
-    border-radius: 4px;
+    border-radius: 8px;
 }}
 textview.pluto-log-view,
 textview.pluto-log-view text {{
@@ -355,7 +530,7 @@ def _prefer_dark() -> None:
 
 
 def install_theme() -> None:
-    """Force dark scheme and register Pluto's orbital CSS. Never fatal."""
+    """Force dark scheme and register Pluto's modern launcher CSS. Never fatal."""
     try:
         _prefer_dark()
         display = Gdk.Display.get_default()
@@ -369,8 +544,8 @@ def install_theme() -> None:
         pass
 
 
-def logo(pixels: int = 32) -> Gtk.Widget:
-    """The design at ``pixels`` square, or the wordmark if it cannot load."""
+def logo(pixels: int = 36) -> Gtk.Widget:
+    """The Pluto neon mark at ``pixels`` square, or the wordmark if unavailable."""
     try:
         pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
             str(DESIGN), pixels, pixels, True)
@@ -385,12 +560,45 @@ def logo(pixels: int = 32) -> Gtk.Widget:
         return label
 
 
+def custom_backdrop_path(env: dict[str, str] | None = None) -> Path | None:
+    """Optional user-local backdrop outside the repo (never committed).
+
+    Checks ``PLUTO_GUI_BACKDROP`` first, then ``$XDG_DATA_HOME/pluto/launcher-backdrop.*``
+    (default ``~/.local/share/pluto/launcher-backdrop.png``). Returns ``None`` if absent.
+    """
+    environ = os.environ if env is None else env
+    explicit = environ.get("PLUTO_GUI_BACKDROP", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return p
+    xdg = environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    pluto_dir = base / "pluto"
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        candidate = pluto_dir / f"launcher-backdrop.{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def orbital_backdrop() -> Gtk.DrawingArea:
-    """One faint orbit echoed from pluto-launcher.png, drawn once (0% idle CPU)."""
+    """Atmospheric full-bleed backdrop: neon violet-plum gradient + right-side hero art."""
     area = Gtk.DrawingArea()
     area.set_can_target(False)
     area.set_hexpand(True)
     area.set_vexpand(True)
+
+    art_pixbuf = None
+    is_custom = False
+    try:
+        custom = custom_backdrop_path()
+        src = custom if custom is not None else (DESIGN if DESIGN.is_file() else (BANNER if BANNER.is_file() else None))
+        if src is not None:
+            art_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(src))
+            is_custom = custom is not None
+    except Exception:
+        art_pixbuf = None
 
     def _draw(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
         if width <= 0 or height <= 0:
@@ -398,89 +606,259 @@ def orbital_backdrop() -> Gtk.DrawingArea:
         try:
             import cairo
         except Exception:
-            cr.set_source_rgb(0.039, 0.024, 0.094)  # #0A0618
+            cr.set_source_rgb(0.071, 0.043, 0.137)
             cr.rectangle(0, 0, width, height)
             cr.fill()
             return
 
-        # Deep-space wash: nebula plum at the top, void at the bottom.
-        wash = cairo.LinearGradient(0, 0, 0, height)
-        wash.add_color_stop_rgb(0, 0.039, 0.024, 0.094)  # #0A0618
-        wash.add_color_stop_rgb(1, 0.020, 0.012, 0.047)  # #05030C
+        # Diagonal deep-violet -> warm neon-plum gradient (matching the modern launcher stage).
+        wash = cairo.LinearGradient(width * 0.08, 0, width * 0.92, height)
+        wash.add_color_stop_rgb(0.0, 0.067, 0.045, 0.135)   # hsl(262, 50%, 9%)
+        wash.add_color_stop_rgb(0.55, 0.145, 0.060, 0.185)  # mid plum
+        wash.add_color_stop_rgb(1.0, 0.310, 0.090, 0.245)   # hsl(318, 55%, 20%)
         cr.set_source(wash)
         cr.rectangle(0, 0, width, height)
         cr.fill()
 
-        # A faint field of stars in the upper two-thirds (deterministic).
-        import random
-        stars = random.Random(7)
-        for _ in range(46):
-            sx = stars.random() * width
-            sy = stars.random() * height * 0.66
-            cr.set_source_rgba(0.91, 0.89, 1.0, 0.05 + stars.random() * 0.10)
-            cr.arc(sx, sy, 0.6 + stars.random() * 0.9, 0.0, 2.0 * math.pi)
-            cr.fill()
-
-        # The banded sunset disc, far right, kept faint behind the column.
-        cx, cy = width * 0.87, height * 0.20
-        radius = max(40.0, min(width, height) * 0.22)
-        disc = cairo.LinearGradient(0, cy - radius, 0, cy + radius)
-        disc.add_color_stop_rgba(0, 1.0, 0.69, 0.36, 0.14)      # orange
-        disc.add_color_stop_rgba(0.55, 1.0, 0.25, 0.66, 0.12)   # pink
-        disc.add_color_stop_rgba(1, 0.49, 0.30, 1.0, 0.09)      # violet
-        cr.save()
-        cr.arc(cx, cy, radius, 0.0, 2.0 * math.pi)
-        cr.clip()
-        # Solid upper half, banded lower half: the banner's sun.
-        cr.set_source(disc)
-        cr.rectangle(cx - radius, cy - radius, 2.0 * radius, radius)
-        cr.fill()
-        band = radius * 0.155
-        yy = cy
-        row = 0
-        while yy < cy + radius:
-            if row % 2 == 0:
-                cr.rectangle(cx - radius, yy, 2.0 * radius, band * 0.55)
-            yy += band
-            row += 1
-        cr.fill()
-        cr.restore()
-
-        # Neon horizon at the bottom edge.
-        horizon = cairo.LinearGradient(0, height * 0.70, 0, height)
-        horizon.add_color_stop_rgba(0, 0.27, 0.90, 1.0, 0.0)
-        horizon.add_color_stop_rgba(1, 0.27, 0.90, 1.0, 0.055)
+        # Soft magenta horizon glow rising from the bottom 45%.
+        horizon = cairo.LinearGradient(0, height * 0.55, 0, height)
+        horizon.add_color_stop_rgba(0.0, 0.81, 0.09, 0.45, 0.0)
+        horizon.add_color_stop_rgba(1.0, 0.81, 0.09, 0.45, 0.18)
         cr.set_source(horizon)
-        cr.rectangle(0, height * 0.70, width, height * 0.30)
+        cr.rectangle(0, height * 0.55, width, height * 0.45)
         cr.fill()
 
-        # Two faint orbital echoes: cyan and pink.
-        for ox, oy, sx, sy, a0, a1, col in (
-            (0.52, 0.54, 0.62, 0.24, 0.0, 2.0 * math.pi, (0.27, 0.90, 1.0, 0.05)),
-            (0.53, 0.55, 0.59, 0.21, 0.15, 2.1, (1.0, 0.25, 0.75, 0.06)),
-        ):
-            cr.save()
-            cr.translate(width * ox, height * oy)
-            cr.rotate(-0.30)
-            cr.scale(width * sx, height * sy)
-            cr.arc(0.0, 0.0, 1.0, a0, a1)
-            cr.restore()
-            cr.set_source_rgba(*col)
-            cr.set_line_width(1.2)
-            cr.stroke()
+        # Ambient neon-pink radial halo behind the right-side hero artwork.
+        glow = cairo.RadialGradient(width * 0.76, height * 0.44, 16.0,
+                                    width * 0.76, height * 0.44, max(width, height) * 0.48)
+        glow.add_color_stop_rgba(0.0, 1.0, 0.25, 0.75, 0.34 if is_custom else 0.22)
+        glow.add_color_stop_rgba(0.5, 0.49, 0.30, 1.0, 0.10)
+        glow.add_color_stop_rgba(1.0, 0.039, 0.024, 0.094, 0.0)
+        cr.set_source(glow)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
 
+        # Right-side hero artwork (user-local backdrop at crisp opacity, or repo mark fallback).
+        if art_pixbuf is not None:
+            try:
+                from gi.repository import Gdk as _Gdk
+                aw = art_pixbuf.get_width()
+                ah = art_pixbuf.get_height()
+                if aw > 0 and ah > 0:
+                    target_h = height * (0.96 if is_custom else 0.88)
+                    scale = target_h / ah
+                    draw_w = aw * scale
+                    dx = width - draw_w - (width * 0.02 if is_custom else -draw_w * 0.12)
+                    dy = height - target_h if is_custom else (height - target_h) * 0.45
+                    cr.save()
+                    cr.translate(dx, dy)
+                    cr.scale(scale, scale)
+                    _Gdk.cairo_set_source_pixbuf(cr, art_pixbuf, 0, 0)
+                    cr.paint_with_alpha(0.96 if is_custom else 0.48)
+                    cr.restore()
+            except Exception:
+                pass
+
+        # Left-to-right readability scrim (fades to 0 at 60% so right-side hero art stays crisp).
+        left_scrim = cairo.LinearGradient(0, 0, width * 0.62, 0)
+        left_scrim.add_color_stop_rgba(0.0, 0.039, 0.024, 0.094, 0.88)
+        left_scrim.add_color_stop_rgba(0.50, 0.039, 0.024, 0.094, 0.46)
+        left_scrim.add_color_stop_rgba(1.0, 0.039, 0.024, 0.094, 0.0)
+        cr.set_source(left_scrim)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Bottom vignette (160px) for frosted glass tiles contrast.
+        vig_h = min(180.0, height * 0.34)
+        bot = cairo.LinearGradient(0, height - vig_h, 0, height)
+        bot.add_color_stop_rgba(0.0, 0.024, 0.014, 0.058, 0.0)
+        bot.add_color_stop_rgba(1.0, 0.024, 0.014, 0.058, 0.90)
+        cr.set_source(bot)
+        cr.rectangle(0, height - vig_h, width, vig_h)
+        cr.fill()
+
+        # Subtle orbital arcs when using Pluto's built-in emblem fallback.
+        if not is_custom:
+            for ox, oy, sx, sy, a0, a1, col in (
+                (0.60, 0.52, 0.58, 0.24, 0.0, 2.0 * math.pi, (0.27, 0.90, 1.0, 0.05)),
+                (0.61, 0.53, 0.55, 0.21, 0.15, 2.1, (1.0, 0.25, 0.75, 0.07)),
+            ):
+                cr.save()
+                cr.translate(width * ox, height * oy)
+                cr.rotate(-0.28)
+                cr.scale(width * sx, height * sy)
+                cr.arc(0.0, 0.0, 1.0, a0, a1)
+                cr.restore()
+                cr.set_source_rgba(*col)
+                cr.set_line_width(1.2)
+                cr.stroke()
 
     area.set_draw_func(_draw)
     return area
 
 
+class Sidebar:
+    """Vicki-inspired 248 px left sidebar: brand, Library (S/X), Tools, hardware footer."""
+
+    def __init__(
+        self,
+        on_console_selected: Callable[[str], None] | None = None,
+        on_tool_selected: Callable[[str], None] | None = None,
+        version_label: str = "",
+    ):
+        self._on_console = on_console_selected
+        self._on_tool = on_tool_selected
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.widget.add_css_class("pluto-sidebar")
+        self.widget.set_size_request(248, -1)
+        self.widget.set_hexpand(False)
+        self.widget.set_vexpand(True)
+
+        # Brand header
+        brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        brand.add_css_class("pluto-sidebar-brand")
+        brand.set_valign(Gtk.Align.CENTER)
+        brand.append(logo(40))
+        brand_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        brand_text.set_valign(Gtk.Align.CENTER)
+        wm = Gtk.Label(label="PLUTO", xalign=0.0)
+        wm.add_css_class("pluto-sidebar-wordmark")
+        ver = Gtk.Label(label=version_label or "Linux · DXR · HDR10", xalign=0.0)
+        ver.add_css_class("pluto-sidebar-ver")
+        brand_text.append(wm)
+        brand_text.append(ver)
+        brand.append(brand_text)
+        self.widget.append(brand)
+
+        # Library section (Console profiles S / X)
+        lib_hdr = Gtk.Label(label="LIBRARY", xalign=0.0)
+        lib_hdr.add_css_class("pluto-side-heading")
+        self.widget.append(lib_hdr)
+
+        self._s_btn, self._s_badge = self._make_item(
+            "S", "Xbox Series S", "1080p · Fast & DXR ready",
+            lambda _b: self._select_console("series-s"),
+        )
+        self._x_btn, self._x_badge = self._make_item(
+            "X", "Xbox Series X", "1440p / 4K · High detail",
+            lambda _b: self._select_console("series-x"),
+        )
+        self.widget.append(self._s_btn)
+        self.widget.append(self._x_btn)
+
+        # Tools section
+        tools_hdr = Gtk.Label(label="TOOLS", xalign=0.0)
+        tools_hdr.add_css_class("pluto-side-heading")
+        self.widget.append(tools_hdr)
+
+        self._settings_btn, _ = self._make_item(
+            "⚙", "Graphics & Sync", "Upscaling, DXR, HDR & VRR",
+            lambda _b: self._select_tool("settings"),
+        )
+        self._backup_btn, _ = self._make_item(
+            "⛨", "Backup Saves", "Snapshot live save folder",
+            lambda _b: self._select_tool("backup"),
+        )
+        self._logs_btn, _ = self._make_item(
+            "≡", "Logs & Info", "Inspect session logs",
+            lambda _b: self._select_tool("logs"),
+        )
+        self.widget.append(self._settings_btn)
+        self.widget.append(self._backup_btn)
+        self.widget.append(self._logs_btn)
+
+        # Spacer
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        self.widget.append(spacer)
+
+        # Hardware footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        footer.add_css_class("pluto-sidebar-footer")
+        self._hw_gpu = Gtk.Label(label="Detecting GPU…", xalign=0.0)
+        self._hw_gpu.add_css_class("pluto-hw-gpu")
+        self._hw_gpu.set_ellipsize(Pango.EllipsizeMode.END)
+        self._hw_disp = Gtk.Label(label="", xalign=0.0)
+        self._hw_disp.add_css_class("pluto-hw-disp")
+        self._hw_disp.set_ellipsize(Pango.EllipsizeMode.END)
+        self._hw_disp.set_visible(False)
+        footer.append(self._hw_gpu)
+        footer.append(self._hw_disp)
+        self.widget.append(footer)
+
+        self.set_console("series-s")
+
+    def _make_item(
+        self,
+        glyph: str,
+        title: str,
+        sub: str,
+        callback: Callable[[Gtk.Button], None],
+    ) -> tuple[Gtk.Button, Gtk.Label]:
+        btn = Gtk.Button()
+        btn.add_css_class("pluto-side-item")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.set_valign(Gtk.Align.CENTER)
+        badge = Gtk.Label(label=glyph)
+        badge.add_css_class("pluto-side-badge")
+        badge.set_valign(Gtk.Align.CENTER)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        text.set_valign(Gtk.Align.CENTER)
+        text.set_hexpand(True)
+        t = Gtk.Label(label=title, xalign=0.0)
+        t.add_css_class("pluto-side-title")
+        s = Gtk.Label(label=sub, xalign=0.0)
+        s.add_css_class("pluto-side-sub")
+        s.set_ellipsize(Pango.EllipsizeMode.END)
+        text.append(t)
+        text.append(s)
+        row.append(badge)
+        row.append(text)
+        btn.set_child(row)
+        btn.connect("clicked", callback)
+        return btn, badge
+
+    def _select_console(self, console: str) -> None:
+        self.set_console(console)
+        if self._on_console is not None:
+            self._on_console(console)
+
+    def _select_tool(self, tool: str) -> None:
+        if self._on_tool is not None:
+            self._on_tool(tool)
+
+    def set_console(self, console: str) -> None:
+        is_x = console == "series-x"
+        for btn, badge, active in (
+            (self._s_btn, self._s_badge, not is_x),
+            (self._x_btn, self._x_badge, is_x),
+        ):
+            if active:
+                btn.add_css_class("is-selected")
+                badge.add_css_class("is-active")
+            else:
+                btn.remove_css_class("is-selected")
+                badge.remove_css_class("is-active")
+
+    def set_busy(self, busy: bool) -> None:
+        self._s_btn.set_sensitive(not busy)
+        self._x_btn.set_sensitive(not busy)
+        self._backup_btn.set_sensitive(not busy)
+
+    def set_hardware(self, gpu: str, display: str) -> None:
+        self._hw_gpu.set_label(gpu or "Graphics adapter")
+        self._hw_disp.set_label(display)
+        self._hw_disp.set_visible(bool(display))
+
+
 class Header:
-    """Top rail: the Pluto mark and wordmark, Play / Logs, and a state word."""
+    """Top navigation rail: PLAY · SETTINGS · LOGS and live status word."""
 
     def __init__(
         self,
         pixels: int = 26,
         on_tab_selected: Callable[[str], None] | None = None,
+        show_brand: bool = False,
     ):
         self.widget = Adw.HeaderBar()
         self.widget.add_css_class("flat")
@@ -489,24 +867,31 @@ class Header:
         self._state: str | None = None
         self._on_tab_selected = on_tab_selected
 
-        brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        brand.set_valign(Gtk.Align.CENTER)
-        brand.append(logo(pixels))
-        name = Gtk.Label(label="PLUTO")
-        name.add_css_class("pluto-title")
-        brand.append(name)
-        self.widget.pack_start(brand)
+        if show_brand:
+            brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            brand.set_valign(Gtk.Align.CENTER)
+            brand.append(logo(pixels))
+            name = Gtk.Label(label="PLUTO")
+            name.add_css_class("pluto-title")
+            brand.append(name)
+            self.widget.pack_start(brand)
 
-        tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        self.tab_play = Gtk.ToggleButton(label="Play")
+        tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tab_play = Gtk.ToggleButton(label="PLAY")
         self.tab_play.add_css_class("pluto-tab")
         self.tab_play.set_active(True)
-        self.tab_logs = Gtk.ToggleButton(label="Logs")
+        self.tab_settings = Gtk.ToggleButton(label="SETTINGS")
+        self.tab_settings.add_css_class("pluto-tab")
+        self.tab_settings.set_group(self.tab_play)
+        self.tab_logs = Gtk.ToggleButton(label="LOGS")
         self.tab_logs.add_css_class("pluto-tab")
         self.tab_logs.set_group(self.tab_play)
+
         self.tab_play.connect("toggled", self._on_tab_toggled, "Play")
+        self.tab_settings.connect("toggled", self._on_tab_toggled, "Settings")
         self.tab_logs.connect("toggled", self._on_tab_toggled, "Logs")
         tabs.append(self.tab_play)
+        tabs.append(self.tab_settings)
         tabs.append(self.tab_logs)
         self.widget.set_title_widget(tabs)
 
@@ -517,8 +902,6 @@ class Header:
         self.set_state("idle")
 
     def _drop_window_icon(self) -> None:
-        """The mark is already on the left; keep the user's button layout
-        but not a second copy of the icon."""
         try:
             layout = Gtk.Settings.get_default().get_property("gtk-decoration-layout") or ""
         except Exception:
@@ -532,13 +915,22 @@ class Header:
         if button.get_active() and self._on_tab_selected is not None:
             self._on_tab_selected(page_name)
 
+    def select_tab(self, page_name: str) -> None:
+        target = {
+            "Play": self.tab_play,
+            "Settings": self.tab_settings,
+            "Logs": self.tab_logs,
+        }.get(page_name)
+        if target is not None and not target.get_active():
+            target.set_active(True)
+
     def set_shader_tab_badge(self, active: bool, percent: int = 0, indeterminate: bool = False) -> None:
         if not active:
-            self.tab_play.set_label("Play")
+            self.tab_play.set_label("PLAY")
         elif indeterminate:
-            self.tab_play.set_label("Play · shaders")
+            self.tab_play.set_label("PLAY · SHADERS")
         else:
-            self.tab_play.set_label(f"Play · {percent}%")
+            self.tab_play.set_label(f"PLAY · {percent}%")
 
     def set_state(self, state: str, note: str = "") -> None:
         """``idle`` (says nothing), ``playing`` or ``blocked``."""

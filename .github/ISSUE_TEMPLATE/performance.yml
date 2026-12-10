@@ -1,0 +1,96 @@
+name: Performance report
+description: Frame rate, frame time or stutter, with the numbers
+title: "[perf] "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Performance reports are only useful with numbers and a profile. The
+        alpha is a 20–25 fps preview at 720 render / 1080 output; a report at
+        another resolution or with upscaling on is still welcome — just say so.
+
+  - type: input
+    id: numbers
+    attributes:
+      label: Frame rate and frame time
+      description: Median, and p95 or 1 % low if you have them.
+      placeholder: 24 fps median, 41 ms, low 12 fps
+    validations:
+      required: true
+
+  - type: dropdown
+    id: preset
+    attributes:
+      label: Resolution and upscaler
+      options:
+        - 720 render / 1080 output (default)
+        - 1080 render / 1080 output
+        - 1440 render / 1440 output
+        - 1440 render / 4K output
+        - Other (say below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: toggles
+    attributes:
+      label: Ray tracing or frame generation
+      options:
+        - Both off (default)
+        - Ray tracing on
+        - Frame generation on
+        - Both on
+    validations:
+      required: true
+
+  - type: input
+    id: scene
+    attributes:
+      label: Where you measured
+      description: Scene, time of day, weather, and whether the camera was moving.
+      placeholder: Downtown, night, rain, driving
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, VRAM and driver
+      placeholder: RTX 5070, 12 GB, 620.85.02
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM, distribution and kernel
+      placeholder: 9800X3D, 32 GB, CachyOS, 7.3.4
+    validations:
+      required: true
+
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      placeholder: v0.1.0-alpha
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Report bundle
+      description: Attach the archive from `./play.sh --report`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Comparison
+      description: |
+        What did the same scene read on another build, driver or card? A number
+        from the same run is worth far more than an impression.
+    validations:
+      required: false

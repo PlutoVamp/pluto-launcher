@@ -127,10 +127,12 @@ class CommandRunner:
                               capture_output=capture, text=capture, check=False,
                               timeout=timeout)
 
-    def _spawn(self, action: str, env: dict[str, str] | None = None) -> subprocess.Popen:
+    def _spawn(self, action: str, env: dict[str, str] | None = None,
+               new_session: bool = False) -> subprocess.Popen:
         cmd = self.argv(action, env=env)
         child = subprocess.Popen(cmd, cwd=self.repo, shell=False,
-                                 env={**os.environ, **(env or {})})
+                                 env={**os.environ, **(env or {})},
+                                 start_new_session=new_session)
         self.children[action] = child
         return child
 
@@ -141,10 +143,6 @@ class CommandRunner:
     def spawn_fullscreen(self, env: dict[str, str] | None = None) -> subprocess.Popen:
         """Promote the launched game window to fullscreen via scripts/fullscreen.sh."""
         return self._spawn("fullscreen", env)
-
-    def spawn_warm(self) -> subprocess.Popen:
-        """Start a GUI-owned ./play.sh --warm child without blocking the UI."""
-        return self._spawn("warm")
 
     def set_game(self, game_path: str | Path,
                  env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -180,6 +178,48 @@ class CommandRunner:
             return False
         child.send_signal(signal.SIGINT)
         return True
+
+    def stop_warm(self, wait_timeout: float = 3.0) -> bool:
+        """Cleanly stop a launcher-owned shader warm process and its process group."""
+        warm = self.children.get("warm")
+        if warm is None or warm.poll() is not None:
+            return False
+        pid = getattr(warm, "pid", None)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            if warm.poll() is not None:
+                break
+            try:
+                if pid is not None and hasattr(os, "killpg"):
+                    os.killpg(pid, sig)
+                else:
+                    warm.send_signal(sig)
+            except ProcessLookupError:
+                break
+            except OSError:
+                try:
+                    warm.send_signal(sig)
+                except OSError:
+                    pass
+            try:
+                warm.wait(timeout=wait_timeout if sig == signal.SIGINT else 1.5)
+            except subprocess.TimeoutExpired:
+                continue
+        return True
+
+    def cleanup_on_exit(self) -> None:
+        """Stop any lingering launcher-owned shader warm or helper on GUI close."""
+        fs = self.children.get("fullscreen")
+        if fs is not None and fs.poll() is None:
+            try:
+                fs.terminate()
+            except OSError:
+                pass
+        stopped_warm = self.stop_warm()
+        if stopped_warm:
+            try:
+                self.run("stop", capture=True, timeout=10)
+            except (PermissionError, ValueError, OSError, subprocess.SubprocessError):
+                pass
 
     def refresh_gate(self) -> Gate:
         self.gate = Gate.read(self.repo)

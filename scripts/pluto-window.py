@@ -17,6 +17,10 @@ Display-only X11/XWayland styling for the active game window:
     blocks on X11 ``PropertyChangeMask`` / ``StructureNotifyMask`` (0% idle CPU)
     to immediately re-assert the Pluto title if Wine overwrites it during boot,
     exiting automatically when the game window closes.
+  * ``--fps-log <log>`` (with ``--watch``) — once a second, the title also
+    carries the frame rate the runtime itself measured, from the newest
+    ``frame times: ... median X ms`` line of that log (no Vulkan layer, no
+    overlay, nothing inside the game).
 
 Never touches the game binary, game files, or its runtime environment.
 """
@@ -24,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -164,6 +170,45 @@ def wm_name_fallback(title: str) -> str:
     """Latin-1 safe variant for legacy ICCCM ``WM_NAME`` (``Xatom.STRING``)."""
     safe = title.replace("│", "|").replace("→", "->")
     return safe.encode("latin-1", "replace").decode("latin-1")
+
+
+# The runtime's once-a-second line (pluto_gpu::frame_times).
+_FRAME_TIMES = re.compile(r"frame times: \d+ frames, median ([\d.]+) ms")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_TAIL_BYTES = 64 << 10
+
+
+def fps_from_log_text(text: str) -> tuple[float, float] | None:
+    """(fps, median ms) of the newest frame-times line in ``text``, else None."""
+    found = None
+    for m in _FRAME_TIMES.finditer(_ANSI.sub("", text)):
+        found = m
+    if found is None:
+        return None
+    ms = float(found.group(1))
+    if ms <= 0:
+        return None
+    return 1000.0 / ms, ms
+
+
+def read_log_tail(path: Path, size: int = _TAIL_BYTES) -> str:
+    """The last ``size`` bytes of ``path`` as text; empty when unreadable."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            end = fh.tell()
+            fh.seek(max(0, end - size))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def title_with_fps(title: str, measured: tuple[float, float] | None) -> str:
+    """``title`` with the measured frame rate after it, or as it is."""
+    if measured is None:
+        return title
+    fps, ms = measured
+    return f"{title}  │  {fps:.1f} fps · {ms:.1f} ms"
 
 
 def is_game_window(name: str, wm_class: tuple[str, str] | list[str] | None) -> bool:
@@ -419,7 +464,14 @@ def set_window(
     display.flush()
 
 
-def watch_window(display, title: str, wait_secs: int, *, series_x: bool = False) -> int:
+def watch_window(
+    display,
+    title: str,
+    wait_secs: int,
+    *,
+    series_x: bool = False,
+    fps_log: Path | None = None,
+) -> int:
     """Wait for the real game window, style it, and guard against WM_NAME overwrites.
 
     Uses X11 PropertyChangeMask + StructureNotifyMask so idle CPU usage is 0%.
@@ -452,8 +504,27 @@ def watch_window(display, title: str, wait_secs: int, *, series_x: bool = False)
     except Exception:
         return 0
 
-    # Block on X11 events (0% CPU while idle) until the game window closes.
+    # Block on X11 events (0% CPU while idle) until the game window closes;
+    # with an fps log, wake once a second to put the newest rate in the title.
+    shown = title
+    next_fps = time.monotonic()
     while True:
+        if fps_log is not None:
+            now = time.monotonic()
+            if now >= next_fps:
+                next_fps = now + 1.0
+                wanted = title_with_fps(title, fps_from_log_text(read_log_tail(fps_log)))
+                if wanted != shown:
+                    shown = wanted
+                    try:
+                        _apply_title(win, shown, display)
+                        display.flush()
+                    except Exception:
+                        break
+            if not display.pending_events():
+                ready, _, _ = select.select([display], [], [], max(0.0, next_fps - time.monotonic()))
+                if not ready:
+                    continue
         try:
             ev = display.next_event()
         except Exception:
@@ -463,9 +534,9 @@ def watch_window(display, title: str, wait_secs: int, *, series_x: bool = False)
         if ev.type == X.PropertyNotify and getattr(ev, "window", None) == win:
             if getattr(ev, "atom", None) in watched_atoms:
                 current = _read_window_name(win, display)
-                if current != title:
+                if current != shown:
                     try:
-                        _apply_title(win, title, display)
+                        _apply_title(win, shown, display)
                         display.flush()
                     except Exception:
                         break
@@ -478,6 +549,8 @@ def main() -> int:
     ap.add_argument("--find", action="store_true", help="find the Wine/Pluto game window")
     ap.add_argument("--watch", type=int, metavar="SECS",
                     help="wait up to SECS for the game window, style it, and guard its title")
+    ap.add_argument("--fps-log", type=Path, metavar="LOG",
+                    help="with --watch: add the runtime's measured fps from LOG to the title once a second")
     ap.add_argument("--title", default="auto",
                     help="explicit window title, or 'auto' for Pluto's structured title")
     ap.add_argument("--print-title", action="store_true",
@@ -504,7 +577,7 @@ def main() -> int:
         return fail(f"no X display: {exc}")
 
     if args.watch is not None:
-        return watch_window(d, title, args.watch, series_x=series_x)
+        return watch_window(d, title, args.watch, series_x=series_x, fps_log=args.fps_log)
 
     win = None
     if args.id:

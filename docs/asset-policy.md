@@ -1,6 +1,12 @@
 # Asset policy (rule #1)
 
-**Original title material is never stored in this repository.** Everything is
+**Original title material must never enter anything that goes public** — the
+public tree, release bundles, the site or public posts. Public-facing write-ups
+describe behaviour in words, with our own offsets under our own names, and never
+title bytes, decompiled title code or SDK text.
+
+**Original title material is never stored in this repository**'s public-facing
+files. Everything is
 built on the user's machine from files the user supplies, and you must own a
 legitimate copy of any title you derive from. The same applies to other titles
 used for testing and to any other proprietary material. Derived source (see
@@ -12,8 +18,7 @@ judgment the hook cannot make.
 
 ## What is original title material
 
-Not allowed in any form (files, string literals, fixtures, snapshots, docs,
-prompts, commits, logs or replies):
+Not allowed in anything that ships public (the public tree, release bundles, the site, public posts):
 
 - original assets: models, textures, shaders, audio, video, text, archives;
 - the executable or any part of it: data sections, strings, tables, resources,
@@ -77,8 +82,10 @@ outside this exception and remains banned.
 
 Outside the repository, configured in `pluto.toml`: `title_dir` (the user's
 dump), `test_titles`, and `cache_dir`. Generated lifts, caches and saves made
-from the user's copy stay there and are never shared; only source we keep under
-Allowed above enters the repository.
+from the user's copy stay there as working data; findings from them may be
+recorded in lab-local files (owner decision 2026-12-08 above), and only
+source we keep under Allowed above enters the repository's public-facing
+files.
 
 **Local shader dumps (owner decision, 2026-12-06).** The title's own shaders may
 be extracted from the user's copy, or captured at run time when the static pass

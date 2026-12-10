@@ -124,8 +124,25 @@ if (( warm )); then
         echo "play.sh: making the pipelines the game starts with (a few minutes; ./play.sh --warm all does every one)"
     fi
     # Not exec: the lock stays with this script, not the Wine server, which
-    # can outlive the warm and would block the next start.
-    st=0; PLUTO_WARM=1 nice -n 10 "$ROOT/run.sh" "$game" "${warm_args[@]}" "$@" 9>&- || st=$?
+    # can outlive the warm and would block the next start. Trap signals so
+    # closing the launcher or pressing Ctrl-C stops pluto.exe warm immediately.
+    warm_job=""
+    # shellcheck disable=SC2329 # invoked by trap below
+    on_warm_close() {
+        set +e
+        trap - HUP INT TERM
+        [[ -n "$warm_job" ]] && kill -INT "$warm_job" 2>/dev/null || true
+        sleep 1
+        [[ -n "$warm_job" ]] && kill -TERM "$warm_job" 2>/dev/null || true
+        stop_game 2>/dev/null || true
+        [[ -n "$warm_job" ]] && wait "$warm_job" 2>/dev/null || true
+        exit 130
+    }
+    trap on_warm_close HUP INT TERM
+    PLUTO_WARM=1 nice -n 10 "$ROOT/run.sh" "$game" "${warm_args[@]}" "$@" 9>&- &
+    warm_job=$!
+    st=0; wait "$warm_job" || st=$?
+    trap - HUP INT TERM
     exit "$st"
 fi
 
@@ -319,27 +336,14 @@ preload_shaders() {
     esac
 }
 
-preload_split=0
-# What the after-game pass makes: "used" is the delta (the pipelines this
-# session drew with that are not made yet, about a minute), "all" the rest of
-# the catalogue. The delta is the default because it never delays Play and
-# runs only after the game has exited; PLUTO_PRELOAD_AFTER=0 turns it off,
-# PLUTO_PRELOAD_SPLIT=1 keeps the old after-game "everything" pass.
-preload_after_mode=used
+# Shaders are only pre-compiled when explicitly requested before launch
+# (PLUTO_PRELOAD=1 or PLUTO_PRELOAD=all, or ./play.sh --warm). Closing the
+# game never starts a background shader pass afterwards.
 if [[ "${PLUTO_PRELOAD:-0}" == all ]]; then
     preload_shaders all
 elif [[ "${PLUTO_PRELOAD:-0}" == 1 ]]; then
     preload_when="before the game (the ones it starts with)"
     preload_shaders used
-    if [[ "${PLUTO_PRELOAD_SPLIT:-0}" == 1 ]]; then
-        preload_split=1
-        preload_after_mode=all
-        preload_when="before the game (the ones it starts with; the rest after it)"
-    elif [[ "${PLUTO_PRELOAD_AFTER:-1}" != 0 ]]; then
-        preload_split=1
-    fi
-elif [[ "${PLUTO_PRELOAD_AFTER:-1}" != 0 ]]; then
-    preload_split=1
 fi
 
 # Memory: the game wants a large share of RAM. Too little free and it slows
@@ -633,29 +637,4 @@ if [[ -n "$game_xids" ]]; then
 fi
 fi
 
-# The rest of the shaders, now that the game has ended (preload_shaders):
-# once its processes are gone, so the warm gets the driver cache file the
-# game reads (slot 1), not a second one no run reads.
-# Never in a bench: the next arm needs the card and the driver cache, and a
-# 4-minute warm between arms would corrupt the round.
-if (( preload_split )) && [[ -z "${BENCH_SECS:-}" ]]; then
-    n=0
-    while game_running && (( n < 30 )); do sleep 1; n=$(( n + 1 )); done
-    if game_running; then
-        echo "play.sh: the game is still closing; the shaders wait for next time"
-    else
-        echo
-        if [[ "$preload_after_mode" == all ]]; then
-            echo "play.sh: making the rest of the shaders while you're away (Ctrl-C stops; it goes on next time)"
-            preload_after=1 preload_when="after the game" preload_next="All shaders ready" \
-                preload_skip="stop, it goes on next time" preload_stopped="stopped; they go on next time"
-            preload_shaders all
-        else
-            echo "play.sh: making the shaders you played with that are not made yet (a few minutes; Ctrl-C stops; it goes on next time)"
-            preload_after=1 preload_when="after the game" preload_next="Shaders ready for next time" \
-                preload_skip="stop, it goes on next time" preload_stopped="stopped; they go on next time"
-            preload_shaders used
-        fi
-    fi
-fi
 exit "$status"
