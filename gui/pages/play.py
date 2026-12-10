@@ -457,15 +457,6 @@ class PlayPage(Gtk.Box):
             self.gsync_toggle,
         ))
 
-        self.hud_switch = Gtk.Switch()
-        self.hud_switch.set_valign(Gtk.Align.CENTER)
-        self.hud_switch.connect("notify::active", self._on_pref_changed)
-        hud_sub = (
-            "Shows live frame rate via MangoHud (Right Shift + F12 toggles). Leave off if troubleshooting crashes."
-            if self._has_mangohud else
-            "Needs MangoHud. Install the mangohud package to enable."
-        )
-        disp_body.append(self._setting_row("Frame-rate counter", hud_sub, self.hud_switch))
         root.append(disp_card)
 
         # 5. TOOLS & UPDATES card
@@ -585,7 +576,7 @@ class PlayPage(Gtk.Box):
         return self.selected_display() == "borderless"
 
     def _hud_on(self) -> bool:
-        return self._has_mangohud and self.hud_switch.get_active()
+        return False  # the MangoHud overlay was removed (startup device removals)
 
     # ------------------------------------------------------------------
     # Sidebar & external actions
@@ -689,9 +680,6 @@ class PlayPage(Gtk.Box):
         self.saved_note.set_label(note)
         self.saved_note.set_visible(bool(note))
 
-        self.hud_switch.set_sensitive(self._has_mangohud and enabled)
-        if not self._has_mangohud:
-            self.hud_switch.set_active(False)
 
         # Update hero badge, summary line, and quick-status tiles
         res_id = self.selected_res()
@@ -828,7 +816,7 @@ class PlayPage(Gtk.Box):
 
         view = compute_launch_state(
             gate=gate, game=game, series_x=self.series_x(), play_pid=play_pid,
-            warm_pid=warm_pid, fullscreen=self.fullscreen(), hud=self._hud_on(),
+            warm_pid=warm_pid, fullscreen=self.fullscreen(), hud=False,
             shader_load=self.shader_status)
         self._update_game(game)
         self._update_controls_and_tiles(view.options_enabled)
@@ -920,8 +908,6 @@ class PlayPage(Gtk.Box):
             self.high_textures_toggle.set_active(bool(prefs.get("high_textures", False)))
             self.hdr_toggle.set_active(bool(prefs.get("hdr", False)))
             self.gsync_toggle.set_active(bool(prefs.get("gsync", False)))
-            if self._has_mangohud:
-                self.hud_switch.set_active(bool(prefs.get("hud", False)))
             fg_mode = str(prefs.get("framegen_mode", "off"))
             if fg_mode in fg_ids:
                 self.fg_dropdown.set_selected(fg_ids.index(fg_mode))
@@ -943,7 +929,6 @@ class PlayPage(Gtk.Box):
             "hdr": self.hdr_toggle.get_active(),
             "gsync": self.gsync_toggle.get_active(),
             "display_mode": self.selected_display(),
-            "hud": self._hud_on(),
         }
         try:
             save_gui_prefs(prefs)
@@ -1151,7 +1136,7 @@ class PlayPage(Gtk.Box):
         fg_on, fg_mult = self.selected_framegen()
         env = build_launch_env(
             series_x=self.series_x(),
-            hud=self._hud_on(),
+            hud=False,
             res=self.selected_res(),
             upscaler=self.selected_upscaler(),
             quality=self.selected_quality(),

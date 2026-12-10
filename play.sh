@@ -9,7 +9,6 @@
 #                                  --warm all makes every one (the long pass)
 #                                  created, so new places don't stutter
 #                                  (after a session; goes on where it stopped)
-#   ./play.sh --hud [<exe> ...]    the game with a small performance overlay
 #                                  (PLUTO_HUD=1 in the config: always)
 #   ./play.sh --doctor             read-only runtime and cache health check
 #   ./play.sh --report             a shareable file: this PC, the settings, the last
@@ -67,7 +66,7 @@ fi
 
 # The window first: a bare ./play.sh opens the launcher, which starts the game
 # itself with PLUTO_GUI set (so this hook is not taken twice). Not with options
-# (--warm, --hud, --stop, --doctor), not inside a bench (BENCH_SECS is set, and a
+# (--warm, --stop, --doctor), not inside a bench (BENCH_SECS is set, and a
 # window would take the focus the key script needs), and not without a display.
 if [[ $# -eq 0 && -z "${PLUTO_GUI:-}" && -z "${BENCH_SECS:-}" ]] \
     && [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
@@ -80,23 +79,7 @@ if [[ "${1:-}" == --warm ]]; then
     warm=1; shift
     if [[ "${1:-}" == all ]]; then warm_all=1; shift; fi
 fi
-if [[ "${1:-}" == --hud ]]; then PLUTO_HUD=1; shift; fi
 
-# A small overlay in the upper left corner: MangoHud, a Vulkan layer the
-# frames pass through on their way out of vkd3d-proton. Frame rate and frame
-# time, CPU and GPU load, card memory and RAM. Off unless ./play.sh --hud or
-# PLUTO_HUD=1, and a benchmark run turns it off (it costs a little CPU, which
-# would be in the numbers and it correlates with startup device removals, so
-# bench.sh refuses it in scored arms). Right Shift+F12 hides and shows it;
-# PLUTO_HUD_CONFIG replaces its settings (MangoHud's MANGOHUD_CONFIG).
-if [[ "${PLUTO_HUD:-0}" == 1 ]] && (( ! warm )); then
-    if command -v mangohud >/dev/null; then
-        export MANGOHUD=1
-        export MANGOHUD_CONFIG="${PLUTO_HUD_CONFIG:-hud_compact,position=top-left,font_size=32,background_alpha=0.4,fps,frametime,cpu_stats,gpu_stats,vram,ram,frame_timing=0,toggle_hud=Shift_R+F12}"
-    else
-        echo "play.sh: the overlay needs MangoHud: sudo pacman -S mangohud" >&2
-    fi
-fi
 
 game="${1:-${GAME:-}}"
 [[ $# -gt 0 ]] && shift
