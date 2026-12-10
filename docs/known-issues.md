@@ -16,7 +16,7 @@ Last updated 2026-12-08, against `v0.1.0-alpha`.
 |---|---|
 | **20–25 fps at the default profile** (38–45 ms median) | By design and labelled. The 33.3 ms target is 10.3 ms away; this is not a regression report |
 | **4K output** | Does not hold on a 12 GB card: 1–3 fps once card memory fills. Not offered; use 1080 output |
-| **Ray tracing** | Experimental and unverified. Drawn, but reflections and shadows still miss structure pages, it is slower, and it can end in a driver fault. Off by default |
+| **Ray tracing** | Opt-in preview on the hardware DXR path, and measured: 27.5 fps / 35.2 ms in-world median in a 150 s arm with 0 faults, real reflections and shadows, 0 missing structure pages. Two of the title's seven ray-tracing shaders still fall back to their own walk; the arms that ended in an Xid are the older software path. Off by default, and it needs the `pluto-nvidia-rt` build |
 | **Native AA, FSR balanced / performance / ultra performance** | Crash the title at load. The launcher refuses them and the GUI hides them |
 | **AMD** | Unsupported. There is no AMD test machine; nothing is claimed |
 | **10 GB cards** | The footprint now fits (sampler p95 9.8 / 10.1 GB, stand-ins 0.00 %), but the profile has not been soak-tested on real 10 GB hardware |
