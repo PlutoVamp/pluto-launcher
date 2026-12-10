@@ -1,6 +1,6 @@
 diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
---- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:12:39.818911999 -0800
-+++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:12:39.819912009 -0800
+--- a/crates/pluto-gpu/src/host.rs	2026-12-10 12:31:17.860960373 -0800
++++ b/crates/pluto-gpu/src/host.rs	2026-12-10 12:31:17.861543386 -0800
 @@ -10647,6 +10647,8 @@
      ahead: Vec<(HostList, u64)>,
      hwnd: HWND,
@@ -35,8 +35,8 @@ diff -ruN a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
                  tearing,
                  presents_tearing: tearing,
 diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
---- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:12:39.820553927 -0800
-+++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:12:39.820890481 -0800
+--- a/crates/pluto-gpu/src/lib.rs	2026-12-10 12:31:17.862012251 -0800
++++ b/crates/pluto-gpu/src/lib.rs	2026-12-10 12:31:17.862366064 -0800
 @@ -84,6 +84,7 @@
  #[cfg(windows)]
  mod picked;
@@ -47,8 +47,8 @@ diff -ruN a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
  mod popwatch;
 diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 --- a/crates/pluto-gpu/src/osd.rs	1969-12-31 16:00:00.000000000 -0800
-+++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:12:39.817955199 -0800
-@@ -0,0 +1,352 @@
++++ b/crates/pluto-gpu/src/osd.rs	2026-12-10 12:31:17.863551006 -0800
+@@ -0,0 +1,365 @@
 +//! The frame-rate display on the picture (`PLUTO_OSD=1`; off by default):
 +//! the rate frames are shown at, and, when frame generation is on, the rate
 +//! the title renders at beside the multiplier. Seven rows of five dots a
@@ -246,6 +246,8 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +pub(crate) struct Osd {
 +    since: Instant,
 +    frames: u32,
++    /// The frames frame generation had shown at the last answer.
++    shown: u64,
 +    lines: Vec<String>,
 +    changed: bool,
 +    buffers: Option<Buffers>,
@@ -257,6 +259,7 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +        Osd {
 +            since: Instant::now(),
 +            frames: 0,
++            shown: 0,
 +            lines: Vec::new(),
 +            changed: false,
 +            buffers: None,
@@ -275,13 +278,23 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +        if elapsed < EVERY {
 +            return;
 +        }
-+        // The presents this runtime makes are the title's rendered frames;
-+        // frame generation shows more than that, so the shown rate is the
-+        // rendered one times what it generates.
++        // The presents this runtime makes are the title's rendered frames.
++        // With frame generation the shown rate is the frames it reports it
++        // showed, counted over this interval, not the base rate times the
++        // multiplier: a pacer that falls short shows fewer than that.
 +        let base = f64::from(self.frames) / elapsed.as_secs_f64();
-+        let mult = crate::streamline::frame_gen_shown();
++        let (mult, shown_all) = crate::streamline::frame_gen_shown();
++        let shown = if mult > 1 && shown_all > self.shown {
++            let counted = (shown_all - self.shown) as f64 / elapsed.as_secs_f64();
++            // The interval may begin before frame generation does: a count
++            // under half the base rate is that, not a slower display.
++            if counted >= base * 0.5 { counted } else { base * f64::from(mult) }
++        } else {
++            base * f64::from(mult)
++        };
++        self.shown = shown_all;
 +        self.lines.clear();
-+        self.lines.push(format!("{:.1} FPS", base * f64::from(mult)));
++        self.lines.push(format!("{shown:.1} FPS"));
 +        if mult > 1 {
 +            self.lines.push(format!("{base:.1} BASE  FG {mult}X"));
 +        }
@@ -402,23 +415,25 @@ diff -ruN a/crates/pluto-gpu/src/osd.rs b/crates/pluto-gpu/src/osd.rs
 +    }
 +}
 diff -ruN a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
---- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:12:39.821375646 -0800
-+++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:12:39.821848952 -0800
-@@ -2161,6 +2161,19 @@
+--- a/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:31:17.862781639 -0800
++++ b/crates/pluto-gpu/src/streamline.rs	2026-12-10 12:31:17.863218313 -0800
+@@ -2161,6 +2161,21 @@
      made.ok_or_else(windows::core::Error::empty)
  }
  
-+/// How many frames each rendered frame is shown as now: the multiplier the
-+/// display can print (`PLUTO_OSD`), 1 when frame generation is not running.
-+pub(crate) fn frame_gen_shown() -> u32 {
-+    let Some(plan) = PLAN.get() else { return 1 };
++/// How many frames each rendered frame is shown as now, and the frames frame
++/// generation has shown so far (cumulative), for the display (`PLUTO_OSD`):
++/// (1, 0) when it is not running.
++pub(crate) fn frame_gen_shown() -> (u32, u64) {
++    let Some(plan) = PLAN.get() else { return (1, 0) };
 +    if !plan.framegen || !FG_READY.load(Relaxed) || !SWAP_CHAIN_PROXIED.load(Relaxed) {
-+        return 1;
++        return (1, 0);
 +    }
-+    match FG_FRAMES_ASKED.load(Relaxed) {
++    let multiplier = match FG_FRAMES_ASKED.load(Relaxed) {
 +        0 => 1,
 +        asked => asked + 1,
-+    }
++    };
++    (multiplier, FG_SHOWN_ALL.load(Relaxed))
 +}
 +
  /// For the frame-rate line.
