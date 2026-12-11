@@ -1539,6 +1539,7 @@ class PlayPage(Gtk.Box):
             overlay=self.panel_toggle.get_active(),
             sharpness=self.sharpness_dropdown.get_selected() * 0.2,
             card_mb=self._card_mb,
+            ram_mb=self._ram_mb if self._ram_mb is not None else read_ram_mb(),
             monitor=(self.monitor_names[self.monitor_dropdown.get_selected()]
                      if self.monitor_dropdown.get_selected() else None),
             high_textures=self.high_textures_toggle.get_active(),

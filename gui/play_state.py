@@ -692,7 +692,8 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
                      overlay: bool = False,
                      sharpness: float | None = None,
                      monitor: str | None = None,
-                     card_mb: int | None = None) -> dict[str, str]:
+                     card_mb: int | None = None,
+                     ram_mb: int | None = None) -> dict[str, str]:
     """Build the exact per-launch environment for CommandRunner.spawn_play().
 
     Always passes PLUTO_GUI=1 and PLUTO_NO_NOTIFY=1 (in-app shader loader
@@ -777,9 +778,17 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         env["PLUTO_DEPTH_TWINS"] = "lazy"
         # The card reading the title's own memory where it lies instead of a
         # copy of it (three interleaved pairs: -7.2, -4.3, -4.8 ms;
-        # 72 windows / 344 MB placed). The cap bounds the memory it locks.
+        # 72 windows / 344 MB placed). The cap bounds the title pages it holds
+        # GPU-visible, so it follows the card and the PC's RAM rather than the
+        # 12 GB reference box: 8 GB only where both are large, half the card
+        # below 12 GB, and never more than a quarter of RAM.
+        inplace_cap = 8192 if (card_mb or 0) >= 11000 else 4096
+        if card_mb and card_mb < 11000:
+            inplace_cap = max(1024, card_mb // 2)
+        if ram_mb:
+            inplace_cap = min(inplace_cap, max(1024, ram_mb // 4))
         env["PLUTO_INPLACE"] = "1"
-        env["PLUTO_INPLACE_MB"] = "8192"
+        env["PLUTO_INPLACE_MB"] = str(inplace_cap)
         env["PLUTO_STAGING_POOL"] = "1"
         env["PLUTO_PC_TEXTURE_POOL"] = "1"
         env["PLUTO_IN_PC_BUDGET_MB"] = "1024"

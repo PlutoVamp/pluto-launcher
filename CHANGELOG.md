@@ -6,6 +6,21 @@ on our own reference machine — RTX 5070 12 GB, 32 GB RAM, CachyOS, driver
 the entry says otherwise. A dropped experiment stays in the list: knowing what
 did not help is part of the result.
 
+## 0.3.1-alpha — 2026-12-11
+
+Supersedes 0.3.0-alpha.
+
+- **The in-place memory cap follows the PC, not a fixed 8 GB.** 0.3.0 turned
+  memory-in-place on everywhere but held 8 GB whatever the card; on an 8 GB
+  card or a 16 GB PC that is more pages than the machine should hand the GPU.
+  The cap is now sized from the card and the RAM: 8 GB on the 12 GB reference,
+  4 GB on an 8 GB card, 3 GB on a 6 GB card, and never more than a quarter of
+  system RAM. Same switch, same measured win where it was measured.
+- **The release notes now carry the 1440p profile**: Series X draws at native
+  2560×1440, and the 1440-output arms are stated with their own numbers
+  instead of only the 720p Series S band. Everything else is the 0.3.0
+  section below.
+
 ## 0.3.0-alpha — 2026-12-11
 
 ### Launcher — one settings surface, one profile per console
@@ -35,6 +50,39 @@ did not help is part of the result.
 - **Monitor picker, DLSS sharpness, and a cache cleaner that says what it
   frees.** The build list shows only player builds, the lab variants are gone,
   and the Backup-saves control is removed.
+- **An upgrade keeps its warm shaders.** `glcache-adopt` copies the compiled-
+  pipeline files an older Pluto install (or a second launcher) left in
+  NVIDIA's default cache into the folder this run reads: only files named
+  `pluto*`, never overwriting, and a no-op when the cache is already warm, so
+  the four-minute warm is not paid again after an update.
+- **The cache cleaner shows the whole bill.** Three tiers (safe, builds, kept)
+  with the consequence written on each row, `--dry-run` first, and the
+  driver's own pipeline cache is reported too — 23 GB on the reference box,
+  the largest and previously invisible piece.
+- **Fixed in the window:** a first-run profile read could blank the window
+  (the console name was passed as a file path); the console echo no longer
+  overwrites a chosen resolution; Auto no longer skips the whole Series X
+  memory profile; native 1440 no longer reserves 1,024 MB more than the arm
+  that measured it; the measured 2,800 MB slab is actually applied; the
+  panel's remembered choices fill only what the launcher did not set, so they
+  cannot override the profile; and the legacy software ray tracer is gone —
+  one Ray Tracing switch, labelled for the hardware path. Resolution presets
+  read "output" and "drawn at" in words.
+
+### Series X — native 1440, not just Series S
+- **The Series X tile draws at 2560×1440** with DLSS, optional hardware DXR,
+  2×/3× frame generation, HDR10 and High Textures; Series S stays 720–1080.
+  The 1440p memory values are the measured ones: a 2,800 MB texture slab,
+  512 MB of card windows and a 4,200 MB stream budget.
+- **1440 output + DXR + 3× FG + HDR10 fits a 12 GB card**: one 150 s arm
+  peaked at 8,888 / 12,227 MB (72 %, 3.34 GB free), locked an exact 3.0000×
+  and showed ~50 fps, 0 faults. The 1440 output + DLSS + 2× FG arm held a
+  48.45 ms real median (~20.6 fps base, ~41 shown) at 9,823 MB peak, 0 faults.
+  These arms draw at 1080 and upscale to 1440; the Series X tile's native
+  2560×1440 draw uses the same memory sizing and is the profile the owner runs.
+- **The frame-time numbers in this file that say 38–45 ms are the 720p Series
+  S profile.** A 1440p draw costs more; that is why the Series S/X split
+  exists and why the launcher now keeps a separate profile for each.
 
 ### Measured — the first lever that wins
 - **Memory in place** (`PLUTO_INPLACE=1`, 8 GB cap): the card reads the
