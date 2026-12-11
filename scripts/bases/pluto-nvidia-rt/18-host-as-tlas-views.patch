@@ -1,0 +1,317 @@
+diff --git a/crates/pluto-gpu/src/descriptor/host.rs b/crates/pluto-gpu/src/descriptor/host.rs
+index 06227b3..67ef856 100644
+--- a/crates/pluto-gpu/src/descriptor/host.rs
++++ b/crates/pluto-gpu/src/descriptor/host.rs
+@@ -239,6 +239,12 @@ pub(crate) struct HostHeap {
+     /// another's view made stale stays, which says only "may"): a write of
+     /// any other view needs nothing of `placed` ([`spans_quick`]).
+     spanned: Slots,
++    /// Permanent dynamic-slot base for host RTAS views (`pluto_shader::emit::RT_SLOTS`),
++    /// allocated lazily on first hardware ray-query draw.
++    rtas_base: std::sync::OnceLock<Option<u32>>,
++    /// Cached host TLAS GPU virtual addresses currently written into the `RT_SLOTS`
++    /// RTAS descriptor slots so views are recreated only when a TLAS address changes.
++    rtas_cache: Mutex<[u64; pluto_shader::emit::RT_SLOTS as usize]>,
+ }
+ 
+ /// Since the last frame line: writes that left `placed` alone
+@@ -2747,6 +2753,8 @@ impl HostHeap {
+                 spans
+             },
+             spanned: Slots::new((count + extra) as usize),
++            rtas_base: std::sync::OnceLock::new(),
++            rtas_cache: Mutex::new([0u64; pluto_shader::emit::RT_SLOTS as usize]),
+         };
+         // A slot never written is undefined: shaders reading one (a slot
+         // the title wrote in a way we do not know, or a table entry no
+@@ -4781,6 +4789,47 @@ impl HostHeap {
+         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+     }
+ 
++    /// Writes D3D12 ray-tracing acceleration-structure SRVs for up to `RT_SLOTS`
++    /// live host TLAS structures into a lazily-reserved permanent block of dynamic
++    /// view-heap slots, recreating each descriptor only when its GPU VA changes.
++    /// Returns the base heap index of the reserved block.
++    pub(crate) fn write_rtas_slots(
++        &self,
++        device: &ID3D12Device,
++        tops: &[(u64, u64, ID3D12Resource)],
++    ) -> Option<u32> {
++        if self.sampler {
++            return None;
++        }
++        let slots = pluto_shader::emit::RT_SLOTS;
++        let base = (*self.rtas_base.get_or_init(|| self.dynamic(slots)))?;
++        let mut cache = self.rtas_cache.lock().unwrap_or_else(|e| e.into_inner());
++        for (k, &(_, gpu, ref res)) in tops.iter().take(slots as usize).enumerate() {
++            if cache[k] == gpu {
++                continue;
++            }
++            let slot = base + k as u32;
++            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                Format: DXGI_FORMAT_UNKNOWN,
++                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
++                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: gpu },
++                },
++            };
++            // SAFETY: valid device, null resource as required for RTAS SRVs, live slot handle.
++            unsafe {
++                device.CreateShaderResourceView(None, Some(&desc), self.at(slot));
++            }
++            self.put(slot);
++            if let Some(kept) = self.kept.get(slot as usize) {
++                *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
++            }
++            cache[k] = gpu;
++        }
++        Some(base)
++    }
++
+     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+         D3D12_CPU_DESCRIPTOR_HANDLE {
+             ptr: self.cpu + index as usize * self.step as usize,
+diff --git a/crates/pluto-gpu/src/draw.rs b/crates/pluto-gpu/src/draw.rs
+index e933d95..20b16f2 100644
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -1865,7 +1865,7 @@ impl State {
+     }
+ 
+     /// A user-data dword the host computes for a translated shader
+-    /// (`pluto_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
++    /// (`pluto_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`, `USER_RT_VIEWS`).
+     fn host_word(
+         &self,
+         compute: bool,
+@@ -1873,11 +1873,15 @@ impl State {
+         slot: u8,
+         dword: u32,
+         memory: Option<&crate::memory::Ready>,
++        rtas_base: Option<u32>,
+     ) -> u32 {
+-        use pluto_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
++        use pluto_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_VIEWS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+         if kind == USER_MEMORY_BASE {
+             return memory.map_or(0, |m| m.base);
+         }
++        if kind == USER_RT_VIEWS {
++            return rtas_base.unwrap_or(u32::MAX);
++        }
+         // All of every group, unless the dispatch says otherwise.
+         if kind == pluto_shader::emit::USER_DISPATCH_THREADS_X {
+             return 0;
+@@ -2224,6 +2228,11 @@ impl State {
+             } else {
+                 None
+             };
++            let rtas = if t.host.root_srvs.contains(&pluto_shader::emit::SLOT_RT_TABLE) {
++                self.heap_rtas(list)
++            } else {
++                None
++            };
+             if let Some((param, dwords)) = stage.user_data {
+                 // (A root signature holds 64 dwords.)
+                 let mut room = [0u32; 64];
+@@ -2238,7 +2247,7 @@ impl State {
+                 for u in &t.host.user_data {
+                     if let RootType::Other(kind) = u.root {
+                         values[u.index as usize] =
+-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
++                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), rtas.map(|(_, b)| b));
+                         continue;
+                     }
+                     let fresh = made
+@@ -2315,6 +2324,19 @@ impl State {
+                         }
+                         continue;
+                     }
++                    if srv && slot == pluto_shader::emit::SLOT_RT_TABLE {
++                        if let Some((gpu, _)) = rtas {
++                            // SAFETY: an open list; the scratch table lives with `list`.
++                            unsafe {
++                                if compute {
++                                    l.SetComputeRootShaderResourceView(param, gpu);
++                                } else {
++                                    l.SetGraphicsRootShaderResourceView(param, gpu);
++                                }
++                            }
++                        }
++                        continue;
++                    }
+                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                     else {
+@@ -2347,6 +2369,7 @@ impl State {
+                             slot,
+                             0,
+                             None,
++                            None,
+                         ));
+                     }
+                     // SAFETY: an open list; the address is in live memory.
+@@ -2670,6 +2693,20 @@ impl State {
+         Some(gpu)
+     }
+ 
++    /// Publishes the live host TLAS structures into the bound view heap's reserved
++    /// RTAS descriptor slots and returns `(table_gpu, base_heap_slot)` for
++    /// `SLOT_RT_TABLE` / `USER_RT_VIEWS`.
++    fn heap_rtas(&self, list: &HostList) -> Option<(u64, u32)> {
++        let heap = self
++            .heaps
++            .iter()
++            .filter(|&&h| h != 0)
++            .map(|&h| crate::descriptor::heap(h as This))
++            .find(|h| !h.samplers())?;
++        let host_heap = heap.host()?;
++        crate::host_as::rtas_table(list, host_heap)
++    }
++
+     /// The GPU address of the bound view heap's stride/kind table without
+     /// running the bindless heap buffer/texture sweep (for shaders that only
+     /// inspect descriptors already mirrored via their descriptor tables).
+@@ -4420,7 +4457,7 @@ impl State {
+             let _ = write!(text, " | {}:", stage.shader.hash);
+             for u in &t.host.user_data {
+                 let v = match u.root {
+-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
++                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None, None),
+                     _ => self.user_value(compute, u.slot, u.root, u.dword),
+                 };
+                 let _ = write!(text, " u{}={v:#x}", u.index);
+diff --git a/crates/pluto-gpu/src/host_as.rs b/crates/pluto-gpu/src/host_as.rs
+index 82a4b61..7b2d59b 100644
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -324,6 +324,57 @@ impl Outcome {
+     }
+ }
+ 
++/// Snapshot of up to `RT_SLOTS` currently live host top-level acceleration structures
++/// `(title_dest, host_gpu, resource)` for binding into the shader-visible RTAS table.
++pub(crate) fn top_levels() -> Vec<(u64, u64, ID3D12Resource)> {
++    let limit = pluto_shader::emit::RT_SLOTS as usize;
++    let pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++    pool.map
++        .iter()
++        .filter(|(_, b)| b.top && b.own)
++        .take(limit)
++        .map(|(&dest, b)| (dest, b.gpu, b.resource.clone()))
++        .collect()
++}
++
++/// Packs `(title_dest, slot)` lookup rows (`RT_SLOTS` × `RT_ROW_BYTES`) for `SLOT_RT_TABLE`:
++/// each 16-byte row holds `[title_lo, title_hi, heap_slot, valid]`.
++fn pack_rtas_table(entries: &[(u64, u32)]) -> [u8; (pluto_shader::emit::RT_SLOTS * pluto_shader::emit::RT_ROW_BYTES) as usize] {
++    let slots = pluto_shader::emit::RT_SLOTS as usize;
++    let row_bytes = pluto_shader::emit::RT_ROW_BYTES as usize;
++    let mut table = [0u8; (pluto_shader::emit::RT_SLOTS * pluto_shader::emit::RT_ROW_BYTES) as usize];
++    for (k, &(title, slot)) in entries.iter().take(slots).enumerate() {
++        let off = k * row_bytes;
++        table[off..off + 4].copy_from_slice(&(title as u32).to_le_bytes());
++        table[off + 4..off + 8].copy_from_slice(&((title >> 32) as u32).to_le_bytes());
++        table[off + 8..off + 12].copy_from_slice(&slot.to_le_bytes());
++        table[off + 12..off + 16].copy_from_slice(&1u32.to_le_bytes());
++    }
++    table
++}
++
++/// Publishes the current live host TLAS structures into `heap`'s reserved RTAS slots,
++/// keeps each TLAS resource alive on `list`, writes the lookup table into `list`'s
++/// upload scratch, and returns `(table_gpu, base_slot)`.
++pub(crate) fn rtas_table(
++    list: &HostList,
++    heap: &crate::descriptor::host::HostHeap,
++) -> Option<(u64, u32)> {
++    let host = host()?;
++    let tops = top_levels();
++    let base = heap.write_rtas_slots(&host.device, &tops)?;
++    let mut rows = Vec::with_capacity(tops.len());
++    for (k, (title, _, resource)) in tops.into_iter().enumerate() {
++        list.keep(&resource);
++        rows.push((title, base + k as u32));
++    }
++    let bytes = pack_rtas_table(&rows);
++    let (gpu, data) = list.scratch(bytes.len() as u64)?;
++    // SAFETY: `bytes.len()` bytes of upload scratch held by `list`.
++    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
++    Some((gpu, base))
++}
++
+ /// The live size of the host-structure pool, for the gate's line.
+ pub fn pool_bytes() -> u64 {
+     pool().lock().unwrap_or_else(|e| e.into_inner()).bytes
+@@ -1860,4 +1911,20 @@ mod tests {
+         assert!(!f.is_idle(24), "must wait for max fence (25)");
+         assert!(f.is_idle(25));
+     }
++
++    #[test]
++    fn pack_rtas_table_writes_title_addresses_and_slot_indices() {
++        let table = pack_rtas_table(&[(0x1_2345_6789u64, 500), (0x2_0000_0040u64, 501)]);
++        assert_eq!(table.len(), 256);
++        assert_eq!(u32::from_le_bytes(table[0..4].try_into().unwrap()), 0x2345_6789);
++        assert_eq!(u32::from_le_bytes(table[4..8].try_into().unwrap()), 0x1);
++        assert_eq!(u32::from_le_bytes(table[8..12].try_into().unwrap()), 500);
++        assert_eq!(u32::from_le_bytes(table[12..16].try_into().unwrap()), 1);
++        assert_eq!(u32::from_le_bytes(table[16..20].try_into().unwrap()), 0x0000_0040);
++        assert_eq!(u32::from_le_bytes(table[20..24].try_into().unwrap()), 0x2);
++        assert_eq!(u32::from_le_bytes(table[24..28].try_into().unwrap()), 501);
++        assert_eq!(u32::from_le_bytes(table[28..32].try_into().unwrap()), 1);
++        // Empty row 2 stays zeroed (valid == 0).
++        assert_eq!(&table[32..48], &[0u8; 16]);
++    }
+ }
+diff --git a/crates/pluto-gpu/src/pipeline/host.rs b/crates/pluto-gpu/src/pipeline/host.rs
+index 18487ad..55de60a 100644
+--- a/crates/pluto-gpu/src/pipeline/host.rs
++++ b/crates/pluto-gpu/src/pipeline/host.rs
+@@ -578,6 +578,7 @@ impl HostPipeline {
+                         slot == pluto_shader::emit::SLOT_STRIDES
+                             || slot == pluto_shader::emit::SLOT_TABLE_STRIDES
+                             || slot == pluto_shader::emit::SLOT_MEMORY
++                            || slot == pluto_shader::emit::SLOT_RT_TABLE
+                     };
+                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                         // A one-view table: the view's size bounds the
+diff --git a/crates/pluto-shader/src/emit/mod.rs b/crates/pluto-shader/src/emit/mod.rs
+index 76bd40f..21cd0fa 100644
+--- a/crates/pluto-shader/src/emit/mod.rs
++++ b/crates/pluto-shader/src/emit/mod.rs
+@@ -123,8 +123,10 @@ pub use sampler::StaticSampler;
+ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
++    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, RT_ROW_BYTES, RT_SLOTS, SAMPLER_SPACE, SLOT_FAULTS,
++    SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
++    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_VIEWS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
++    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+ };
+ 
+diff --git a/crates/pluto-shader/src/emit/shader.rs b/crates/pluto-shader/src/emit/shader.rs
+index 25b342c..3498c1b 100644
+--- a/crates/pluto-shader/src/emit/shader.rs
++++ b/crates/pluto-shader/src/emit/shader.rs
+@@ -99,6 +99,17 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
+ /// the group's width. Asked for by the structure builder's programs
+ /// ([`crate::spill::is_spilled`]).
+ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
++/// The host's raw buffer of title-TLAS -> view-heap-slot rows for inline ray queries
++/// (`t251` in [`ROOT_CBV_SPACE`]): [`RT_SLOTS`] rows of [`RT_ROW_BYTES`] bytes each
++/// (`[title_lo, title_hi, heap_slot, valid]`).
++pub const SLOT_RT_TABLE: u8 = 251;
++/// Maximum host top-level acceleration structures exposed in [`SLOT_RT_TABLE`].
++pub const RT_SLOTS: u32 = 16;
++/// Bytes per row in [`SLOT_RT_TABLE`].
++pub const RT_ROW_BYTES: u32 = 16;
++/// User-data dword carrying the base view-heap index of the [`RT_SLOTS`] RTAS views
++/// (`u32::MAX` when no host TLAS is bound).
++pub const USER_RT_VIEWS: u32 = 0x107;
+ 
+ /// DXR ray flags (`RAY_FLAG_*`) for inline ray queries (`Shader::ray_query`,
+ /// `Shader::trace_ray_inline`).

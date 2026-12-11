@@ -1,11 +1,11 @@
 diff --git a/crates/pluto-gpu/src/host_as.rs b/b/crates/pluto-gpu/src/host_as.rs
 new file mode 100644
-index 0000000..77938a1
+index 0000000..552a4bc
 --- /dev/null
 +++ b/crates/pluto-gpu/src/host_as.rs
-@@ -0,0 +1,1457 @@
+@@ -0,0 +1,1471 @@
 +//! Host acceleration structures built from the title's geometry (`PLUTO_RT_HOST_AS=3`,
-+//! off by default; S1b stage).
++//! off by default).
 +//!
 +//! The title's structure builder is watched at its exports by
 +//! `pluto_hle::modules::host_as` (patch 11): with `=3` the same call that is logged
@@ -130,6 +130,15 @@ index 0000000..77938a1
 +fn no_xform() -> bool {
 +    static NO: OnceLock<bool> = OnceLock::new();
 +    *NO.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_NO_XFORM").is_some_and(|v| v == "1"))
++}
++
++/// `PLUTO_RT_HOST_AS_NO_REUSE=1`: a diagnostic: never reuse an existing structure,
++/// even when its buffer is large enough — every build writes a fresh buffer. It tells
++/// a cross-submission reuse hazard (same destination rebuilt into the same VA across
++/// submissions) from a per-build fault.
++fn no_reuse() -> bool {
++    static NO: OnceLock<bool> = OnceLock::new();
++    *NO.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_NO_REUSE").is_some_and(|v| v == "1"))
 +}
 +
 +/// `PLUTO_RT_HOST_AS_ONCE=1`: a diagnostic: the first wrapped call builds one BLAS from
@@ -665,9 +674,13 @@ index 0000000..77938a1
 +        };
 +        let need = info.ScratchDataSizeInBytes * room();
 +        // The resource: an update's, the one already at the address when it is large
-+        // enough, else a new one — and the pool's cap decides.
-+        if let Some((resource, gpu, size, _)) =
-+            existing.filter(|(_, _, size, top)| *top == plan.top && *size >= full)
++        // enough, else a new one — and the pool's cap decides. With
++        // PLUTO_RT_HOST_AS_NO_REUSE=1 the existing structure is never reused, so
++        // every build writes a fresh buffer and no destination is rebuilt across
++        // submissions into the same VA.
++        if !no_reuse()
++            && let Some((resource, gpu, size, _)) =
++                existing.filter(|(_, _, size, top)| *top == plan.top && *size >= full)
 +        {
 +            plan.resource = Some(resource);
 +            plan.gpu = gpu;
@@ -852,7 +865,7 @@ index 0000000..77938a1
 +    if n < 20 {
 +        tracing::info!(
 +            "host structures build {n}: bottom {}, top {}, copies {}, refused {} ({}), {} us, pool {} MB \
-+             (parts {}{}{}{}{}{}{})",
++             (parts {}{}{}{}{}{}{}{})",
 +            out.bottom,
 +            out.top,
 +            out.copies,
@@ -871,6 +884,7 @@ index 0000000..77938a1
 +            if one_geom() { " one-geom" } else { "" },
 +            if many() != 0 { " many" } else { "" },
 +            if cpu_copy() { " cpu-copy" } else { "" },
++            if no_reuse() { " no-reuse" } else { "" },
 +        );
 +    }
 +    out
@@ -1470,7 +1484,7 @@ index 9b68e07..0fdbc51 100644
  #[cfg(windows)]
  mod host;
 +/// Host acceleration structures built from the title's geometry
-+/// (`PLUTO_RT_HOST_AS=3`, S1b).
++/// (`PLUTO_RT_HOST_AS=3`).
 +#[cfg(windows)]
 +pub mod host_as;
  #[cfg(windows)]

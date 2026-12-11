@@ -1,0 +1,280 @@
+--- a/crates/pluto-shader/src/emit/sites.rs
++++ b/crates/pluto-shader/src/emit/sites.rs
+@@ -475,8 +475,8 @@
+ 
+     #[test]
+     fn table_and_slots_are_consistent() {
+-        assert_eq!(PROGRAMS, 10);
+-        assert_eq!(sites_listed(), 42);
++        assert_eq!(PROGRAMS, 13);
++        assert_eq!(sites_listed(), 46);
+         for e in TABLE {
+             assert!(listed(e.hash));
+         }
+@@ -534,4 +534,67 @@
+         assert_eq!(leak.sites[0].bottom, Some(0x1060));
+         assert_eq!(leak.sites[0].flags, ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE);
+     }
++
++    #[test]
++    fn extra_vbuffer_and_shadow_sites_are_consistent() {
++        let vbuffer = TABLE.iter().find(|e| e.hash == 0x41d9_4341_5588_0e8a).expect("ray-binning V-buffer");
++        assert_eq!(vbuffer.sites.len(), 2);
++        assert_eq!(vbuffer.sites[0].pair, Some(1));
++        assert_eq!(vbuffer.sites[1].pair, Some(0));
++        assert!(vbuffer.sites[1].loads.is_empty());
++        assert_eq!(vbuffer.sites[0].entry, 0xb30);
++        assert_eq!(vbuffer.sites[0].exit, 0x1d10);
++        assert_eq!(vbuffer.sites[0].test, 0xd9c);
++        assert_eq!(vbuffer.sites[0].ray, [31, 35, 36, 44, 45, 47, 53]);
++        assert_eq!(vbuffer.sites[0].view, 0x600);
++        assert_eq!(vbuffer.sites[0].roots, &[0x81c]);
++        assert_eq!(vbuffer.sites[1].entry, 0x22f0);
++        assert_eq!(vbuffer.sites[1].exit, 0x33c8);
++        assert_eq!(vbuffer.sites[1].test, 0x255c);
++        assert_eq!(vbuffer.sites[1].ray, [31, 34, 35, 43, 44, 45, 52]);
++        assert_eq!(vbuffer.sites[1].roots, &[0xa68]);
++        for (k, site) in vbuffer.sites.iter().enumerate() {
++            assert!(site.opaque_query());
++            assert_eq!(site.flags, FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES);
++            assert_eq!(site.mask, mask_s(40));
++            assert_eq!(site.bottom, None);
++            assert_eq!(site.committed_field_count(), EXTENDED_FIELD_REGS);
++            assert_eq!(site.query_spares(), EXTENDED_QUERY_SPARES);
++            assert_eq!(site.outputs[0], (40, Meaning::Hit));
++            assert_eq!(site.outputs[1], (if k == 0 { 43 } else { 42 }, Meaning::Instance));
++            assert_eq!(site.outputs[2], (31, Meaning::CommittedTOrEntry));
++            assert_eq!(site.outputs[3], (39, Meaning::HitKind));
++            assert_eq!(site.outputs[4], (32, Meaning::BaryI));
++            assert_eq!(site.outputs[5], (33, Meaning::BaryJ));
++        }
++        assert_eq!(vbuffer.sites[0].outputs[6], (42, Meaning::Zero));
++        assert_eq!(vbuffer.sites[1].outputs[6], (41, Meaning::Zero));
++        assert_eq!(vbuffer.sites[0].loads.len(), 32);
++        assert_eq!(vbuffer.sites[0].body.as_ref().expect("alpha body").loads.len(), 12);
++        assert_eq!(vbuffer.sites[1].body.as_ref().expect("alpha body").loads.len(), 9);
++        assert_eq!(view_slot(42), Some(0));
++        assert_eq!(view_slot(43), Some(0));
++
++        let temporal = TABLE.iter().find(|e| e.hash == 0xafee_a48b_bb99_13ad).expect("temporal upsample");
++        assert_eq!(temporal.sites.len(), 1);
++        let site = &temporal.sites[0];
++        assert_eq!((site.entry, site.exit, site.test, site.bottom), (0x978, 0x15b8, 0x9e4, Some(0x1118)));
++        assert_eq!(site.ray, [36, 24, 30, 32, 41, 63, 44]);
++        assert_eq!((site.view, site.roots), (0x830, &[0x870][..]));
++        assert_eq!(site.flags, CULL_NON_OPAQUE);
++        assert_eq!(site.mask, 0x10);
++        assert_eq!(site.outputs, &[(33, Meaning::Hit), (35, Meaning::Zero), (36, Meaning::CommittedTOrEntry)]);
++
++        let checkerboard = TABLE.iter().find(|e| e.hash == 0x559d_9f01_84e1_5fe3).expect("checkerboard shadows");
++        assert_eq!(checkerboard.sites.len(), 1);
++        let site = &checkerboard.sites[0];
++        assert_eq!((site.entry, site.exit, site.test, site.bottom), (0x14a8, 0x20b8, 0x1500, Some(0x1c28)));
++        assert_eq!(site.ray, [15, 11, 14, 13, 28, 20, 59]);
++        assert_eq!((site.view, site.roots), (0x13d8, &[0x143c][..]));
++        assert_eq!(site.flags, CULL_NON_OPAQUE | CULL_BACK_FACING_TRIANGLES);
++        assert_eq!(site.mask, 0xc0);
++        assert_eq!(site.outputs, &[(17, Meaning::Hit), (24, Meaning::Zero), (15, Meaning::CommittedTOrEntry)]);
++        assert_eq!(view_slot(44), Some(0));
++        assert_eq!(view_slot(45), Some(0));
++    }
+ }
+--- a/crates/pluto-shader/src/emit/sites/table.rs
++++ b/crates/pluto-shader/src/emit/sites/table.rs
+@@ -2099,4 +2099,196 @@
+             },
+         ],
+     },
++    // CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed (wave32, 64-bit node tests).
++    // The first two walks are the no-far form of 6d7f's V-buffer queries. Their candidate
++    // bodies contain readfirstlane operations in the alpha test, so like 6d7f Sites 0..5
++    // they are deliberately bodyless FORCE_OPAQUE queries with the body range retained for
++    // verification. The third walk is not listed: it keeps both the committed back-face t
++    // and an independent nearest front-face t live after X, but a Site has only one
++    // CommittedTOrEntry output.
++    Entry {
++        hash: 0x41d9_4341_5588_0e8a,
++        sites: &[
++            // View at table +0x80 (s[12:15], loaded at 0x600); root at 0x81c. Entered at
++            // 0xb30 and left to 0x1d10. Instance mask in s40 (0xc5 or 0xd5, selected in
++            // the prologue). The cull multiplier at 0x1050 is 1: cull back faces; t min 0.
++            // Committed instance v43, triangle v40, t v31, kind v39 and barycentrics
++            // v32/v33; v42 is the iteration-cap flag. Candidate t v56, kind v66,
++            // instance v34 and triangle v24; decision v69 is all ones to commit.
++            Site {
++                entry: 0xb30,
++                exit: 0x1d10,
++                test: 0xd9c,
++                bottom: None,
++                ray: [31, 35, 36, 44, 45, 47, 53],
++                view: 0x600,
++                roots: &[0x81c],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(40),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (40, Meaning::Hit),
++                    (43, Meaning::Instance),
++                    (31, Meaning::CommittedTOrEntry),
++                    (39, Meaning::HitKind),
++                    (32, Meaning::BaryI),
++                    (33, Meaning::BaryJ),
++                    (42, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x1dc8, Field::Contribution),
++                    (0x1df8, Field::Base),
++                    (0x1e28, Field::Geometry),
++                    (0x1e74, Field::Base),
++                    (0x1ea4, Field::Geometry),
++                    (0x1ef0, Field::Base),
++                    (0x1f34, Field::TriangleOrder),
++                    (0x1f3c, Field::Base),
++                    (0x2000, Field::TriangleVertex(0)),
++                    (0x2008, Field::TriangleVertex(3)),
++                    (0x2018, Field::TriangleVertex(6)),
++                    (0x2224, Field::ObjectToWorld(0)),
++                    (0x2238, Field::ObjectToWorld(4)),
++                    (0x2244, Field::ObjectToWorld(8)),
++                    (0x22c8, Field::InstanceIndex),
++                    (0x3484, Field::Contribution),
++                    (0x34b4, Field::Base),
++                    (0x34e4, Field::Geometry),
++                    (0x3530, Field::Base),
++                    (0x3560, Field::Geometry),
++                    (0x35ac, Field::Base),
++                    (0x35f0, Field::TriangleOrder),
++                    (0x35f8, Field::Base),
++                    (0x36bc, Field::TriangleVertex(0)),
++                    (0x36c4, Field::TriangleVertex(3)),
++                    (0x36d4, Field::TriangleVertex(6)),
++                    (0x38e4, Field::ObjectToWorld(0)),
++                    (0x38f8, Field::ObjectToWorld(4)),
++                    (0x3904, Field::ObjectToWorld(8)),
++                    (0x3988, Field::InstanceIndex),
++                    (0x39b8, Field::Base),
++                    (0x3a00, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0x119c,
++                    j: 0x1b9c,
++                    decision: 69,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(56, Meaning::T), (66, Meaning::HitKind), (34, Meaning::Instance), (24, Meaning::Hit)],
++                    loads: &[
++                        (0x119c, Field::Contribution),
++                        (0x11c8, Field::Base),
++                        (0x11f8, Field::Geometry),
++                        (0x1294, Field::InstanceId),
++                        (0x131c, Field::Base),
++                        (0x1364, Field::Primitive),
++                        (0x13e4, Field::InstanceId),
++                        (0x1480, Field::InstanceId),
++                        (0x14d0, Field::Base),
++                        (0x1500, Field::Geometry),
++                        (0x155c, Field::Base),
++                        (0x15a8, Field::Primitive),
++                    ],
++                }),
++                pair: Some(1),
++            },
++            // The same view and mask; root at 0xa68. Entered at 0x22f0 and left to
++            // 0x33c8. Committed instance v42, triangle v40, t v31, kind v39 and
++            // barycentrics v32/v33; v41 is the iteration-cap flag. Candidate t v54,
++            // kind v64, instance v29 and triangle v24; decision v69 commits when all ones.
++            Site {
++                entry: 0x22f0,
++                exit: 0x33c8,
++                test: 0x255c,
++                bottom: None,
++                ray: [31, 34, 35, 43, 44, 45, 52],
++                view: 0x600,
++                roots: &[0xa68],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(40),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (40, Meaning::Hit),
++                    (42, Meaning::Instance),
++                    (31, Meaning::CommittedTOrEntry),
++                    (39, Meaning::HitKind),
++                    (32, Meaning::BaryI),
++                    (33, Meaning::BaryJ),
++                    (41, Meaning::Zero),
++                ],
++                // The first site lists the loads after both walks.
++                loads: &[],
++                body: Some(Body {
++                    c: 0x295c,
++                    j: 0x3254,
++                    decision: 69,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(54, Meaning::T), (64, Meaning::HitKind), (29, Meaning::Instance), (24, Meaning::Hit)],
++                    loads: &[
++                        (0x295c, Field::Contribution),
++                        (0x2988, Field::Base),
++                        (0x29b8, Field::Geometry),
++                        (0x2a8c, Field::Base),
++                        (0x2ad4, Field::Primitive),
++                        (0x3104, Field::Base),
++                        (0x314c, Field::Primitive),
++                        (0x31cc, Field::InstanceId),
++                        (0x3234, Field::InstanceId),
++                    ],
++                }),
++                pair: Some(0),
++            },
++        ],
++    },
++    // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled (wave32, top/bottom
++    // node-test pair), Site 0 only. A closest-hit contact ray: a commit keeps the
++    // triangle in v33 and shortens t max v36, and the walk continues. The other two
++    // walks contain material/alpha evaluation and are intentionally not listed.
++    Entry {
++        hash: 0xafee_a48b_bb99_13ad,
++        sites: &[
++            Site {
++                entry: 0x978,
++                exit: 0x15b8,
++                test: 0x9e4,
++                bottom: Some(0x1118),
++                ray: [36, 24, 30, 32, 41, 63, 44],
++                view: 0x830,
++                roots: &[0x870],
++                flags: CULL_NON_OPAQUE,
++                mask: 0x10,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(33, Meaning::Hit), (35, Meaning::Zero), (36, Meaning::CommittedTOrEntry)],
++                loads: &[],
++                body: None,
++                pair: None,
++            },
++        ],
++    },
++    // CS_TraceShadowRays_Checkerboard (wave32, top/bottom node-test pair). A closest-hit
++    // shadow ray: a commit keeps the triangle in v17 and shortens t max v15. Instance
++    // mask 0xc0 (the instance's +48 compared against 0x40000000 at 0x16f8). The cull
++    // multiplier at 0x1ba0 is 1: cull back faces; non-opaque triangles are culled and
++    // there is no material/alpha body.
++    Entry {
++        hash: 0x559d_9f01_84e1_5fe3,
++        sites: &[
++            Site {
++                entry: 0x14a8,
++                exit: 0x20b8,
++                test: 0x1500,
++                bottom: Some(0x1c28),
++                ray: [15, 11, 14, 13, 28, 20, 59],
++                view: 0x13d8,
++                roots: &[0x143c],
++                flags: CULL_NON_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: 0xc0,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(17, Meaning::Hit), (24, Meaning::Zero), (15, Meaning::CommittedTOrEntry)],
++                loads: &[],
++                body: None,
++                pair: None,
++            },
++        ],
++    },
+ ]

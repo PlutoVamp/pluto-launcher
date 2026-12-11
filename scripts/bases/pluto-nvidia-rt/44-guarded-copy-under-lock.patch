@@ -1,0 +1,42 @@
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -2565,17 +2565,34 @@
+     })
+ }
+ 
+-/// Whether a copy of `[at, at + len)` may read it directly ([`read_guarded_on`]).
+-/// False whenever the answer cannot be given at once: the guard is held by
+-/// this thread's caller, or the range is not wholly guarded.
+-pub(crate) fn read_guarded(at: usize, len: usize) -> bool {
++/// Reads `[src, src + len)` into `dst` directly when it lies wholly in blocks
++/// this process made read-only ([`read_guarded_on`]); false when it does not,
++/// or when the answer cannot be given at once (the guard is held by this
++/// thread's caller, which is why it is a try-lock).
++///
++/// The copy happens **under the guard's lock**: the check and the read must
++/// not be separated, or `open` (which takes a block out of the set and makes
++/// it writable) can land between them and the copy reads memory the title is
++/// writing.
++///
++/// # Safety
++/// `dst` is mapped writable for `len` bytes; `src` is title memory.
++pub(crate) unsafe fn copy_guarded(dst: *mut u8, src: *const u8, len: usize) -> bool {
+     if len == 0 || !read_guarded_on() {
+         return false;
+     }
+     let Ok(g) = GUARDS.try_lock() else { return false };
++    let at = src as usize;
+     let first = at / BLOCK;
+     let last = at.saturating_add(len).div_ceil(BLOCK);
+-    (first..last).all(|b| g.protected.contains(b) && !g.absent.contains(b))
++    if !(first..last).all(|b| g.protected.contains(b) && !g.absent.contains(b)) {
++        return false;
++    }
++    // SAFETY: the caller's contract, and the guard's: these blocks are
++    // read-only, so nothing writes them until `open` takes them out of the set
++    // under this same lock.
++    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
++    true
+ }
+ 
+ fn guards() -> std::sync::MutexGuard<'static, Guards> {

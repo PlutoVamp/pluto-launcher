@@ -1,0 +1,364 @@
+diff --git a/crates/pluto-shader/src/emit/bitcode/opt.rs b/crates/pluto-shader/src/emit/bitcode/opt.rs
+index 8ae9e9f..5e2fac6 100644
+--- a/crates/pluto-shader/src/emit/bitcode/opt.rs
++++ b/crates/pluto-shader/src/emit/bitcode/opt.rs
+@@ -87,6 +87,8 @@ pub(crate) struct Usage {
+     pub heap_samplers: bool,
+     /// A 64-bit atomic.
+     pub atomic64: bool,
++    /// Inline ray tracing (`allocateRayQuery` / `rayQuery_*`).
++    pub ray_query: bool,
+ }
+ 
+ /// What makes two instructions without an effect the same value.
+@@ -1103,6 +1105,8 @@ impl Module {
+                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
+                     u.atomic64 = true;
++                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
++                    u.ray_query = true;
+                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
+                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
+                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
+diff --git a/crates/pluto-shader/src/emit/shader.rs b/crates/pluto-shader/src/emit/shader.rs
+index 61c8acc..25b342c 100644
+--- a/crates/pluto-shader/src/emit/shader.rs
++++ b/crates/pluto-shader/src/emit/shader.rs
+@@ -100,6 +100,128 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
+ /// ([`crate::spill::is_spilled`]).
+ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+ 
++/// DXR ray flags (`RAY_FLAG_*`) for inline ray queries (`Shader::ray_query`,
++/// `Shader::trace_ray_inline`).
++#[allow(dead_code)]
++pub mod ray_flags {
++    pub const NONE: u32 = 0;
++    pub const FORCE_OPAQUE: u32 = 0x01;
++    pub const FORCE_NON_OPAQUE: u32 = 0x02;
++    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
++    pub const SKIP_CLOSEST_HIT_SHADER: u32 = 0x08;
++    pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
++    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
++    pub const CULL_OPAQUE: u32 = 0x40;
++    pub const CULL_NON_OPAQUE: u32 = 0x80;
++    pub const SKIP_TRIANGLES: u32 = 0x100;
++    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
++}
++
++/// DXR `CommittedStatus()` values (`COMMITTED_*`).
++#[allow(dead_code)]
++pub mod committed {
++    pub const NOTHING: u32 = 0;
++    pub const TRIANGLE_HIT: u32 = 1;
++    pub const PROCEDURAL_PRIMITIVE_HIT: u32 = 2;
++}
++
++/// DXR `CandidateType()` values (`CANDIDATE_*`).
++#[allow(dead_code)]
++pub mod candidate {
++    pub const NON_OPAQUE_TRIANGLE: u32 = 0;
++    pub const PROCEDURAL_PRIMITIVE: u32 = 1;
++}
++
++/// Scalar RayQuery state getters (`dx.op.rayQuery_StateScalar`) by DXIL opcode.
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Query {
++    CommittedStatus = 184,
++    CandidateType = 185,
++    CandidateProceduralPrimitiveNonOpaque = 190,
++    CandidateTriangleFrontFace = 191,
++    CommittedTriangleFrontFace = 192,
++    RayFlags = 195,
++    RayTMin = 198,
++    CandidateTriangleRayT = 199,
++    CommittedRayT = 200,
++    CandidateInstanceIndex = 201,
++    CandidateInstanceId = 202,
++    CandidateGeometryIndex = 203,
++    CandidatePrimitiveIndex = 204,
++    CommittedInstanceIndex = 207,
++    CommittedInstanceId = 208,
++    CommittedGeometryIndex = 209,
++    CommittedPrimitiveIndex = 210,
++    CandidateInstanceContribution = 214,
++    CommittedInstanceContribution = 215,
++}
++
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum QueryKind {
++    Bool,
++    Int,
++    Float,
++}
++
++#[allow(dead_code)]
++impl Query {
++    pub fn kind(self) -> QueryKind {
++        match self {
++            Query::CandidateProceduralPrimitiveNonOpaque
++            | Query::CandidateTriangleFrontFace
++            | Query::CommittedTriangleFrontFace => QueryKind::Bool,
++            Query::RayTMin | Query::CandidateTriangleRayT | Query::CommittedRayT => QueryKind::Float,
++            _ => QueryKind::Int,
++        }
++    }
++}
++
++/// Vector RayQuery state getters (`dx.op.rayQuery_StateVector.f32`) by DXIL opcode.
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum QueryVector {
++    CandidateTriangleBarycentrics = 193,
++    CommittedTriangleBarycentrics = 194,
++    WorldRayOrigin = 196,
++    WorldRayDirection = 197,
++    CandidateObjectRayOrigin = 205,
++    CandidateObjectRayDirection = 206,
++    CommittedObjectRayOrigin = 211,
++    CommittedObjectRayDirection = 212,
++}
++
++#[allow(dead_code)]
++impl QueryVector {
++    pub fn components(self) -> u8 {
++        match self {
++            QueryVector::CandidateTriangleBarycentrics | QueryVector::CommittedTriangleBarycentrics => 2,
++            _ => 3,
++        }
++    }
++}
++
++/// 3x4 matrix RayQuery state getters (`dx.op.rayQuery_StateMatrix.f32`) by DXIL opcode.
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum QueryMatrix {
++    CandidateObjectToWorld3x4 = 186,
++    CandidateWorldToObject3x4 = 187,
++    CommittedObjectToWorld3x4 = 188,
++    CommittedWorldToObject3x4 = 189,
++}
++
++/// DXR `RayDesc` operands for [`Shader::trace_ray_inline`].
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct RayDesc {
++    pub origin: [V; 3],
++    pub t_min: V,
++    pub direction: [V; 3],
++    pub t_max: V,
++}
++
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+@@ -112,6 +234,8 @@ pub(crate) mod flags {
+     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
+     pub const ROVS: u64 = 1 << 18;
+     pub const WAVE_OPS: u64 = 1 << 19;
++    /// Inline ray tracing (DXR Tier 1.1 `RayQuery`).
++    pub const RAY_QUERY: u64 = 1 << 25;
+     pub const BARYCENTRICS: u64 = 1 << 22;
+     pub const INT64: u64 = 1 << 20;
+     pub const ATOMIC_TYPED64: u64 = 1 << 27;
+@@ -580,6 +704,7 @@ impl Shader {
+                 (flags::RESOURCE_HEAP, used.heap_views),
+                 (flags::SAMPLER_HEAP, used.heap_samplers),
+                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
++                (flags::RAY_QUERY, used.ray_query),
+             ] {
+                 if !used {
+                     self.flags &= !flag;
+@@ -928,6 +1053,9 @@ impl Shader {
+         if self.flags & flags::BARYCENTRICS != 0 {
+             features |= 0x2_0000;
+         }
++        if self.flags & flags::RAY_QUERY != 0 {
++            features |= 0x10_0000;
++        }
+         if self.flags & flags::RESOURCE_HEAP != 0 {
+             features |= 0x200_0000;
+         }
+@@ -1019,4 +1147,181 @@ impl Shader {
+         }
+         Some(self.m.md_node(list))
+     }
++
++    /// Handle to a DXR acceleration structure (`RTAccelerationStructure`, resource kind 16)
++    /// at shader-visible view heap slot `index` (already bounded to the host's RTAS range).
++    #[allow(dead_code)]
++    pub fn structure_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
++        self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
++    }
++
++    /// Allocates a DXR 1.1 inline ray query (`dx.op.allocateRayQuery`, opcode 178) in the
++    /// entry block with static `fixed` `RAY_FLAG_*` bits.
++    #[allow(dead_code)]
++    pub fn ray_query(&mut self, fixed: u32) -> V {
++        let block = self.entry;
++        let fixed = self.m.i32(fixed);
++        self.flags |= flags::RAY_QUERY;
++        let i32t = self.t.i32;
++        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[fixed])
++    }
++
++    /// Begins inline traversal (`dx.op.rayQuery_TraceRayInline`, opcode 179).
++    #[allow(dead_code)]
++    pub fn trace_ray_inline(
++        &mut self,
++        block: usize,
++        query: V,
++        structure: V,
++        trace_flags: V,
++        mask: V,
++        ray: &RayDesc,
++    ) {
++        self.flags |= flags::RAY_QUERY;
++        let void = self.t.void;
++        let [ox, oy, oz] = ray.origin;
++        let [dx, dy, dz] = ray.direction;
++        let args = [
++            query, structure, trace_flags, mask, ox, oy, oz, ray.t_min, dx, dy, dz, ray.t_max,
++        ];
++        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
++    }
++
++    /// Steps inline traversal (`dx.op.rayQuery_Proceed.i1`, opcode 180).
++    /// Note: branch directly on the returned `i1`; do not zext/select it directly on
++    /// NVIDIA Blackwell (carry state via CFG phi edges instead).
++    #[allow(dead_code)]
++    pub fn proceed(&mut self, block: usize, query: V) -> V {
++        self.flags |= flags::RAY_QUERY;
++        let i1 = self.t.i1;
++        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[query])
++    }
++
++    /// Aborts inline traversal (`dx.op.rayQuery_Abort`, opcode 181).
++    #[allow(dead_code)]
++    pub fn abort(&mut self, block: usize, query: V) {
++        self.flags |= flags::RAY_QUERY;
++        let void = self.t.void;
++        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[query]);
++    }
++
++    /// Commits a non-opaque triangle candidate (`dx.op.rayQuery_CommitNonOpaqueTriangleHit`, 182).
++    #[allow(dead_code)]
++    pub fn commit_triangle(&mut self, block: usize, query: V) {
++        self.flags |= flags::RAY_QUERY;
++        let void = self.t.void;
++        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
++    }
++
++    /// Commits a procedural primitive candidate at `t` (`dx.op.rayQuery_CommitProceduralPrimitiveHit`, 183).
++    #[allow(dead_code)]
++    pub fn commit_procedural(&mut self, block: usize, query: V, t: V) {
++        self.flags |= flags::RAY_QUERY;
++        let void = self.t.void;
++        self.op(block, "rayQuery_CommitProceduralPrimitiveHit", Attr::NoUnwind, void, 183, &[query, t]);
++    }
++
++    /// Reads one scalar state field of `query` (`dx.op.rayQuery_StateScalar.*`).
++    #[allow(dead_code)]
++    pub fn query(&mut self, block: usize, query: V, what: Query) -> V {
++        self.flags |= flags::RAY_QUERY;
++        let (name, ty) = match what.kind() {
++            QueryKind::Bool => ("rayQuery_StateScalar.i1", self.t.i1),
++            QueryKind::Int => ("rayQuery_StateScalar.i32", self.t.i32),
++            QueryKind::Float => ("rayQuery_StateScalar.f32", self.t.f32),
++        };
++        self.op(block, name, Attr::ReadOnly, ty, what as u32, &[query])
++    }
++
++    /// Reads one component of a vector state field of `query` (`dx.op.rayQuery_StateVector.f32`).
++    #[allow(dead_code)]
++    pub fn query_vector(&mut self, block: usize, query: V, what: QueryVector, component: u8) -> V {
++        self.flags |= flags::RAY_QUERY;
++        let component = self.m.i8(component.min(what.components() - 1));
++        let f32t = self.t.f32;
++        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, what as u32, &[query, component])
++    }
++
++    /// Reads row `row` (0..3), column `col` (0..4) of a 3x4 matrix state field of `query`
++    /// (`dx.op.rayQuery_StateMatrix.f32`).
++    #[allow(dead_code)]
++    pub fn query_matrix(&mut self, block: usize, query: V, what: QueryMatrix, row: u8, col: u8) -> V {
++        self.flags |= flags::RAY_QUERY;
++        let row = self.m.i8(row.min(2));
++        let col = self.m.i8(col.min(3));
++        let f32t = self.t.f32;
++        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, what as u32, &[query, row, col])
++    }
++}
++
++#[cfg(test)]
++mod ray_query_tests {
++    use super::*;
++    use crate::dxbc::{Container, FourCC};
++    use crate::emit::bitcode::{Cast, Term};
++
++    fn sfi0_features(dxil: &[u8]) -> u64 {
++        let c = Container::parse(dxil).expect("valid DXBC container");
++        let part = c.part(FourCC::SFI0).expect("SFI0 part");
++        u64::from_le_bytes(part.data[..8].try_into().expect("8 bytes"))
++    }
++
++    #[test]
++    fn ray_query_shader_emits_tier_1_1_sfi0_and_preserves_ops() {
++        let mut s = Shader::new(false);
++        s.threads = Some([64, 1, 1]);
++        s.user_data = 1;
++        let b = s.entry;
++        let zero = s.m.i32(0);
++        let one_f = s.m.f32(1.0f32.to_bits());
++        let zero_f = s.m.f32(0);
++        let t_max = s.m.f32(100.0f32.to_bits());
++        let structure = s.structure_handle(b, zero, false);
++        let q = s.ray_query(ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
++        let ray = RayDesc {
++            origin: [zero_f, zero_f, zero_f],
++            t_min: zero_f,
++            direction: [zero_f, zero_f, one_f],
++            t_max,
++        };
++        let mask = s.m.i32(0xFF);
++        s.trace_ray_inline(b, q, structure, zero, mask, &ray);
++        let t_before = s.query(b, q, Query::CommittedRayT);
++        let more = s.proceed(b, q);
++        let (cand, done) = (s.m.new_block(), s.m.new_block());
++        s.m.terminate(b, Term::CondBr(more, cand, done));
++        s.commit_triangle(cand, q);
++        s.m.terminate(cand, Term::Br(done));
++        let status = s.query(done, q, Query::CommittedStatus);
++        let t_after = s.query(done, q, Query::CommittedRayT);
++        let bary_u = s.query_vector(done, q, QueryVector::CommittedTriangleBarycentrics, 0);
++        let m00 = s.query_matrix(done, q, QueryMatrix::CommittedObjectToWorld3x4, 0, 0);
++        // Write to a UAV so the optimizer keeps every query read live.
++        let out = s.heap_handle(done, zero, false, false, (11 | 0x1000, 0));
++        let i32t = s.t.i32;
++        let void = s.t.void;
++        let undef = s.m.undef(i32t);
++        let all = s.m.i8(15);
++        let align = s.m.i32(4);
++        let tb = s.m.cast(done, Cast::Bitcast, t_before, i32t);
++        let ta = s.m.cast(done, Cast::Bitcast, t_after, i32t);
++        let bu = s.m.cast(done, Cast::Bitcast, bary_u, i32t);
++        let _m = s.m.cast(done, Cast::Bitcast, m00, i32t);
++        s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, zero, undef, status, tb, ta, bu, all, align]);
++        s.m.terminate(done, Term::Ret);
++
++        assert_ne!(s.flags & flags::RAY_QUERY, 0);
++        let dxil = s.finish();
++        assert_ne!(sfi0_features(&dxil) & 0x10_0000, 0, "SFI0 must declare Raytracing Tier 1.1 (bit 20)");
++    }
++
++    #[test]
++    fn shader_without_ray_query_clears_tier_1_1_flag() {
++        let mut s = Shader::new(false);
++        s.threads = Some([1, 1, 1]);
++        let b = s.entry;
++        s.m.terminate(b, Term::Ret);
++        let dxil = s.finish();
++        assert_eq!(sfi0_features(&dxil) & 0x10_0000, 0);
++    }
+ }

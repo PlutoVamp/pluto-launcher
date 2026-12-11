@@ -102,7 +102,12 @@ pluto_apply_presets() {
     preset_console=series-s
     case "$res" in
         720-1080|1080) ;;
-        1080-1440) preset_console=series-x; _preset_default PLUTO_RENDER_1080P 1 ;;
+        1080-1440)
+            preset_console=series-x
+            _preset_default PLUTO_RENDER_1080P 1
+            # The same slab the launcher sends (gui/play_state.py), so a
+            # `PLUTO_RES=1080-1440 ./play.sh` launch is bounded too.
+            _preset_default PLUTO_TEXTURE_BUDGET_MB 2800 ;;
         1440|4k)
             preset_console=series-x
             [[ "$res" == 1440 ]] && _preset_default PLUTO_NATIVE_1440P 1
@@ -117,8 +122,23 @@ pluto_apply_presets() {
                 _preset_default PLUTO_VRAM_BUDGET_MB 9200
                 _preset_default PLUTO_CARD_ROOM_FOR_TARGETS_MB 2560
                 _preset_default PLUTO_CARD_WINDOWS_MB 0
-                _preset_default PLUTO_WINDOWS_BAR_MB 1024
+                # 512 at 1440p is what we measured (and what the launcher
+                # sends); 4K keeps the 1,024 of the crisp-4K floor.
+                if [[ "$res" == 4k ]]; then
+                    _preset_default PLUTO_WINDOWS_BAR_MB 1024
+                else
+                    _preset_default PLUTO_WINDOWS_BAR_MB 512
+                fi
                 _preset_default PLUTO_CARD_BUFFERS_MB 1024
+            fi
+            # The launcher's texture slab (2,800 at 1440p, leaving
+            # 2.7 GB of the card; 4K keeps the 2,200 the cliff was measured
+            # with). Without it a non-GUI 1440p launch had no ceiling on the
+            # host copies at all, and the tile set grew until the PC swapped.
+            if [[ "$res" == 4k ]]; then
+                _preset_default PLUTO_TEXTURE_BUDGET_MB 2200
+            else
+                _preset_default PLUTO_TEXTURE_BUDGET_MB 2800
             fi ;;
     esac
 

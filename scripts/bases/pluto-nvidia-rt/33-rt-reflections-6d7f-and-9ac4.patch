@@ -1,0 +1,1209 @@
+diff --git a/crates/pluto-shader/src/emit/sites.rs b/crates/pluto-shader/src/emit/sites.rs
+--- a/crates/pluto-shader/src/emit/sites.rs
++++ b/crates/pluto-shader/src/emit/sites.rs
+@@ -49,6 +49,14 @@
+ const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+ const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+ const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
++const CULL_NON_OPAQUE: u32 = 0x80;
++
++/// High bit of [`Site::mask`]: the low byte is an SGPR holding the mask instead of an
++/// immediate. The V-buffer shaders choose between 0xc5 and 0xd5 before their walks.
++pub(crate) const MASK_SGPR: u32 = 0x8000_0000;
++const fn mask_s(reg: u8) -> u32 {
++    MASK_SGPR | reg as u32
++}
+ 
+ /// What a register holds: after X, of the committed hit; at a candidate body's first
+ /// instruction, of the candidate.
+@@ -84,10 +92,21 @@
+     InstanceIndex,
+     Geometry,
+     Primitive,
++    /// One element of the committed instance's object-to-world matrix, in row-major order.
++    ObjectToWorld(u8),
++    /// One element of the three synthetic object-space vertices (three elements a vertex).
++    TriangleVertex(u8),
++    /// The identity vertex order consumed by the V-buffer's position decoder.
++    TriangleOrder,
+ }
+ 
+-/// Field registers per query ([`Field::slot`]).
++/// Candidate field registers per query (the first five [`Field::slot`] values).
+ pub(crate) const FIELD_REGS: u8 = 5;
++/// Committed field registers of a query with matrix and synthetic-vertex loads.
++pub(crate) const EXTENDED_FIELD_REGS: u8 = 26;
++/// Spare VGPRs of a bodyless extended query: its basic register, 5 scalar fields,
++/// 12 matrix elements and 9 vertex elements.
++pub(crate) const EXTENDED_QUERY_SPARES: u8 = COMMITTED_FIELDS + EXTENDED_FIELD_REGS;
+ 
+ impl Field {
+     pub(crate) fn slot(self) -> Option<u8> {
+@@ -97,7 +116,18 @@
+             Field::InstanceIndex => Some(2),
+             Field::Geometry => Some(3),
+             Field::Primitive => Some(4),
+-            Field::Base => None,
++            Field::ObjectToWorld(k) => Some(5 + k),
++            Field::TriangleVertex(k) => Some(17 + k),
++            Field::Base | Field::TriangleOrder => None,
++        }
++    }
++
++    /// A small immediate replacing a load which needs no query register.
++    pub(crate) fn constant(self) -> Option<u8> {
++        match self {
++            Field::Base => Some(0),
++            Field::TriangleOrder => Some(0x09),
++            _ => None,
+         }
+     }
+ 
+@@ -179,9 +209,39 @@
+         if let Tmin::Reg { reg, .. } = self.tmin {
+             regs.push(Reg::V(reg));
+         }
++        if self.mask & MASK_SGPR != 0 {
++            regs.push(Reg::S(self.mask as u8));
++        }
+         dedup(regs)
+     }
+ 
++    /// Whether the substitution emits one query and no candidate loop. A FORCE_OPAQUE
++    /// site keeps its body range for live-out and memory verification, but never emits it.
++    pub(crate) fn opaque_query(&self) -> bool {
++        self.body.is_none() || self.flags & FORCE_OPAQUE != 0
++    }
++
++    /// Whether this site needs committed matrix and synthetic-vertex values in addition
++    /// to the five scalar fields shared by every candidate-body implementation.
++    pub(crate) fn extended_fields(&self) -> bool {
++        let loads = self.loads.iter().any(|&(_, f)| matches!(f, Field::ObjectToWorld(_) | Field::TriangleVertex(_)));
++        // A pair's second site has no loads of its own: the first lists the loads after
++        // both. Its committed-only outputs carry the same requirement.
++        let outputs = self.opaque_query()
++            && self.outputs.iter().any(|&(_, m)| matches!(m, Meaning::Instance | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ));
++        loads || outputs
++    }
++
++    pub(crate) fn committed_field_count(&self) -> u8 {
++        if self.extended_fields() { EXTENDED_FIELD_REGS } else { FIELD_REGS }
++    }
++
++    /// VGPRs reserved for a bodyless query. Candidate sites use [`SPARES`] instead;
++    /// the second site of a bodyless pair reuses the first site's committed fields.
++    fn query_spares(&self) -> u8 {
++        if self.opaque_query() && self.extended_fields() { EXTENDED_QUERY_SPARES } else { 0 }
++    }
++
+     fn entry_outputs(&self) -> Vec<Reg> {
+         self.outputs.iter().filter(|o| o.1.reads_entry()).map(|o| Reg::V(o.0)).collect()
+     }
+@@ -345,7 +405,8 @@
+     }
+ 
+     pub(crate) fn committed_fields(self) -> Vec<Reg> {
+-        (0..FIELD_REGS).map(|k| Reg::V(self.fields + k)).collect()
++        let count = site(self.site).map_or(FIELD_REGS, |s| s.committed_field_count());
++        (0..count).map(|k| Reg::V(self.fields + k)).collect()
+     }
+ 
+     fn spares(self) -> Vec<Reg> {
+@@ -365,6 +426,10 @@
+         let committed: Vec<Reg> = outputs.iter().copied().chain(self.committed_fields()).collect();
+         let reads_and = |w: &[Reg]| -> Vec<Reg> { self.operand_reads(lanes).into_iter().chain(w.iter().copied()).collect() };
+         let (reads, writes) = match self.kind {
++            Kind::Query if site.extended_fields() => {
++                let values: Vec<Reg> = outputs.into_iter().chain(self.committed_fields()).collect();
++                (reads_and(&values), values)
++            }
+             Kind::Query => (self.operand_reads(lanes).into_iter().chain(outputs.clone()).collect(), outputs),
+             Kind::Init => (Vec::new(), spares),
+             Kind::Trace | Kind::Commit => (self.operand_reads(lanes), Vec::new()),
+@@ -410,8 +475,8 @@
+ 
+     #[test]
+     fn table_and_slots_are_consistent() {
+-        assert_eq!(PROGRAMS, 7);
+-        assert!(sites_listed() >= 31);
++        assert_eq!(PROGRAMS, 10);
++        assert_eq!(sites_listed(), 42);
+         for e in TABLE {
+             assert!(listed(e.hash));
+         }
+@@ -431,4 +496,42 @@
+         assert_eq!(back.fields, 106);
+         assert_eq!(m.name(), Some("v_nop"));
+     }
++
++    #[test]
++    fn reflection_sites_and_extended_fields_are_consistent() {
++        let screen = TABLE.iter().find(|e| e.hash == 0x9ac4_b1d1_24bf_5473).expect("screen probes");
++        assert_eq!(screen.sites.len(), 3);
++        assert!(screen.sites.iter().all(|s| s.body.is_some()));
++        assert_eq!(view_slot(31), Some(0));
++        assert_eq!(view_slot(32), Some(1));
++        assert_eq!(view_slot(33), Some(1));
++
++        let vbuffer = TABLE.iter().find(|e| e.hash == 0x6d7f_e774_5ab9_c6d8).expect("V-buffer");
++        assert_eq!(vbuffer.sites.len(), 7);
++        assert!(vbuffer.sites[..6].iter().all(|s| {
++            s.body.is_some() && s.opaque_query() && s.flags == (FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES) && s.mask == mask_s(12)
++        }));
++        assert!(vbuffer.sites[6].body.is_some());
++        assert_eq!(vbuffer.sites[1].pair, Some(4));
++        assert_eq!(vbuffer.sites[4].pair, Some(1));
++        assert_eq!(vbuffer.sites[3].pair, Some(5));
++        assert_eq!(vbuffer.sites[5].pair, Some(3));
++        assert_eq!(vbuffer.sites[0].committed_field_count(), EXTENDED_FIELD_REGS);
++        assert_eq!(vbuffer.sites[0].query_spares(), EXTENDED_QUERY_SPARES);
++        assert_eq!(Field::ObjectToWorld(0).slot(), Some(5));
++        assert_eq!(Field::ObjectToWorld(11).slot(), Some(16));
++        assert_eq!(Field::TriangleVertex(0).slot(), Some(17));
++        assert_eq!(Field::TriangleVertex(8).slot(), Some(25));
++        assert_eq!(Field::TriangleOrder.constant(), Some(0x09));
++        let q = Synthetic { kind: Kind::Query, site: 34, spare: 82, fields: 88 };
++        assert_eq!(q.committed_fields().len(), usize::from(EXTENDED_FIELD_REGS));
++        assert_eq!(q.committed_fields().last(), Some(&Reg::V(113)));
++
++        let leak = TABLE.iter().find(|e| e.hash == 0xe8c9_6235_8d86_2e3f).expect("leak plug");
++        assert_eq!(leak.sites.len(), 1);
++        assert_eq!(leak.sites[0].entry, 0x908);
++        assert_eq!(leak.sites[0].exit, 0x1500);
++        assert_eq!(leak.sites[0].bottom, Some(0x1060));
++        assert_eq!(leak.sites[0].flags, ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE);
++    }
+ }
+diff --git a/crates/pluto-shader/src/emit/sites/plan.rs b/crates/pluto-shader/src/emit/sites/plan.rs
+--- a/crates/pluto-shader/src/emit/sites/plan.rs
++++ b/crates/pluto-shader/src/emit/sites/plan.rs
+@@ -124,12 +124,17 @@
+             None => None,
+         };
+         let vcc = match &range {
+-            Some(r) => vcc_keeper(p, &w, r).map_err(at)?,
+-            None => None,
++            Some(r) if !site.opaque_query() => vcc_keeper(p, &w, r).map_err(at)?,
++            _ => None,
+         };
+         walks.push(w);
+         ranges.push(range.clone());
+-        if site.body.is_some() && spare + u16::from(SPARES) > 256 {
++        let reserved = if site.opaque_query() {
++            if site.pair.is_some_and(|m| m < k) { 0 } else { u16::from(site.query_spares()) }
++        } else {
++            u16::from(SPARES)
++        };
++        if spare + reserved > 256 {
+             return Err("no spare VGPR for the queries".into());
+         }
+         let fields = match site.pair {
+@@ -147,7 +152,7 @@
+             body: range,
+             vcc,
+         });
+-        spare += u16::from(SPARES);
++        spare += reserved;
+     }
+     // Two sites must not share blocks.
+     for a in 0..walks.len() {
+@@ -167,7 +172,7 @@
+             x: block_at(p, site.exit).unwrap_or(0),
+             site,
+             body: body.clone(),
+-            vcc_kept: planned.vcc.is_some(),
++            vcc_kept: planned.vcc.is_some() || site.opaque_query(),
+         })
+         .collect();
+     // EXEC at X as the query leaves it.
+@@ -292,17 +297,19 @@
+     memory_check(entry, p, lanes, walks, ranges).map_err(|why| format!("structure memory: {why}"))
+ }
+ 
+-/// The meanings a site may give: a site without a body only the hit, zero and the
+-/// committed t, and no field loads (its query gives no more); a body's candidate registers
+-/// no committed t, and exactly one candidate node pointer to the triangle. Each register
+-/// has one meaning: no output twice, no candidate register twice, none both (an output
+-/// takes its value at E where the query misses, and the edge into the body writes the
+-/// candidate registers), and the decision register is no output (the body writes it). It
+-/// may be a candidate register: the body computes the decision from its candidates, and J
+-/// reads the value the body leaves at J ([`commit_check`]), whatever the register held at C.
++/// The meanings a site may give: a bodyless query gives committed fields as well as
++/// the hit, zero and committed t only where it reserves extended query registers; a body's
++/// candidate registers no committed t, and exactly one candidate node pointer to the
++/// triangle. Each register has one meaning: no output twice, no candidate register twice,
++/// none both (an output takes its value at E where the query misses, and the edge into the
++/// body writes the candidate registers), and the decision register is no output (the body
++/// writes it). It may be a candidate register: the body computes the decision from its
++/// candidates, and J reads the value the body leaves at J ([`commit_check`]), whatever the
++/// register held at C.
+ fn meanings_check(site: &Site) -> Result<(), String> {
+     use Meaning::*;
+     let bad = match &site.body {
++        _ if site.opaque_query() && site.extended_fields() => site.outputs.iter().find(|o| o.1 == T).map(|o| o.1),
+         None => site.outputs.iter().find(|o| !matches!(o.1, Hit | Zero | CommittedTOrEntry)).map(|o| o.1),
+         Some(body) => site
+             .outputs
+@@ -314,8 +321,17 @@
+     if let Some(m) = bad {
+         return Err(format!("meanings: {m:?} where this site cannot give it"));
+     }
+-    if site.body.is_none() && !site.loads.is_empty() {
+-        return Err("meanings: field loads at a site without a candidate body".into());
++    if site.opaque_query() && !site.loads.is_empty() && !site.extended_fields() {
++        return Err("meanings: extended field loads without extended query registers".into());
++    }
++    if !site.opaque_query() && site.body.is_some() && site.extended_fields() {
++        return Err("meanings: matrix or vertex loads at a candidate-body site".into());
++    }
++    if !site.opaque_query()
++        && let Some(body) = &site.body
++        && body.loads.iter().any(|&(_, f)| matches!(f, Field::ObjectToWorld(_) | Field::TriangleVertex(_) | Field::TriangleOrder))
++    {
++        return Err("meanings: a committed-only field in a candidate body".into());
+     }
+     let twice = |list: &[(u8, Meaning)]| list.iter().enumerate().any(|(i, a)| list[..i].iter().any(|b| b.0 == a.0));
+     if twice(site.outputs) {
+@@ -412,10 +428,12 @@
+         }
+         // (on the host the lanes in a body need not share a candidate, as the console's
+         // did)
+-        if matches!(inst.fields, Fields::Smem { .. }) {
++        if matches!(inst.fields, Fields::Smem { .. }) && !site.opaque_query() {
+             return Err(format!("body: a scalar load at {:#x}", inst.machine.offset));
+         }
+-        if across_lanes(inst) {
++        // FORCE_OPAQUE sites keep this range only for liveness and memory checks;
++        // their cross-lane alpha test is never emitted.
++        if across_lanes(inst) && !site.opaque_query() {
+             return Err(format!("body: a cross-lane operation at {:#x} ({})", inst.machine.offset, inst.name()));
+         }
+         if let Some(&(r, _)) = inst.writes.iter().find(|w| site.output(w.0)) {
+@@ -1873,12 +1891,11 @@
+     for (o, k, what) in listed_loads(sites) {
+         let (b, i) = unique_inst(p, o).ok_or_else(|| format!("no single instruction at the listed load {o:#x}"))?;
+         let load = &p.blocks[b].insts[i];
++        let vector_field = matches!(load.name(), "global_load_dword" | "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4");
+         let ok = match what {
+             Listed::Root => !inside(b) && matches!(load.name(), "global_load_dword" | "s_load_dword"),
+-            Listed::Committed(_) => !inside(b) && load.name() == "global_load_dword",
+-            Listed::Candidate(_) => {
+-                ranges[k].as_ref().is_some_and(|r| r.contains(b, i)) && load.name() == "global_load_dword"
+-            }
++            Listed::Committed(_) => !inside(b) && vector_field,
++            Listed::Candidate(_) => ranges[k].as_ref().is_some_and(|r| r.contains(b, i)) && load.name() == "global_load_dword",
+         };
+         if !ok {
+             return Err(match what {
+@@ -1887,8 +1904,17 @@
+                 Listed::Candidate(_) => format!("the candidate's field load at {o:#x} is not a global_load_dword in its body"),
+             });
+         }
+-        if what != Listed::Root && !matches!(load.writes[..], [(Reg::V(_), _)]) {
+-            return Err(format!("the field load at {o:#x} writes other than one VGPR"));
++        if what != Listed::Root {
++            let Some(field) = what.field() else { unreachable!("a field load") };
++            let count = load.writes.len() as u8;
++            let shape = match field {
++                Field::ObjectToWorld(k) => k < 12 && k + count <= 12,
++                Field::TriangleVertex(k) => k < 9 && k + count <= 9,
++                _ => count == 1,
++            };
++            if !shape || load.writes.is_empty() || load.writes.iter().any(|w| !matches!(w.0, Reg::V(_))) {
++                return Err(format!("the field load at {o:#x} has the wrong vector width or destination"));
++            }
+         }
+         if at.insert(o, (k, what, b, i)).is_some() {
+             return Err(format!("the load at {o:#x} is listed twice"));
+@@ -2217,7 +2243,9 @@
+         let site = planned.site;
+         let e = find(blocks, site.entry).ok_or("E")?;
+         let x = find(blocks, site.exit).ok_or("X")?;
+-        if let Some(range) = &planned.body {
++        if let Some(range) = &planned.body
++            && !site.opaque_query()
++        {
+             for &r in site.roots {
+                 replace_load(blocks, r, Source::Const(1), wave64, vgprs)?;
+             }
+@@ -2225,6 +2253,10 @@
+             init(planned, blocks, wave64);
+         } else {
+             let q = planned.synthetic(Kind::Query);
++            for &(o, field) in site.loads {
++                let from = field.slot().map_or_else(|| Source::Const(field.constant().expect("a field's source")), |k| Source::Reg(planned.fields + k));
++                replace_load(blocks, o, from, wave64, vgprs)?;
++            }
+             blocks[e].insts = vec![q.inst(site.entry, wave64)];
+             blocks[e].exit = Exit::Jump(x);
+             for &r in site.roots {
+@@ -2250,39 +2282,53 @@
+     Reg(u8),
+ }
+ 
+-/// The listed load at `offset` (in every block holding it) replaced by a copy of `from`
+-/// into its destination: `v_mov_b32` or `s_mov_b32`.
++/// The listed load at `offset` (in every block holding it) replaced by copies of `from`
++/// and its following registers into its destinations: `v_mov_b32` or `s_mov_b32`.
+ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
+     let mut found = false;
+     for block in blocks.iter_mut() {
+-        for inst in block.insts.iter_mut().filter(|i| i.machine.offset == offset) {
++        let mut i = 0;
++        while i < block.insts.len() {
++            if block.insts[i].machine.offset != offset {
++                i += 1;
++                continue;
++            }
+             found = true;
+-            let src = match from {
+-                // (inline constants 0 to 64 are codes 128 to 192)
+-                Source::Const(k) if k <= 64 => 128 + u32::from(k),
+-                Source::Reg(v) => 256 + u32::from(v),
+-                Source::Const(_) => return Err("listed load replacement"),
+-            };
+-            let machine = match (inst.writes.first().map(|w| w.0), from) {
+-                // v_mov_b32 v<dst>, src
+-                (Some(Reg::V(dst)), _) => Instruction::new(
+-                    offset,
+-                    Encoding::Vop1,
+-                    1,
+-                    vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
+-                ),
+-                // s_mov_b32 s<dst>, constant
+-                (Some(Reg::S(dst)), Source::Const(_)) if dst < 106 => Instruction::new(
+-                    offset,
+-                    Encoding::Sop1,
+-                    3,
+-                    vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
+-                ),
+-                _ => return Err("listed load destination"),
+-            };
+-            *inst = crate::ir::inst_of(machine, wave64, vgprs)
+-                .map_err(|_| "listed load replacement")?
+-                .ok_or("listed load replacement")?;
++            let writes = block.insts[i].writes.clone();
++            let mut replacements = Vec::with_capacity(writes.len());
++            for (component, &(dst, _)) in writes.iter().enumerate() {
++                let src = match from {
++                    // (inline constants 0 to 64 are codes 128 to 192)
++                    Source::Const(k) if k <= 64 => 128 + u32::from(k),
++                    Source::Reg(v) if usize::from(v) + component < 256 => 256 + u32::from(v) + component as u32,
++                    _ => return Err("listed load replacement"),
++                };
++                let machine = match (dst, from) {
++                    // v_mov_b32 v<dst>, src
++                    (Reg::V(dst), _) => Instruction::new(
++                        offset,
++                        Encoding::Vop1,
++                        1,
++                        vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
++                    ),
++                    // s_mov_b32 s<dst>, constant
++                    (Reg::S(dst), Source::Const(_)) if dst < 106 => Instruction::new(
++                        offset,
++                        Encoding::Sop1,
++                        3,
++                        vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
++                    ),
++                    _ => return Err("listed load destination"),
++                };
++                replacements.push(
++                    crate::ir::inst_of(machine, wave64, vgprs)
++                        .map_err(|_| "listed load replacement")?
++                        .ok_or("listed load replacement")?,
++                );
++            }
++            let count = replacements.len();
++            block.insts.splice(i..=i, replacements);
++            i += count;
+         }
+     }
+     if found { Ok(()) } else { Err("listed load") }
+@@ -2309,11 +2355,11 @@
+     let (e, x) = (planned.e, planned.x);
+     let s = planned.synthetic(Kind::Candidate);
+     for &(o, field) in site.loads {
+-        let from = field.slot().map_or(Source::Const(0), |k| Source::Reg(planned.fields + k));
++        let from = field.slot().map_or_else(|| Source::Const(field.constant().expect("a field's source")), |k| Source::Reg(planned.fields + k));
+         replace_load(blocks, o, from, wave64, vgprs)?;
+     }
+     for &(o, field) in body.loads {
+-        let from = field.slot().map_or(Source::Const(0), |k| Source::Reg(s.spare + CANDIDATE_FIELDS + k));
++        let from = field.slot().map_or_else(|| Source::Const(field.constant().expect("a field's source")), |k| Source::Reg(s.spare + CANDIDATE_FIELDS + k));
+         replace_load(blocks, o, from, wave64, vgprs)?;
+     }
+     let n = blocks.len();
+diff --git a/crates/pluto-shader/src/emit/sites/table.rs b/crates/pluto-shader/src/emit/sites/table.rs
+--- a/crates/pluto-shader/src/emit/sites/table.rs
++++ b/crates/pluto-shader/src/emit/sites/table.rs
+@@ -1607,4 +1607,496 @@
+             },
+         ],
+     },
++    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning. Three closest-hit
++    // searches: a record-tested view, then two face-tested searches of the other view.
++    // Every walk has a candidate body; the cap registers are zero because a host query
++    // does not reproduce the console's node-visit counter.
++    Entry {
++        hash: 0x9ac4_b1d1_24bf_5473,
++        sites: &[
++            // View +0x60 (0x7b4), root 0x84c. Back faces culled, mask 0xda.
++            // The record body keeps its own rejection accumulators and commits on v65 = -1.
++            Site {
++                entry: 0x8d0,
++                exit: 0x1430,
++                test: 0xb7c,
++                bottom: None,
++                ray: [27, 36, 38, 45, 26, 35, 39],
++                view: 0x7b4,
++                roots: &[0x84c],
++                flags: CULL_BACK_FACING_TRIANGLES,
++                mask: 0xda,
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (33, Meaning::Hit),
++                    (34, Meaning::Instance),
++                    (27, Meaning::CommittedTOrEntry),
++                    (32, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (46, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x1508, Field::Contribution),
++                    (0x1534, Field::Base),
++                    (0x1568, Field::Geometry),
++                    (0x15b8, Field::Base),
++                    (0x15ec, Field::Geometry),
++                    (0x1648, Field::InstanceIndex),
++                    (0x167c, Field::Base),
++                    (0x16c8, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0xf90,
++                    j: 0x128c,
++                    decision: 65,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(48, Meaning::T), (18, Meaning::Hit), (24, Meaning::Instance)],
++                    loads: &[
++                        (0xfcc, Field::Contribution),
++                        (0xff8, Field::Base),
++                        (0x102c, Field::Geometry),
++                        (0x10d0, Field::InstanceId),
++                        (0x1154, Field::Base),
++                        (0x11b0, Field::Primitive),
++                        (0x122c, Field::InstanceId),
++                    ],
++                }),
++                pair: None,
++            },
++            // View +0xc0 (0x1714), root 0x1790. Every triangle reaches the body;
++            // a back face commits and the nearest front-face t stays in v27.
++            Site {
++                entry: 0x1818,
++                exit: 0x2030,
++                test: 0x1ab8,
++                bottom: None,
++                ray: [26, 33, 35, 42, 32, 34, 37],
++                view: 0x1714,
++                roots: &[0x1790],
++                flags: FORCE_NON_OPAQUE,
++                mask: 0xff,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(30, Meaning::Hit), (26, Meaning::CommittedTOrEntry), (48, Meaning::Zero)],
++                loads: &[],
++                body: Some(Body {
++                    c: 0x1eac,
++                    j: 0x1ec8,
++                    decision: 49,
++                    commit: Commit::Ne(0xfe),
++                    candidates: &[(45, Meaning::T), (49, Meaning::HitKind), (51, Meaning::Zero), (28, Meaning::Hit)],
++                    loads: &[],
++                }),
++                pair: None,
++            },
++            // The second face-tested search, root 0x2178; nearest front t in v29.
++            Site {
++                entry: 0x2200,
++                exit: 0x2980,
++                test: 0x246c,
++                bottom: None,
++                ray: [28, 35, 37, 44, 34, 36, 39],
++                view: 0x1714,
++                roots: &[0x2178],
++                flags: FORCE_NON_OPAQUE,
++                mask: 0xff,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(32, Meaning::Hit), (28, Meaning::CommittedTOrEntry), (50, Meaning::Zero)],
++                loads: &[],
++                body: Some(Body {
++                    c: 0x281c,
++                    j: 0x2830,
++                    decision: 51,
++                    commit: Commit::Ne(0xfe),
++                    candidates: &[(47, Meaning::T), (51, Meaning::HitKind), (53, Meaning::Zero), (30, Meaning::Hit)],
++                    loads: &[],
++                }),
++                pair: None,
++            },
++        ],
++    },
++    // CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar. Sites 0..5 contain
++    // readfirstlane operations in their alpha-test bodies, which are not sound when host
++    // lanes hold different candidates. They are deliberately bodyless FORCE_OPAQUE queries:
++    // this keeps the committed V-buffer fields and geometric normal without pretending that
++    // the console's cross-lane alpha test has a per-lane equivalent. Site 6 has no such
++    // cross-lane operation and retains its record-free face body.
++    Entry {
++        hash: 0x6d7f_e774_5ab9_c6d8,
++        sites: &[
++            // Near view +0x20 (0x5fc), root 0x834. Object transform and positions feed
++            // the facing test; the position order is the identity order byte 0x09.
++            Site {
++                entry: 0xb88,
++                exit: 0x1c00,
++                test: 0xdf4,
++                bottom: None,
++                ray: [22, 38, 39, 41, 42, 43, 49],
++                view: 0x5fc,
++                roots: &[0x834],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (32, Meaning::Hit),
++                    (37, Meaning::Instance),
++                    (22, Meaning::CommittedTOrEntry),
++                    (31, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (33, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x1ca8, Field::Contribution),
++                    (0x1cd8, Field::Base),
++                    (0x1d08, Field::Geometry),
++                    (0x1d54, Field::Base),
++                    (0x1d84, Field::Geometry),
++                    (0x1dd0, Field::Base),
++                    (0x1e04, Field::TriangleOrder),
++                    (0x1ea0, Field::Base),
++                    (0x1ee0, Field::TriangleVertex(0)),
++                    (0x1ee8, Field::TriangleVertex(3)),
++                    (0x1ef0, Field::TriangleVertex(6)),
++                    (0x210c, Field::ObjectToWorld(0)),
++                    (0x2120, Field::ObjectToWorld(4)),
++                    (0x212c, Field::ObjectToWorld(8)),
++                    (0x21ac, Field::InstanceIndex),
++                    (0x21d8, Field::Base),
++                    (0x2220, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0x11f4,
++                    j: 0x1a8c,
++                    decision: 64,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(52, Meaning::T), (25, Meaning::Hit), (35, Meaning::Instance)],
++                    loads: &[
++                        (0x11f4, Field::Contribution),
++                        (0x1220, Field::Base),
++                        (0x1250, Field::Geometry),
++                        (0x12f4, Field::InstanceId),
++                        (0x13b0, Field::InstanceId),
++                        (0x1400, Field::Base),
++                        (0x1430, Field::Geometry),
++                        (0x1490, Field::Base),
++                        (0x14d8, Field::Primitive),
++                    ],
++                }),
++                pair: None,
++            },
++            // Far view +0x80 (0x604), root 0x2458. Its committed fields are shared
++            // with site 4 after both walks.
++            Site {
++                entry: 0x2530,
++                exit: 0x36d0,
++                test: 0x278c,
++                bottom: None,
++                ray: [39, 43, 44, 46, 47, 48, 55],
++                view: 0x604,
++                roots: &[0x2458],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (33, Meaning::Hit),
++                    (37, Meaning::Instance),
++                    (39, Meaning::CommittedTOrEntry),
++                    (32, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (38, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x73fc, Field::Contribution),
++                    (0x742c, Field::Base),
++                    (0x7460, Field::Geometry),
++                    (0x74a8, Field::Base),
++                    (0x74dc, Field::Geometry),
++                    (0x7520, Field::Base),
++                    (0x7560, Field::Base),
++                    (0x7568, Field::TriangleOrder),
++                    (0x7640, Field::TriangleVertex(0)),
++                    (0x765c, Field::TriangleVertex(3)),
++                    (0x7664, Field::TriangleVertex(6)),
++                    (0x7874, Field::ObjectToWorld(0)),
++                    (0x788c, Field::ObjectToWorld(4)),
++                    (0x7898, Field::ObjectToWorld(8)),
++                    (0x7918, Field::InstanceIndex),
++                    (0x7944, Field::Base),
++                    (0x798c, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0x2b8c,
++                    j: 0x355c,
++                    decision: 70,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(57, Meaning::T), (21, Meaning::Hit), (41, Meaning::Instance)],
++                    loads: &[
++                        (0x2b8c, Field::Contribution),
++                        (0x2bb8, Field::Base),
++                        (0x2be8, Field::Geometry),
++                        (0x2c84, Field::InstanceId),
++                        (0x2d0c, Field::Base),
++                        (0x2d54, Field::Primitive),
++                        (0x2dd4, Field::InstanceId),
++                        (0x2e70, Field::InstanceId),
++                        (0x2ec0, Field::Base),
++                        (0x2ef0, Field::Geometry),
++                        (0x2f4c, Field::Base),
++                        (0x2f98, Field::Primitive),
++                    ],
++                }),
++                pair: Some(4),
++            },
++            // Near view again after the sphere transition, root 0x37a8.
++            Site {
++                entry: 0x3818,
++                exit: 0x47a0,
++                test: 0x3a84,
++                bottom: None,
++                ray: [22, 37, 39, 40, 41, 42, 48],
++                view: 0x5fc,
++                roots: &[0x37a8],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (31, Meaning::Hit),
++                    (33, Meaning::Instance),
++                    (22, Meaning::CommittedTOrEntry),
++                    (30, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (32, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x4848, Field::Contribution),
++                    (0x4878, Field::Base),
++                    (0x48a8, Field::Geometry),
++                    (0x48f4, Field::Base),
++                    (0x4924, Field::Geometry),
++                    (0x4970, Field::Base),
++                    (0x49a4, Field::Base),
++                    (0x49ac, Field::TriangleOrder),
++                    (0x4a80, Field::TriangleVertex(0)),
++                    (0x4a88, Field::TriangleVertex(3)),
++                    (0x4a98, Field::TriangleVertex(6)),
++                    (0x4ca8, Field::ObjectToWorld(0)),
++                    (0x4cbc, Field::ObjectToWorld(4)),
++                    (0x4cc8, Field::ObjectToWorld(8)),
++                    (0x4d48, Field::InstanceIndex),
++                    (0x4d74, Field::Base),
++                    (0x4dbc, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0x3e84,
++                    j: 0x462c,
++                    decision: 64,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(51, Meaning::T), (25, Meaning::Hit), (35, Meaning::Instance)],
++                    loads: &[
++                        (0x3e84, Field::Contribution),
++                        (0x3eb0, Field::Base),
++                        (0x3ee0, Field::Geometry),
++                        (0x3fb0, Field::Base),
++                        (0x3ff8, Field::Primitive),
++                        (0x460c, Field::InstanceId),
++                    ],
++                }),
++                pair: None,
++            },
++            // Far view in the second phase, root 0x4ff4; fields shared with site 5.
++            Site {
++                entry: 0x50c8,
++                exit: 0x6160,
++                test: 0x5324,
++                bottom: None,
++                ray: [38, 42, 44, 45, 46, 48, 53],
++                view: 0x604,
++                roots: &[0x4ff4],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (33, Meaning::Hit),
++                    (37, Meaning::Instance),
++                    (38, Meaning::CommittedTOrEntry),
++                    (32, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (36, Meaning::Zero),
++                ],
++                loads: &[
++                    (0x8a50, Field::Contribution),
++                    (0x8a80, Field::Base),
++                    (0x8ab4, Field::Geometry),
++                    (0x8afc, Field::Base),
++                    (0x8b30, Field::Geometry),
++                    (0x8b7c, Field::Base),
++                    (0x8bc0, Field::Base),
++                    (0x8bc8, Field::TriangleOrder),
++                    (0x8c9c, Field::TriangleVertex(0)),
++                    (0x8ca4, Field::TriangleVertex(3)),
++                    (0x8cb8, Field::TriangleVertex(6)),
++                    (0x8ec8, Field::ObjectToWorld(0)),
++                    (0x8ee0, Field::ObjectToWorld(4)),
++                    (0x8eec, Field::ObjectToWorld(8)),
++                    (0x8f6c, Field::InstanceIndex),
++                    (0x8f98, Field::Base),
++                    (0x8fe0, Field::Primitive),
++                ],
++                body: Some(Body {
++                    c: 0x5724,
++                    j: 0x5fec,
++                    decision: 71,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(56, Meaning::T), (21, Meaning::Hit), (40, Meaning::Instance)],
++                    loads: &[
++                        (0x5724, Field::Contribution),
++                        (0x5750, Field::Base),
++                        (0x5780, Field::Geometry),
++                        (0x5854, Field::Base),
++                        (0x589c, Field::Primitive),
++                        (0x5e9c, Field::Base),
++                        (0x5ee4, Field::Primitive),
++                        (0x5f64, Field::InstanceId),
++                        (0x5fcc, Field::InstanceId),
++                    ],
++                }),
++                pair: Some(5),
++            },
++            // Second site of the far pair; its fields are those listed with site 1.
++            Site {
++                entry: 0x62a8,
++                exit: 0x7320,
++                test: 0x6504,
++                bottom: None,
++                ray: [40, 42, 43, 49, 50, 51, 52],
++                view: 0x5fc,
++                roots: &[0x6238],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (33, Meaning::Hit),
++                    (37, Meaning::Instance),
++                    (40, Meaning::CommittedTOrEntry),
++                    (32, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (38, Meaning::Zero),
++                ],
++                loads: &[],
++                body: Some(Body {
++                    c: 0x6904,
++                    j: 0x71ac,
++                    decision: 67,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(55, Meaning::T), (39, Meaning::Hit), (41, Meaning::Instance)],
++                    loads: &[
++                        (0x6904, Field::Contribution),
++                        (0x6930, Field::Base),
++                        (0x6960, Field::Geometry),
++                        (0x6a3c, Field::InstanceId),
++                        (0x6ac0, Field::InstanceId),
++                        (0x6b10, Field::Base),
++                        (0x6b40, Field::Geometry),
++                        (0x6ba0, Field::Base),
++                        (0x6be8, Field::Primitive),
++                    ],
++                }),
++                pair: Some(1),
++            },
++            // Second site of the near pair; its fields are those listed with site 3.
++            Site {
++                entry: 0x79d8,
++                exit: 0x8970,
++                test: 0x7c34,
++                bottom: None,
++                ray: [40, 46, 47, 48, 49, 50, 51],
++                view: 0x5fc,
++                roots: &[],
++                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
++                mask: mask_s(12),
++                tmin: Tmin::Const(0.0),
++                outputs: &[
++                    (33, Meaning::Hit),
++                    (37, Meaning::Instance),
++                    (40, Meaning::CommittedTOrEntry),
++                    (32, Meaning::HitKind),
++                    (28, Meaning::BaryI),
++                    (29, Meaning::BaryJ),
++                    (36, Meaning::Zero),
++                ],
++                loads: &[],
++                body: Some(Body {
++                    c: 0x8034,
++                    j: 0x87fc,
++                    decision: 67,
++                    commit: Commit::Eq(u32::MAX),
++                    candidates: &[(54, Meaning::T), (38, Meaning::Hit), (41, Meaning::Instance)],
++                    loads: &[
++                        (0x8034, Field::Contribution),
++                        (0x8060, Field::Base),
++                        (0x8090, Field::Geometry),
++                        (0x8160, Field::Base),
++                        (0x81a8, Field::Primitive),
++                        (0x87ac, Field::InstanceId),
++                    ],
++                }),
++                pair: Some(3),
++            },
++            // Third view +0xe0 (0xa274), root 0xa2f4. Front faces only update
++            // the nearest front t; a back face commits.
++            Site {
++                entry: 0xa338,
++                exit: 0xaab8,
++                test: 0xa5a4,
++                bottom: None,
++                ray: [12, 31, 33, 39, 30, 32, 38],
++                view: 0xa274,
++                roots: &[0xa2f4],
++                flags: FORCE_NON_OPAQUE,
++                mask: 0xff,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(20, Meaning::Hit), (12, Meaning::CommittedTOrEntry), (52, Meaning::Zero)],
++                loads: &[],
++                body: Some(Body {
++                    c: 0xa954,
++                    j: 0xa968,
++                    decision: 53,
++                    commit: Commit::Ne(0xfe),
++                    candidates: &[(49, Meaning::T), (53, Meaning::HitKind), (55, Meaning::Zero), (20, Meaning::Hit)],
++                    loads: &[],
++                }),
++                pair: None,
++            },
++        ],
++    },
++    // CS_RTDistantShadowTraceLeakPlug32_Tiled_d6296256_Wrapped, Site 0 only.
++    // The contact ray culls non-opaque triangles, accepts its first hit, and uses the
++    // 32-bit top/bottom node-test pair. The iteration count becomes zero; the t output
++    // remains 20 on a miss. Other sites of this program are intentionally not listed.
++    Entry {
++        hash: 0xe8c9_6235_8d86_2e3f,
++        sites: &[
++            Site {
++                entry: 0x908,
++                exit: 0x1500,
++                test: 0x978,
++                bottom: Some(0x1060),
++                ray: [33, 17, 26, 29, 41, 37, 39],
++                view: 0x7d0,
++                roots: &[0x810],
++                flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE,
++                mask: 0x10,
++                tmin: Tmin::Const(0.0),
++                outputs: &[(31, Meaning::Hit), (32, Meaning::Zero), (33, Meaning::CommittedTOrEntry)],
++                loads: &[],
++                body: None,
++                pair: None,
++            },
++        ],
++    },
+ ]
+diff --git a/crates/pluto-shader/src/emit/rayquery.rs b/crates/pluto-shader/src/emit/rayquery.rs
+--- a/crates/pluto-shader/src/emit/rayquery.rs
++++ b/crates/pluto-shader/src/emit/rayquery.rs
+@@ -4,6 +4,7 @@
+ //!
+ //! Adapted from GPL-3.0 upstream `larpcity/larp` (`emit/lower/rayquery.rs`).
+ 
++use super::super::shader::{QueryMatrix, QueryVector};
+ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RTAS, SPARES, Synthetic, Tmin, USER_RTAS};
+ use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+ use crate::native::RootType;
+@@ -17,6 +18,10 @@
+ struct Traced {
+     hit: V,
+     t: Option<V>,
++    front: Option<V>,
++    bary: Option<[V; 2]>,
++    /// Scalar fields, then object-to-world elements and synthetic vertex elements.
++    committed: Vec<V>,
+ }
+ 
+ /// A site's structure handle and unpacked ray inputs.
+@@ -50,9 +55,12 @@
+                 let guard = self.guard(b, i)?;
+                 let q = self.ray_query(inst, s, site, guard)?;
+                 for &(reg, meaning) in site.outputs {
+-                    let v = self.output(inst, reg, meaning, q.hit, q.t)?;
++                    let v = self.output(inst, reg, meaning, &q)?;
+                     self.write_placed(inst, Reg::V(reg), v, guard);
+                 }
++                for (reg, v) in s.committed_fields().into_iter().zip(q.committed) {
++                    self.write_placed(inst, reg, v, guard);
++                }
+                 Ok(())
+             }
+             Kind::Trace => self.ray_trace(inst, b, i, s, site),
+@@ -63,19 +71,34 @@
+         }
+     }
+ 
+-    fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, hit: V, t: Option<V>) -> Result<V, Why> {
++    fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, q: &Traced) -> Result<V, Why> {
+         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
++        let at_entry = |l: &mut Self| -> Result<V, Why> {
++            let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
++            l.i32_of(entry)
++        };
+         Ok(match meaning {
+-            Meaning::Hit => self.s.m.select(self.cur, hit, one, zero),
++            Meaning::Hit | Meaning::Instance => self.s.m.select(self.cur, q.hit, one, zero),
+             Meaning::Zero => zero,
+             Meaning::CommittedTOrEntry => {
+-                let entry = inst.read(Reg::V(reg)).ok_or("an unread committed-t output")?;
+-                let entry = self.i32_of(entry)?;
+-                let t = t.ok_or("a committed-t output without the query's t")?;
++                let entry = at_entry(self)?;
++                let t = q.t.ok_or("a committed-t output without the query's t")?;
+                 let t = self.as_int(t);
+-                self.s.m.select(self.cur, hit, t, entry)
++                self.s.m.select(self.cur, q.hit, t, entry)
++            }
++            Meaning::HitKind => {
++                let entry = at_entry(self)?;
++                let front = q.front.ok_or("a hit-kind output without the query's facing")?;
++                let kind = self.hit_kind(self.cur, front);
++                self.s.m.select(self.cur, q.hit, kind, entry)
+             }
+-            _ => return Err("an output a query without a candidate body cannot give"),
++            Meaning::BaryI | Meaning::BaryJ => {
++                let entry = at_entry(self)?;
++                let bary = q.bary.ok_or("a barycentric output without the query's values")?;
++                let v = self.as_int(bary[usize::from(meaning == Meaning::BaryJ)]);
++                self.s.m.select(self.cur, q.hit, v, entry)
++            }
++            Meaning::T => return Err("an output the committed hit cannot give"),
+         })
+     }
+ 
+@@ -92,7 +115,7 @@
+         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
+         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+-        let mask = self.s.m.i32(site.mask);
++        let mask = self.site_mask(inst, site)?;
+         let mut args = vec![rq, handle, flags, mask];
+         args.extend(origin);
+         args.push(tmin);
+@@ -105,7 +128,20 @@
+         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+         let one = self.s.m.i32(1);
+         let hit = self.s.m.cmp(done, pred::EQ, status, one);
+-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
++        let needs_t = site.needs_t();
++        let t = needs_t.then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
++        let extended = site.extended_fields();
++        let front = extended.then(|| self.s.op(done, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
++        let bary = extended.then(|| self.query_barycentrics(done, rq, true));
++        let mut committed = if extended { self.query_fields(done, rq, true) } else { Vec::new() };
++        if extended {
++            for row in 0..3 {
++                for col in 0..4 {
++                    committed.push(self.s.query_matrix(done, rq, QueryMatrix::CommittedObjectToWorld3x4, row, col));
++                }
++            }
++            committed.extend(self.synthetic_triangle(done, rq));
++        }
+         self.s.m.terminate(done, Term::Br(join));
+         self.cur = join;
+         let phi = self.s.m.phi(join, i1);
+@@ -116,8 +152,17 @@
+             self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+             values.push((phi_t, no_t));
+         }
++        values.extend(front.map(|v| (v, fls)));
++        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
++        values.extend(committed.iter().map(|&v| (v, no_t)));
+         let out = self.end_guarded(gate, &values);
+-        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
++        let mut out = out.into_iter();
++        let hit = out.next().expect("the query's hit");
++        let t = needs_t.then(|| out.next().expect("the query's t"));
++        let front = front.map(|_| out.next().expect("the query's facing"));
++        let bary = bary.map(|_| [out.next().expect("barycentric i"), out.next().expect("barycentric j")]);
++        let committed = out.collect();
++        Ok(Traced { hit, t, front, bary, committed })
+     }
+ 
+     fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
+@@ -151,6 +196,68 @@
+         })
+     }
+ 
++    fn site_mask(&mut self, inst: &Inst, site: &sites::Site) -> Result<V, Why> {
++        if site.mask & sites::MASK_SGPR == 0 {
++            return Ok(self.s.m.i32(site.mask));
++        }
++        let v = inst.read(Reg::S(site.mask as u8)).ok_or("an unread instance-mask register")?;
++        self.i32_of(v)
++    }
++
++    /// Nine floats forming a synthetic object-space triangle. Duff's branchless
++    /// orthonormal basis (2017) gives A cross B = normalize(object ray direction);
++    /// the vertex order (0, B, A) makes the title's cross(v1-v0, v2-v0) oppose it.
++    /// No position buffer, index buffer, or additional VRAM is needed.
++    fn synthetic_triangle(&mut self, c: usize, rq: V) -> [V; 9] {
++        let f32t = self.s.t.f32;
++        let zero = self.s.m.f32(0);
++        let one = self.s.m.f32(1.0f32.to_bits());
++        let neg_one = self.s.m.f32((-1.0f32).to_bits());
++        let inf = self.s.m.f32(f32::INFINITY.to_bits());
++        let min_len2 = self.s.m.f32(1.0e-30f32.to_bits());
++        let d = [
++            self.s.query_vector(c, rq, QueryVector::CommittedObjectRayDirection, 0),
++            self.s.query_vector(c, rq, QueryVector::CommittedObjectRayDirection, 1),
++            self.s.query_vector(c, rq, QueryVector::CommittedObjectRayDirection, 2),
++        ];
++        let mut len2 = zero;
++        for v in d {
++            let square = self.s.m.bin(c, Bin::Mul, v, v);
++            len2 = self.s.m.bin(c, Bin::Add, len2, square);
++        }
++        let positive = self.s.m.cmp(c, pred::OGT, len2, zero);
++        let finite = self.s.m.cmp(c, pred::OLT, len2, inf);
++        let valid = self.s.m.bin(c, Bin::And, positive, finite);
++        let too_small = self.s.m.cmp(c, pred::OLT, len2, min_len2);
++        let safe_len2 = self.s.m.select(c, too_small, min_len2, len2);
++        let rsqrt = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 25, &[safe_len2]);
++        let scale = self.s.m.select(c, valid, rsqrt, zero);
++        let n = d.map(|v| {
++            let v = self.s.m.select(c, valid, v, zero);
++            self.s.m.bin(c, Bin::Mul, v, scale)
++        });
++        let nonnegative = self.s.m.cmp(c, pred::OGE, n[2], zero);
++        let sign = self.s.m.select(c, nonnegative, one, neg_one);
++        let denominator = self.s.m.bin(c, Bin::Add, sign, n[2]);
++        let a = self.s.m.bin(c, Bin::SDiv, neg_one, denominator);
++        let nx_ny = self.s.m.bin(c, Bin::Mul, n[0], n[1]);
++        let b = self.s.m.bin(c, Bin::Mul, nx_ny, a);
++        let nx2 = self.s.m.bin(c, Bin::Mul, n[0], n[0]);
++        let nx2a = self.s.m.bin(c, Bin::Mul, nx2, a);
++        let ny2 = self.s.m.bin(c, Bin::Mul, n[1], n[1]);
++        let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
++        let sign_nx2a = self.s.m.bin(c, Bin::Mul, sign, nx2a);
++        let sign_b = self.s.m.bin(c, Bin::Mul, sign, b);
++        let sign_nx = self.s.m.bin(c, Bin::Mul, sign, n[0]);
++        let a_x = self.s.m.bin(c, Bin::Add, one, sign_nx2a);
++        let a_y = sign_b;
++        let a_z = self.s.m.bin(c, Bin::Sub, zero, sign_nx);
++        let b_x = b;
++        let b_y = self.s.m.bin(c, Bin::Add, sign, ny2a);
++        let b_z = self.s.m.bin(c, Bin::Sub, zero, n[1]);
++        [zero, zero, zero, b_x, b_y, b_z, a_x, a_y, a_z]
++    }
++
+     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+         let c = self.cur;
+         let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+@@ -192,7 +299,7 @@
+         };
+         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
+         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
+-        let mask = self.s.m.i32(site.mask);
++        let mask = self.site_mask(inst, site)?;
+         let mut args = vec![rq, handle, flags, mask];
+         args.extend(origin);
+         args.push(tmin);
+@@ -395,3 +502,66 @@
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Scalar form of the basis emitted by [`Lower::synthetic_triangle`].
++    fn duff_triangle(direction: [f32; 3]) -> [[f32; 3]; 3] {
++        let len2 = direction.iter().map(|v| v * v).sum::<f32>();
++        if !len2.is_finite() || len2 <= 0.0 {
++            return [[0.0; 3]; 3];
++        }
++        let scale = len2.sqrt().recip();
++        let n = direction.map(|v| v * scale);
++        let sign = if n[2] >= 0.0 { 1.0 } else { -1.0 };
++        let a = -1.0 / (sign + n[2]);
++        let b = n[0] * n[1] * a;
++        let av = [1.0 + sign * n[0] * n[0] * a, sign * b, -sign * n[0]];
++        let bv = [b, sign + n[1] * n[1] * a, -n[1]];
++        [[0.0; 3], bv, av]
++    }
++
++    fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
++        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
++    }
++
++    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
++        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
++    }
++
++    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
++        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
++    }
++
++    #[test]
++    fn duff_triangle_is_finite_orthonormal_and_front_facing() {
++        let directions = [
++            [1.0, 0.0, 0.0],
++            [0.0, 1.0, 0.0],
++            [0.0, 0.0, 1.0],
++            [0.0, 0.0, -1.0],
++            [0.3, -0.4, 0.5],
++            [-0.7, 0.2, -0.1],
++        ];
++        for d in directions {
++            let [v0, v1, v2] = duff_triangle(d);
++            assert!([v0, v1, v2].into_iter().flatten().all(|v| v.is_finite()));
++            let a = v2;
++            let b = v1;
++            assert!(dot(a, b).abs() < 1.0e-5, "basis not orthogonal for {d:?}");
++            assert!((dot(a, a) - 1.0).abs() < 1.0e-4, "basis A not unit for {d:?}");
++            assert!((dot(b, b) - 1.0).abs() < 1.0e-4, "basis B not unit for {d:?}");
++            let normal = cross(sub(v1, v0), sub(v2, v0));
++            let n = d.map(|v| v / dot(d, d).sqrt());
++            for k in 0..3 {
++                assert!((normal[k] + n[k]).abs() < 1.0e-4, "wrong facing for {d:?}: {normal:?}");
++            }
++        }
++        assert!(duff_triangle([0.0; 3]).into_iter().flatten().all(|v| v == 0.0));
++        assert_eq!(QueryVector::CommittedObjectRayDirection as u32, 212);
++        assert_eq!(QueryVector::CandidateObjectRayDirection as u32, 206);
++        assert_eq!(QueryMatrix::CommittedObjectToWorld3x4 as u32, 188);
++    }
++}

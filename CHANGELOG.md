@@ -6,7 +6,79 @@ on our own reference machine — RTX 5070 12 GB, 32 GB RAM, CachyOS, driver
 the entry says otherwise. A dropped experiment stays in the list: knowing what
 did not help is part of the result.
 
-## Unreleased
+## 0.3.0-alpha — 2026-12-11
+
+### Launcher — one settings surface, one profile per console
+- **Series S and Series X are separate profiles.** Resolution, upscaler,
+  quality tier, ray tracing, frame generation, HDR, sync, monitor, sharpness
+  and every texture/memory switch are saved per console. Switching console
+  saves the old one and restores the new one; nothing crosses. A resolution
+  from the other console's range is a console switch, not a value change.
+- **The four tiles are the settings.** Menus open upwards from the tiles and
+  save to the active profile, so there is no second Settings page to keep in
+  sync. The duplicate sidebar entry and the hero's Settings button are gone.
+- **Series S shows its own art; Series X keeps yours.** The Series S profile
+  draws the green-jersey backdrop, the Series X profile keeps the player's own
+  `launcher-backdrop.png`. The picture changes the moment the console does,
+  with no resize.
+- **Series X means native 1440.** Picking Series X sets a 1440 render instead
+  of the 1080-render preset the old dropdown implied; Series S is 720–1080.
+- **The page's resolution always reaches the launch.** A quality tier is a set
+  of defaults now, not a replacement: what the page shows is what `run.sh`
+  gets. This fixes a window that said 1440p while the game drew 720p.
+- **The profile summary wraps.** The line under PLAY (console · upscaler ·
+  frame generation · ray tracing · sync) is two wrapped lines instead of a
+  sentence clipped by the window edge, and it still opens Settings.
+- **Memory headroom is sized to the card** (4–6 GB cards get a clamped budget,
+  4K keeps its measured reserve), and Series S no longer inherits the 12 GB
+  texture slab it never had.
+- **Monitor picker, DLSS sharpness, and a cache cleaner that says what it
+  frees.** The build list shows only player builds, the lab variants are gone,
+  and the Backup-saves control is removed.
+
+### Measured — the first lever that wins
+- **Memory in place** (`PLUTO_INPLACE=1`, 8 GB cap): the card reads the
+  title's own memory where it lies instead of a copy of it. Three interleaved
+  pairs on the Series S profile, in-world frames only: 54.6/47.4, 52.9/48.6,
+  58.8/54.0 ms — **−7.2, −4.3 and −4.8 ms**, always the same direction. It
+  places 72 windows and 344 MB today; 3,456 windows are refused as "view
+  memory or not private memory committed whole", which is the next piece of
+  work, not a knob. On by default in the 12 GB profile.
+- **In-game settings panel** (F10, `PLUTO_OVERLAY=1`, off by default): the
+  runtime draws its own menu — frame-rate line, Frame Gen 2×/3×/4×, DLSS
+  sharpness, texture ceiling, stream budget, textures in PC memory. Every one
+  takes effect without a restart, and the title's keys and pad are held back
+  while it is open.
+- **The launcher names a GPU fault** instead of "an error occurred": Xid 13 /
+  31 / 79 / 109 and a killed run each say what happened and what to change.
+- **High Textures warns before it swaps**: on a PC below 24 GB the switch says
+  the working set is 26–27 GB. "Recommended for this GPU" now sizes High
+  Textures and the rest of the profile to the card *and* the RAM.
+
+### Changed
+- **Arms are compared on in-world frames only.** Medians taken over every frame
+  line mixed the menu (a locked 30 fps, zero copies) with the world; in one
+  session the identical control read 45.4 ms and then 53.2 ms nine arms later,
+  so a 2 ms lever cannot be resolved by a single pair. Interleaved pairs, in-
+  world lines, and this changelog records the nulls too.
+- **Texture uploads are reported by size** in the five-second line, so a small
+  texture crossing the bus every frame (a minimap or fog tile) is visible.
+
+### Dropped (measured, with numbers)
+- `PLUTO_TEXTURE_SAME_TABLED`, `PLUTO_INDIRECT_MERGE`, `PLUTO_READ_GUARDED`,
+  `PLUTO_RELAY_COPY`, `PLUTO_LAND_SKIP`, `PLUTO_CARD_STEPS_JOIN`,
+  `PLUTO_INDIRECT_BATCH=2`, scoped barriers: all flat within the machine's own
+  drift. None ships on.
+- Window copies with no byte ceiling: a 3 GB ceiling is one switch away
+  (`PLUTO_LOOSE_MB`) but unmeasured on a quiet enough machine yet.
+
+### Notes
+- The dropped "host ray-tracing structures, second attempt" below is the
+  *host acceleration-structure rebuild* path (`PLUTO_RT_HOST_AS`). The shipped
+  ray tracing is the other mechanism: the translator rewrites the title's
+  ray-tracing shaders into DXR 1.1 inline ray queries, and that path is the
+  27.5 fps / 35.2 ms arm in the README. They are not the same code.
+
 
 ### Changed
 - Frame-time work re-targeted from the CPU side to memory placement. The card

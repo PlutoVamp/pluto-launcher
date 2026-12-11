@@ -1,0 +1,59 @@
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -6457,6 +6457,39 @@
+     n
+ }
+ 
++/// Title memory `[at, end)` was released for good (a heap allocation given
++/// back, `crate::watch::title_memory_freed`): the windows lying wholly
++/// inside it go. Nothing asks for freed memory again, so such a copy is
++/// dead -- and only the idle sweep would have taken it, after holding its
++/// bytes for the whole idle timeout. A window that merely reaches into the
++/// range stays: the rest of it is still title memory something may read.
++pub(crate) fn let_go_freed(at: u64, end: u64) -> u64 {
++    let mut gone: Vec<Arc<Shadow>> = Vec::new();
++    {
++        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++        let keys: Vec<(u64, u64)> = map
++            .range((at, 0)..(end, 0))
++            .filter(|(key, _)| key.0 >= at && key.0 + key.1 <= end)
++            .map(|(key, _)| *key)
++            .collect();
++        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
++    }
++    {
++        // A buffer's own copy (`buffers`), when the buffer is inside too.
++        let mut map = buffers();
++        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
++            if entry.end <= end && entry.end > at {
++                gone.extend(entry.shadow.take());
++            }
++        }
++    }
++    let n = gone.len() as u64;
++    for shadow in gone {
++        crate::host::retire(shadow);
++    }
++    n
++}
++
+ /// For the in-place census (`crate::inplace`): the title buffers (start,
+ /// bytes, false) and the windows outside buffers that have a copy (start,
+ /// bytes, true).
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -3413,6 +3413,14 @@
+     journal_forgot(at, if len == 0 { usize::MAX - at } else { len });
+     placeholders_freed(at, len);
+     crate::shadow::write_combined_freed(at, len);
++    // Copies of memory that is gone for good, dropped now rather than left
++    // to the idle sweep. `len == 0` is the whole allocation (`VirtualFree`
++    // with `MEM_RELEASE`), and this runs before the call, while the range
++    // still says what it is.
++    let gone = if len == 0 { allocation_end(at, at) } else { at.saturating_add(len) };
++    if gone > at {
++        crate::shadow::let_go_freed(at as u64, gone as u64);
++    }
+     let mut g = guards();
+     let first = at / BLOCK;
+     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

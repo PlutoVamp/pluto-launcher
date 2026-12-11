@@ -1,0 +1,1420 @@
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -58,6 +58,10 @@
+ /// (`PLUTO_RT_HOST_AS=3`).
+ #[cfg(windows)]
+ pub mod host_as;
++/// The Linux memory helpers' bridge (`PLUTO_LINUX_MM_VTABLE`): strictly
++/// opt-in, default OFF with its users (`PLUTO_XMEM_PUNCH_HOLE`,
++/// `PLUTO_UFFD_WATCH`).
++pub mod linux_mm;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/pluto-gpu/src/linux_mm.rs b/crates/pluto-gpu/src/linux_mm.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pluto-gpu/src/linux_mm.rs
+@@ -0,0 +1,572 @@
++//! The Linux memory helpers, reached from the Windows side of the runtime.
++//! `libpluto_linux_mm.so` is a native Linux library loaded into the Wine
++//! process beside the runtime; it publishes the address of its one vtable
++//! in `PLUTO_LINUX_MM_VTABLE`, which this module reads once and calls
++//! through `extern "win64"` — the convention the library compiled its
++//! functions with (`__attribute__((ms_abi))`), which is what a call from
++//! code built for `x86_64-pc-windows-msvc` is.
++//!
++//! Everything here is strictly opt-in. With the variable unset, or the
++//! vtable not what it says it is, [`available`] is false and every call
++//! answers `Err(ENOSYS)`. The switches that use it
++//! (`PLUTO_XMEM_PUNCH_HOLE`, `PLUTO_UFFD_WATCH`) are default OFF elsewhere;
++//! nothing here turns itself on.
++//!
++//! The library owns the mechanism (advising the kernel about mappings for
++//! [`punch_hole`], write-protect tracking for [`uffd_watch`] and
++//! [`uffd_scan`], hugepage hints for [`hint_hugepage`]); this module is a
++//! thin, checked bridge, plus counters for logs.
++
++use std::sync::OnceLock;
++use std::sync::atomic::AtomicU64;
++
++/// The vtable's magic (`"PLMM1VTB"`).
++pub const PLUTO_LINUX_MM_MAGIC: u64 = 0x504C_4D4D_3156_5442;
++/// The vtable layout this bridge reads.
++pub const PLUTO_LINUX_MM_VERSION: u32 = 1;
++
++/// `capabilities`: the bridge can punch holes ([`punch_hole`]).
++pub const PLUTO_MM_CAP_PUNCH_HOLE: u32 = 1 << 0;
++/// `capabilities`: the bridge can scan watched ranges ([`uffd_scan`]).
++pub const PLUTO_MM_CAP_UFFD_SCAN: u32 = 1 << 1;
++/// `capabilities`: the bridge can hint hugepages ([`hint_hugepage`]).
++pub const PLUTO_MM_CAP_HUGEPAGE: u32 = 1 << 2;
++
++/// `punch_hole`'s `flags`: where the strong hole (the kernel gives the
++/// pages of the mapping and of its file back) is refused, the weaker
++/// drop of the mapping's own pages may stand in.
++pub const PLUTO_MM_PUNCH_FALLBACK_DONTNEED: u32 = 1 << 0;
++
++/// The kernel's page, the unit every call here is made in (64 KiB multiples
++/// pass, being 16 of them).
++const KERNEL_PAGE: usize = 4096;
++
++/// What a call here answers when the bridge is not attached.
++pub const ENOSYS: i32 = -38;
++/// What a call here answers for bad arguments.
++pub const EINVAL: i32 = -22;
++
++/// What the library can do, and how to ask it.
++///
++/// `self_addr` is the address the vtable is at: a reader checks it against
++/// where it found the vtable, so a stale or moved pointer is refused
++/// instead of called through.
++#[repr(C)]
++pub struct PlutoLinuxMmVtable {
++    pub magic: u64,
++    pub version: u32,
++    /// What of [`PLUTO_MM_CAP_PUNCH_HOLE`], [`PLUTO_MM_CAP_UFFD_SCAN`] and
++    /// [`PLUTO_MM_CAP_HUGEPAGE`] the library can do.
++    pub capabilities: u32,
++    pub self_addr: u64,
++    /// Drops the memory behind `[addr, addr + len)` of a mapping the
++    /// caller holds: 0, or a negative `errno`.
++    pub punch_hole: extern "win64" fn(addr: u64, len: u64, flags: u32) -> i32,
++    /// Begins the write tracking of `[addr, addr + len)`:
++    /// [`uffd_scan`] names what is written from here on. 0, or negative.
++    pub uffd_watch: extern "win64" fn(addr: u64, len: u64) -> i32,
++    /// Stops it (and forgets what it saw). 0, or negative.
++    pub uffd_unwatch: extern "win64" fn(addr: u64, len: u64) -> i32,
++    /// The kernel pages of `[addr, addr + len)` written since the range
++    /// was watched or last scanned, in address order, up to `max_addrs` of
++    /// them into `out_addrs` and their number into `out_count`; 0 when all
++    /// of them fit, 1 when there were more (then `out_addrs` holds the
++    /// first ones in order, and the caller resumes after the last one),
++    /// negative on failure. A scanned page is not named again.
++    pub uffd_scan: extern "win64" fn(
++        addr: u64,
++        len: u64,
++        out_addrs: *mut u64,
++        max_addrs: u32,
++        out_count: *mut u32,
++    ) -> i32,
++    /// A hugepage hint on `[addr, addr + len)`: 0, or negative.
++    pub hint_hugepage: extern "win64" fn(addr: u64, len: u64, enable: u32) -> i32,
++}
++
++static VTABLE: OnceLock<Option<&'static PlutoLinuxMmVtable>> = OnceLock::new();
++
++/// The vtable, read once from the variable. `None` when it is unset, or
++/// not what it says it is.
++fn attach() -> Option<&'static PlutoLinuxMmVtable> {
++    *VTABLE.get_or_init(|| {
++        let raw = std::env::var_os("PLUTO_LINUX_MM_VTABLE");
++        load(raw.as_ref().and_then(|v| v.to_str()))
++    })
++}
++
++/// The vtable at the address `raw` names (hex, with or without `0x`), the
++/// address and the vtable checked against themselves. Pure, so it can be
++/// tested: [`attach`] feeds it the variable.
++fn load(raw: Option<&str>) -> Option<&'static PlutoLinuxMmVtable> {
++    let Some(raw) = raw else {
++        return None; // unset: the ordinary case, nothing said
++    };
++    let Some(addr) = parse_hex(raw) else {
++        tracing::warn!(
++            raw,
++            "PLUTO_LINUX_MM_VTABLE is not a hex address; the linux_mm bridge stays off"
++        );
++        return None;
++    };
++    if addr == 0 {
++        tracing::warn!("PLUTO_LINUX_MM_VTABLE is null; the linux_mm bridge stays off");
++        return None;
++    }
++    if addr % 8 != 0 {
++        tracing::warn!(
++            addr = format_args!("{addr:#x}"),
++            "PLUTO_LINUX_MM_VTABLE is not 8-byte aligned; the linux_mm bridge stays off"
++        );
++        return None;
++    }
++    // A vtable in the kernel half, or in a non-canonical hole, is not ours.
++    if addr >= 0x0000_8000_0000_0000 {
++        tracing::warn!(
++            addr = format_args!("{addr:#x}"),
++            "PLUTO_LINUX_MM_VTABLE is not a canonical user-space address; the linux_mm bridge stays off"
++        );
++        return None;
++    }
++    // SAFETY: the library published this address for exactly this read.
++    // The checks below read the vtable's own fixed-size header fields,
++    // whose layout this module declares; nothing is called through the
++    // function pointers until a caller does, and every check says the
++    // struct is what the library says it is.
++    let table = unsafe { &*(addr as *const PlutoLinuxMmVtable) };
++    if table.magic != PLUTO_LINUX_MM_MAGIC {
++        tracing::warn!(
++            magic = format_args!("{:#x}", table.magic),
++            want = format_args!("{PLUTO_LINUX_MM_MAGIC:#x}"),
++            "PLUTO_LINUX_MM_VTABLE names something else; the linux_mm bridge stays off"
++        );
++        return None;
++    }
++    if table.version != PLUTO_LINUX_MM_VERSION {
++        tracing::warn!(
++            version = table.version,
++            want = PLUTO_LINUX_MM_VERSION,
++            "PLUTO_LINUX_MM_VTABLE is of another version; the linux_mm bridge stays off"
++        );
++        return None;
++    }
++    if table.self_addr != addr {
++        tracing::warn!(
++            at = format_args!("{addr:#x}"),
++            self_addr = format_args!("{:#x}", table.self_addr),
++            "PLUTO_LINUX_MM_VTABLE does not point at its vtable; the linux_mm bridge stays off"
++        );
++        return None;
++    }
++    tracing::info!(
++        at = format_args!("{addr:#x}"),
++        capabilities = format_args!("{:#x}", table.capabilities),
++        "linux_mm bridge attached (PLUTO_LINUX_MM_VTABLE)"
++    );
++    Some(table)
++}
++
++/// The address `raw` names: hex, `0x` allowed, no sign, no other text.
++fn parse_hex(raw: &str) -> Option<u64> {
++    let raw = raw.trim();
++    let raw = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
++    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
++        return None;
++    }
++    u64::from_str_radix(raw, 16).ok()
++}
++
++/// Whether the bridge is attached.
++pub fn available() -> bool {
++    attach().is_some()
++}
++
++/// What the bridge says it can do (`PLUTO_MM_CAP_*`); 0 unattached.
++pub fn capabilities() -> u32 {
++    attach().map_or(0, |t| t.capabilities)
++}
++
++/// What the bridge has done, for logs.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct LinuxMmStats {
++    pub punch_calls: u64,
++    pub punch_bytes: u64,
++    pub punch_errors: u64,
++    pub uffd_scans: u64,
++    pub uffd_dirty_pages: u64,
++    pub uffd_fallbacks: u64,
++}
++
++static PUNCH_CALLS: AtomicU64 = AtomicU64::new(0);
++static PUNCH_BYTES: AtomicU64 = AtomicU64::new(0);
++static PUNCH_ERRORS: AtomicU64 = AtomicU64::new(0);
++static UFFD_SCANS: AtomicU64 = AtomicU64::new(0);
++static UFFD_DIRTY_PAGES: AtomicU64 = AtomicU64::new(0);
++static UFFD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
++
++/// The counters so far.
++pub fn stats() -> LinuxMmStats {
++    use std::sync::atomic::Ordering::Relaxed;
++    LinuxMmStats {
++        punch_calls: PUNCH_CALLS.load(Relaxed),
++        punch_bytes: PUNCH_BYTES.load(Relaxed),
++        punch_errors: PUNCH_ERRORS.load(Relaxed),
++        uffd_scans: UFFD_SCANS.load(Relaxed),
++        uffd_dirty_pages: UFFD_DIRTY_PAGES.load(Relaxed),
++        uffd_fallbacks: UFFD_FALLBACKS.load(Relaxed),
++    }
++}
++
++/// The counters in one log line; a caller may take it once in a while.
++/// Quiet while everything is at 0.
++pub fn log_stats() {
++    let s = stats();
++    if s == LinuxMmStats::default() {
++        return;
++    }
++    tracing::info!(
++        punch_calls = s.punch_calls,
++        punch_mb = s.punch_bytes >> 20,
++        punch_errors = s.punch_errors,
++        uffd_scans = s.uffd_scans,
++        uffd_dirty_pages = s.uffd_dirty_pages,
++        uffd_fallbacks = s.uffd_fallbacks,
++        "linux_mm bridge counters"
++    );
++}
++
++/// A caller of the uffd path (`watch`) counts a fall back to the kernel
++/// asking here, so the counters say them all.
++pub(crate) fn note_uffd_fallback() {
++    UFFD_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Checks what every call here asks of an address range: 4 KiB aligned,
++/// nothing of it, a multiple of 4 KiB long, and no end past the address
++/// space.
++fn check_range(addr: usize, len: usize) -> Result<(), i32> {
++    if addr % KERNEL_PAGE != 0
++        || len == 0
++        || len % KERNEL_PAGE != 0
++        || addr.checked_add(len).is_none()
++    {
++        return Err(EINVAL);
++    }
++    Ok(())
++}
++
++/// Drops the memory of `[addr, addr + len)`: whatever the mapping holds it
++/// in is given back to Linux, and the next touch is served again. 4 KiB
++/// aligned, a multiple of 4 KiB long. `fallback_dontneed`: the weaker
++/// ([`PLUTO_MM_PUNCH_FALLBACK_DONTNEED`]) may stand in for the strong one
++/// where the kernel refuses it.
++pub fn punch_hole(addr: usize, len: usize, fallback_dontneed: bool) -> Result<(), i32> {
++    check_range(addr, len)?;
++    let Some(table) = attach() else {
++        return Err(ENOSYS);
++    };
++    let flags = if fallback_dontneed { PLUTO_MM_PUNCH_FALLBACK_DONTNEED } else { 0 };
++    punch_with(table, addr, len, flags)
++}
++
++/// [`punch_hole`] through `table`, without the checks.
++fn punch_with(table: &PlutoLinuxMmVtable, addr: usize, len: usize, flags: u32) -> Result<(), i32> {
++    use std::sync::atomic::Ordering::Relaxed;
++    PUNCH_CALLS.fetch_add(1, Relaxed);
++    PUNCH_BYTES.fetch_add(len as u64, Relaxed);
++    // SAFETY: the caller holds the mapping the address lies in; the
++    // library only advises the kernel about it.
++    let rc = (table.punch_hole)(addr as u64, len as u64, flags);
++    if rc == 0 {
++        Ok(())
++    } else {
++        PUNCH_ERRORS.fetch_add(1, Relaxed);
++        Err(rc)
++    }
++}
++
++/// Begins the write tracking of `[addr, addr + len)`.
++pub fn uffd_watch(addr: usize, len: usize) -> Result<(), i32> {
++    check_range(addr, len)?;
++    let Some(table) = attach() else {
++        return Err(ENOSYS);
++    };
++    watch_with(table, addr, len)
++}
++
++/// [`uffd_watch`] through `table`, without the checks.
++fn watch_with(table: &PlutoLinuxMmVtable, addr: usize, len: usize) -> Result<(), i32> {
++    // SAFETY: the caller holds the mapping the address lies in.
++    let rc = (table.uffd_watch)(addr as u64, len as u64);
++    (rc == 0).then_some(()).ok_or(rc)
++}
++
++/// Stops the write tracking of `[addr, addr + len)`.
++pub fn uffd_unwatch(addr: usize, len: usize) -> Result<(), i32> {
++    check_range(addr, len)?;
++    let Some(table) = attach() else {
++        return Err(ENOSYS);
++    };
++    unwatch_with(table, addr, len)
++}
++
++/// [`uffd_unwatch`] through `table`, without the checks.
++fn unwatch_with(table: &PlutoLinuxMmVtable, addr: usize, len: usize) -> Result<(), i32> {
++    // SAFETY: as `watch_with`.
++    let rc = (table.uffd_unwatch)(addr as u64, len as u64);
++    (rc == 0).then_some(()).ok_or(rc)
++}
++
++/// The kernel pages of `[addr, addr + len)` written since the range was
++/// watched or last scanned, in address order, into `out_addrs`: how many
++/// were named, and whether there were more than fit (then `out_addrs`
++/// holds the first ones, in order: a caller resumes after the last one,
++/// and misses none). `Err` when the bridge refuses or fails.
++pub fn uffd_scan(addr: usize, len: usize, out_addrs: &mut [u64]) -> Result<(usize, bool), i32> {
++    check_range(addr, len)?;
++    if out_addrs.is_empty() {
++        return Err(EINVAL);
++    }
++    let Some(table) = attach() else {
++        return Err(ENOSYS);
++    };
++    scan_with(table, addr, len, out_addrs)
++}
++
++/// [`uffd_scan`] through `table`, without the checks.
++fn scan_with(table: &PlutoLinuxMmVtable, addr: usize, len: usize, out: &mut [u64]) -> Result<(usize, bool), i32> {
++    use std::sync::atomic::Ordering::Relaxed;
++    let mut count: u32 = 0;
++    UFFD_SCANS.fetch_add(1, Relaxed);
++    // SAFETY: `out` holds `out.len()` writable u64s; the library writes at
++    // most that many addresses and the number of them into `count`.
++    let rc = (table.uffd_scan)(addr as u64, len as u64, out.as_mut_ptr(), out.len() as u32, &mut count);
++    let count = (count as usize).min(out.len());
++    UFFD_DIRTY_PAGES.fetch_add(count as u64, Relaxed);
++    match rc {
++        0 => Ok((count, false)),
++        1 => Ok((count, true)),
++        // Anything else is the library saying no, or a contract it does
++        // not keep (never a number of pages: the count is in `count`).
++        rc => Err(rc),
++    }
++}
++
++/// A hugepage hint on `[addr, addr + len)` (`enable`: on or off).
++pub fn hint_hugepage(addr: usize, len: usize, enable: bool) -> Result<(), i32> {
++    check_range(addr, len)?;
++    let Some(table) = attach() else {
++        return Err(ENOSYS);
++    };
++    // SAFETY: the caller holds the mapping the address lies in.
++    let rc = (table.hint_hugepage)(addr as u64, len as u64, u32::from(enable));
++    (rc == 0).then_some(()).ok_or(rc)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const INVAL: i32 = -22;
++    const NOSYS: i32 = -38;
++
++    extern "win64" fn ok(_: u64, _: u64, _: u32) -> i32 {
++        0
++    }
++
++    extern "win64" fn ok2(_: u64, _: u64) -> i32 {
++        0
++    }
++
++    extern "win64" fn fail2(_: u64, _: u64) -> i32 {
++        INVAL
++    }
++
++    extern "win64" fn fail3(_: u64, _: u64, _: u32) -> i32 {
++        INVAL
++    }
++
++    extern "win64" fn huge(_: u64, _: u64, _: u32) -> i32 {
++        0
++    }
++
++    extern "win64" fn scan_none(_addr: u64, _len: u64, _out: *mut u64, _max: u32, count: *mut u32) -> i32 {
++        unsafe { *count = 0 };
++        0
++    }
++
++    extern "win64" fn scan_two(addr: u64, _len: u64, out: *mut u64, max: u32, count: *mut u32) -> i32 {
++        unsafe {
++            let n = (max as usize).min(2);
++            for k in 0..n {
++                *out.add(k) = addr + k as u64 * 4096;
++            }
++            *count = n as u32;
++        }
++        0
++    }
++
++    extern "win64" fn scan_truncated(addr: u64, _len: u64, out: *mut u64, max: u32, count: *mut u32) -> i32 {
++        unsafe {
++            for k in 0..max as usize {
++                *out.add(k) = addr + k as u64 * 4096;
++            }
++            *count = max;
++        }
++        1
++    }
++
++    extern "win64" fn scan_err(_: u64, _: u64, _: *mut u64, _: u32, count: *mut u32) -> i32 {
++        unsafe { *count = 0 };
++        -5 // EIO
++    }
++
++    /// A vtable of plain functions, leaked so its address is a stable one,
++    /// with `self_addr` told where it is.
++    fn fake(
++        punch: extern "win64" fn(u64, u64, u32) -> i32,
++        watch: extern "win64" fn(u64, u64) -> i32,
++        unwatch: extern "win64" fn(u64, u64) -> i32,
++        scan: extern "win64" fn(u64, u64, *mut u64, u32, *mut u32) -> i32,
++    ) -> &'static mut PlutoLinuxMmVtable {
++        let table: &'static mut PlutoLinuxMmVtable = Box::leak(Box::new(PlutoLinuxMmVtable {
++            magic: PLUTO_LINUX_MM_MAGIC,
++            version: PLUTO_LINUX_MM_VERSION,
++            capabilities: PLUTO_MM_CAP_PUNCH_HOLE | PLUTO_MM_CAP_UFFD_SCAN | PLUTO_MM_CAP_HUGEPAGE,
++            self_addr: 0,
++            punch_hole: punch,
++            uffd_watch: watch,
++            uffd_unwatch: unwatch,
++            uffd_scan: scan,
++            hint_hugepage: huge,
++        }));
++        table.self_addr = (table as *const PlutoLinuxMmVtable) as u64;
++        table
++    }
++
++    #[test]
++    fn hex_addresses_are_parsed_strictly() {
++        assert_eq!(parse_hex("0x1000"), Some(0x1000));
++        assert_eq!(parse_hex("0X1000"), Some(0x1000));
++        assert_eq!(parse_hex("1000"), Some(0x1000));
++        assert_eq!(parse_hex(" 0x1f "), Some(0x1f));
++        assert_eq!(parse_hex("ffffffffffffffff"), Some(u64::MAX));
++        assert_eq!(parse_hex(""), None);
++        assert_eq!(parse_hex("0x"), None);
++        assert_eq!(parse_hex("0xzz"), None);
++        assert_eq!(parse_hex("-0x10"), None);
++        assert_eq!(parse_hex("+0x10"), None);
++        assert_eq!(parse_hex("0x10 20"), None);
++        assert_eq!(parse_hex("0xFFFFFFFFFFFFFFFFF"), None); // past u64
++    }
++
++    #[test]
++    fn vtable_is_loaded_and_checked() {
++        let table = fake(ok, ok2, ok2, scan_none);
++        let at = table as *const PlutoLinuxMmVtable as u64;
++        let found = load(Some(&format!("{at:#x}"))).expect("a good vtable loads");
++        assert_eq!(found.capabilities, table.capabilities);
++        assert_eq!(found.self_addr, at);
++        // Plain hex says the same.
++        assert!(load(Some(&format!("{at}"))).is_some());
++        // A tampered vtable is refused, each check its own.
++        let want = table.magic;
++        table.magic = 0;
++        assert!(load(Some(&format!("{at:#x}"))).is_none(), "magic");
++        table.magic = want;
++        table.version = 2;
++        assert!(load(Some(&format!("{at:#x}"))).is_none(), "version");
++        table.version = PLUTO_LINUX_MM_VERSION;
++        table.self_addr = at + 8;
++        assert!(load(Some(&format!("{at:#x}"))).is_none(), "self_addr");
++        table.self_addr = at;
++        assert!(load(Some(&format!("{at:#x}"))).is_some(), "put right again");
++    }
++
++    #[test]
++    fn bad_addresses_are_refused_before_any_read() {
++        let table = fake(ok, ok2, ok2, scan_none);
++        let at = table as *const PlutoLinuxMmVtable as u64;
++        // Not 8-byte aligned.
++        assert!(load(Some(&format!("{:#x}", at + 4))).is_none());
++        // In the kernel half of the address space (never dereferenced).
++        assert!(load(Some(&format!("{:#x}", at | 0x8000_0000_0000_0000))).is_none());
++        // Null.
++        assert!(load(Some("0x0")).is_none());
++        // Unset says nothing.
++        assert!(load(None).is_none());
++    }
++
++    #[test]
++    fn punch_goes_through_and_is_counted() {
++        let before = stats();
++        let table = fake(ok, ok2, ok2, scan_none);
++        assert_eq!(punch_with(table, 0x1000, 4096, 0), Ok(()));
++        assert_eq!(punch_with(table, 0x1000, 4096, PLUTO_MM_PUNCH_FALLBACK_DONTNEED), Ok(()));
++        // A failed punch is counted (the checks of the arguments are the
++        // public `punch_hole`'s, not this one's).
++        let table = fake(fail3, ok2, ok2, scan_none);
++        assert_eq!(punch_with(table, 0x1000, 4096, 0), Err(INVAL));
++        let after = stats();
++        assert_eq!(after.punch_calls - before.punch_calls, 3);
++        assert_eq!(after.punch_bytes - before.punch_bytes, 3 * 4096);
++        assert_eq!(after.punch_errors - before.punch_errors, 1);
++    }
++
++    #[test]
++    fn ranges_are_checked_before_any_call() {
++        // These answer before the bridge is asked about anything, so they
++        // hold whatever the variable says.
++        assert_eq!(punch_hole(0x1001, 4096, false), Err(EINVAL));
++        assert_eq!(punch_hole(0x1000, 0, false), Err(EINVAL));
++        assert_eq!(punch_hole(0x1000, 4097, false), Err(EINVAL));
++        assert_eq!(punch_hole(usize::MAX - 4095, 4096, false), Err(EINVAL));
++        assert_eq!(uffd_watch(0x1001, 4096), Err(EINVAL));
++        assert_eq!(uffd_unwatch(0x1000, 0), Err(EINVAL));
++        assert_eq!(hint_hugepage(0x1000, 4097, true), Err(EINVAL));
++        // A good range without the bridge attached (the variable is not set
++        // in test runs).
++        assert_eq!(punch_hole(0x1000, 4096, false), Err(NOSYS));
++    }
++
++    #[test]
++    fn scans_answer_as_the_vtable_says() {
++        let table = fake(ok, ok2, ok2, scan_none);
++        assert_eq!(scan_with(table, 0x1000, 4096, &mut [0u64; 4]), Ok((0, false)));
++
++        let table = fake(ok, ok2, ok2, scan_two);
++        let mut out = [0u64; 4];
++        assert_eq!(scan_with(table, 0x2000, 4096, &mut out), Ok((2, false)));
++        assert_eq!(&out[..2], &[0x2000, 0x2000 + 4096]);
++
++        let table = fake(ok, ok2, ok2, scan_truncated);
++        let mut out = [0u64; 3];
++        assert_eq!(scan_with(table, 0x3000, 4096, &mut out), Ok((3, true)));
++        assert_eq!(&out, &[0x3000, 0x3000 + 4096, 0x3000 + 2 * 4096]);
++
++        let table = fake(ok, ok2, ok2, scan_err);
++        assert_eq!(scan_with(table, 0x1000, 4096, &mut [0u64; 4]), Err(-5));
++        // A count past the room is cut to it, not trusted.
++        let table = fake(ok, ok2, ok2, scan_truncated);
++        let mut out = [0u64; 2];
++        assert_eq!(scan_with(table, 0x4000, 4096, &mut out), Ok((2, true)));
++    }
++
++    #[test]
++    fn watch_and_unwatch_say_whether_it_worked() {
++        let table = fake(ok, ok2, ok2, scan_none);
++        assert_eq!(watch_with(table, 0x1000, 4096), Ok(()));
++        assert_eq!(unwatch_with(table, 0x1000, 4096), Ok(()));
++        let table = fake(ok, fail2, fail2, scan_none);
++        assert_eq!(watch_with(table, 0x1000, 4096), Err(INVAL));
++        assert_eq!(unwatch_with(table, 0x1000, 4096), Err(INVAL));
++    }
++
++    #[test]
++    fn the_bridge_is_off_in_tests() {
++        // Nothing sets the variable in test runs, and nothing here does
++        // either: the bridge answers as absent.
++        assert!(!available());
++        assert_eq!(capabilities(), 0);
++    }
++}
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -494,9 +494,20 @@
+ /// The pages of `[first, last)` the kernel says were written since it was
+ /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
+ /// memory of one reservation. The caller holds the range ([`Asking`]).
+-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
++/// `views`: the range may be view memory (guarded by our hand), which is
++/// asked of the kernel but never given to the uffd path
++/// ([`uffd_written_or_register`]).
++fn kernel_written(first: usize, last: usize, views: bool) -> Option<Vec<(usize, u16)>> {
+     use windows_sys::Win32::System::Memory::GetWriteWatch;
+     const WRITE_WATCH_FLAG_RESET: u32 = 1;
++    // `PLUTO_UFFD_WATCH=1`: a range registered with the bridge ([`linux_mm`])
++    // is asked through its uffd scan; a first ask of a range registers it,
++    // its own answer still coming from the kernel asking below, which
++    // covers everything written up to then (nothing written since is
++    // missed: the watch went on first).
++    if let Some(pages) = uffd_written_or_register(first, last, views) {
++        return Some(pages);
++    }
+     FOUND.with(|found| {
+         let mut found = found.borrow_mut();
+         let mut count = (last - first) * PAGE / KERNEL_PAGE;
+@@ -554,6 +565,316 @@
+     })
+ }
+ 
++/// `PLUTO_UFFD_WATCH=1` (default OFF): the write-watch askings of ranges
++/// the bridge ([`linux_mm`], `PLUTO_LINUX_MM_VTABLE`) watches are answered
++/// by its uffd scan instead of `GetWriteWatch`, which walks the page
++/// tables of the whole range whatever was written in it. A range is
++/// registered at its first ask and stays so until its memory is unmapped,
++/// freed or mapped anew ([`title_memory_unmapping`], [`title_memory_freed`],
++/// [`title_memory_remapped`]). A scan that fails falls back to the kernel
++/// asking, counted and said once; after [`UFFD_TRIES`] failures the path
++/// is off for the rest of the run.
++pub(crate) fn uffd_watch_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_UFFD_WATCH").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("write-watch askings answered by the linux_mm bridge's uffd scan where registered (PLUTO_UFFD_WATCH=1)");
++        }
++        on
++    })
++}
++
++/// The ranges the bridge watches, by start (ends exclusive). Registration
++/// and unregistration of overlapping askings stand one behind the other
++/// ([`Asking`]); the unmapping hooks do not ask, and what they unregister
++/// cannot be asked about again (its pages are gone or new).
++static UFFD_RANGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
++
++/// Said once, of the first failure of the bridge.
++static UFFD_SAID: std::sync::Once = std::sync::Once::new();
++/// Times the bridge failed; from [`UFFD_TRIES`] on, the kernel asking
++/// answers everything.
++static UFFD_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++/// The failures the uffd path is given [`UFFD_TRIES`]: eight.
++const UFFD_TRIES: u64 = 8;
++
++thread_local! {
++    /// Room for the bridge's scan answers (as [`FOUND`], for its scan).
++    static FOUND_UFFD: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// Whether the bridge can be asked (it is there for scans, and it has not
++/// failed [`UFFD_TRIES`] times).
++fn uffd_able() -> bool {
++    crate::linux_mm::capabilities() & crate::linux_mm::PLUTO_MM_CAP_UFFD_SCAN != 0
++        && UFFD_FAILED.load(std::sync::atomic::Ordering::Relaxed) < UFFD_TRIES
++}
++
++/// The uffd part of [`kernel_written`]: `Some(pages)` when the answer came
++/// from the bridge's scan; `None` when the kernel asking is to answer
++/// (whether because the switch is off, the bridge is not there, or the
++/// range's first ask registers it: the watch goes on before the kernel
++/// asking, so nothing written up to then is missed). `views`: memory that
++/// may be view memory (guarded by our hand) is never registered — the
++/// bridge's write protection is not ours to lay over the guards' — nor
++/// asked through the scan; what is registered lies in write-watched
++/// memory of one reservation ([`kernel_written`]).
++fn uffd_written_or_register(first: usize, last: usize, views: bool) -> Option<Vec<(usize, u16)>> {
++    if !uffd_watch_on() {
++        return None;
++    }
++    let (at, len) = (first * PAGE, (last - first) * PAGE);
++    if uffd_registered(at, len) {
++        if !uffd_able() {
++            return None;
++        }
++        return match uffd_written(first, last) {
++            Some(pages) => Some(pages),
++            None => {
++                // The scan failed (counted, said): the range is watched no
++                // more, and the kernel asking answers this once.
++                uffd_unregister(at, at + len);
++                None
++            }
++        };
++    }
++    if !views && uffd_able() {
++        uffd_register(at, len);
++    }
++    None
++}
++
++/// The pages of `[first, last)` the bridge says were written since the
++/// range was watched or last scanned, in order, each once with its parts;
++/// `None` when it fails (the caller falls back to the kernel asking and
++/// unregisters).
++fn uffd_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
++    let mut out: Vec<(usize, u16)> = Vec::new();
++    #[cfg(feature = "diagnostics")]
++    let started = std::time::Instant::now();
++    let done = FOUND_UFFD.with(|found| {
++        let mut found = found.borrow_mut();
++        scan_loop(
++            first * PAGE,
++            last * PAGE,
++            &mut found,
++            &mut out,
++            &mut |at, len, buf| crate::linux_mm::uffd_scan(at, len, buf),
++        )
++    });
++    #[cfg(feature = "diagnostics")]
++    {
++        let us = started.elapsed().as_micros() as u64;
++        use crate::copystat::{C, add};
++        match done {
++            Ok(()) => {
++                add(C::Watches, 1);
++                add(C::WatchUs, us);
++                slow(us);
++                tally(0, 1);
++                tally(1, ((last - first) * (PAGE >> 10)) as u64);
++                // As the kernel asking's 4 KiB count, as near as the merged
++                // 64 KiB pages say it (whole ones say 16).
++                tally(12, out.iter().map(|&(_, parts)| parts.count_ones() as u64).sum());
++            }
++            Err(_) => tally(10, 1),
++        }
++    }
++    match done {
++        Ok(()) => {
++            if watch_texture_recheck() {
++                for (from, to) in wake_ranges(&out) {
++                    // As the kernel asking's wake ([`kernel_written`]): no
++                    // new lock of ours.
++                    crate::descriptor::host::remapped(from, to - from);
++                }
++            }
++            Some(out)
++        }
++        Err(rc) => {
++            crate::linux_mm::note_uffd_fallback();
++            uffd_failure(first * PAGE, last * PAGE, rc);
++            None
++        }
++    }
++}
++
++/// The scan loop, mockable for tests: asks `scan` for the pages of
++/// `[cur, end)` written since the range was watched, over and over from
++/// just after the last page named, until the answer is not truncated —
++/// so no written page is named twice or missed, whatever the buffer held.
++/// `Err` carries what made the bridge fail (the caller falls back).
++fn scan_loop(
++    mut cur: usize,
++    end: usize,
++    buf: &mut Vec<u64>,
++    out: &mut Vec<(usize, u16)>,
++    scan: &mut dyn FnMut(usize, usize, &mut Vec<u64>) -> Result<(usize, bool), i32>,
++) -> Result<(), i32> {
++    while cur < end {
++        let cap = (end - cur) / KERNEL_PAGE;
++        if buf.len() < cap {
++            buf.resize(cap, 0);
++        }
++        let (count, truncated) = scan(cur, end - cur, buf)?;
++        for &at in &buf[..count] {
++            let at = at as usize;
++            let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
++            match out.last_mut() {
++                Some((last, parts)) if *last == page => *parts |= part,
++                _ => out.push((page, part)),
++            }
++        }
++        if !truncated {
++            return Ok(());
++        }
++        // Truncated: the pages named were the first ones in order. Resume
++        // after the last named page; nothing of it is scanned twice (the
++        // bridge forgets a page it named), and nothing after it is missed.
++        let last_at = match count.checked_sub(1).and_then(|i| buf.get(i)) {
++            Some(&last_at) => last_at,
++            None => {
++                // Truncated, and nothing named to resume after.
++                return Err(crate::linux_mm::EINVAL);
++            }
++        };
++        let next = last_at as usize + KERNEL_PAGE;
++        if next <= cur {
++            // The bridge named a page from before the one asked from: its
++            // contract is broken; fall back rather than spin.
++            return Err(crate::linux_mm::EINVAL);
++        }
++        if next >= end {
++            return Ok(());
++        }
++        cur = next;
++    }
++    Ok(())
++}
++
++/// A failure of the bridge: said once, counted. After [`UFFD_TRIES`] of
++/// them the uffd path stays off ([`uffd_able`]).
++fn uffd_failure(first: usize, last: usize, rc: i32) {
++    use std::sync::atomic::Ordering::Relaxed;
++    UFFD_SAID.call_once(|| {
++        tracing::warn!(
++            rc,
++            at = format_args!("{:#x}", first),
++            len = last - first,
++            "the uffd write-watch path failed once; the kernel asking answers until it works again (PLUTO_UFFD_WATCH=1)"
++        );
++    });
++    let n = UFFD_FAILED.fetch_add(1, Relaxed) + 1;
++    if n == UFFD_TRIES {
++        tracing::info!(
++            n,
++            "the uffd write-watch path is given up for the rest of the run (PLUTO_UFFD_WATCH=1)"
++        );
++    }
++}
++
++/// Whether `[at, at + len)` is watched: one registered interval holds all
++/// of it.
++fn uffd_registered(at: usize, len: usize) -> bool {
++    if len == 0 {
++        return false;
++    }
++    let end = at.saturating_add(len);
++    let r = UFFD_RANGES.lock().unwrap_or_else(|e| e.into_inner());
++    r.range(..=at).next_back().is_some_and(|(&start, &stop)| start <= at && end <= stop)
++}
++
++/// Watches `[at, at + len)` with the bridge. The registered intervals that
++/// overlap or touch it are swallowed into one ([`uffd_merged`]): what is
++/// watched stands watched, and the union covers it all. A range the
++/// bridge refuses (memory partly uncommitted, a view it must not take) is
++/// left to the kernel asking, said a few times; only a failing scan
++/// ([`uffd_failure`]) counts towards giving the path up, for a range that
++/// was watched once and then broke.
++fn uffd_register(at: usize, len: usize) {
++    if len == 0 {
++        return;
++    }
++    let end = at.saturating_add(len);
++    match crate::linux_mm::uffd_watch(at, len) {
++        Ok(()) => {
++            let mut r = UFFD_RANGES.lock().unwrap_or_else(|e| e.into_inner());
++            uffd_merged(&mut r, at, end);
++        }
++        Err(rc) => uffd_refused("watch", rc, at, len),
++    }
++}
++
++/// A bridge call refused (a range it does not watch, one it cannot stop
++/// watching): said a few times, and never counted ([`uffd_failure`] counts
++/// what broke after working once).
++fn uffd_refused(what: &str, rc: i32, at: usize, len: usize) {
++    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
++        tracing::info!(
++            rc,
++            what,
++            at = format_args!("{at:#x}"),
++            len,
++            "the bridge does not take this range; the kernel asking answers it (PLUTO_UFFD_WATCH=1)"
++        );
++    }
++}
++
++/// Swallows the registered intervals that overlap or touch `[at, end)` and
++/// puts the union in. Pure, for tests; [`uffd_register`] locks around it.
++fn uffd_merged(r: &mut BTreeMap<usize, usize>, at: usize, end: usize) {
++    let (mut start, mut stop) = (at, end);
++    while let Some((&s, &e)) = r.range(..=stop).next_back() {
++        if e < start {
++            break;
++        }
++        r.remove(&s);
++        start = start.min(s);
++        stop = stop.max(e);
++    }
++    r.insert(start, stop);
++}
++
++/// Unwatches what is registered over `[at, end)`: the memory there is
++/// unmapped, freed or mapped anew, so what the bridge saw of it is stale.
++/// A half-overlapped interval is unwatched whole: its next ask registers
++/// it again ([`kernel_written`]), its answer coming from the kernel
++/// asking that once.
++fn uffd_unregister(at: usize, end: usize) {
++    if at >= end {
++        return;
++    }
++    let gone = {
++        let mut r = UFFD_RANGES.lock().unwrap_or_else(|e| e.into_inner());
++        uffd_gone(&mut r, at, end)
++    };
++    for (start, stop) in gone {
++        if let Err(rc) = crate::linux_mm::uffd_unwatch(start, stop - start) {
++            uffd_refused("unwatch", rc, start, stop - start);
++        }
++    }
++}
++
++/// Takes the registered intervals that overlap `[at, end)` out. Pure, for
++/// tests; [`uffd_unregister`] locks around it.
++fn uffd_gone(r: &mut BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, usize)> {
++    let starts: Vec<usize> = r.range(..end).filter(|&(_, &e)| e > at).map(|(&s, _)| s).collect();
++    starts.into_iter().filter_map(|s| r.remove(&s).map(|e| (s, e))).collect()
++}
++
++/// [`title_memory_freed`] with no length frees the whole allocation at
++/// `at`: its end is asked of the host ([`allocation_end`]); nothing is
++/// unregistered when the host does not name it.
++fn uffd_forget(at: usize, len: usize) {
++    if !uffd_watch_on() {
++        return;
++    }
++    let end = if len == 0 { allocation_end(at, at) } else { at.saturating_add(len) };
++    uffd_unregister(at, end);
++}
++
+ /// Ranges of one submission closer than this are asked about together:
+ /// walking the pages between them costs less than another kernel call (a
+ /// call that resets written pages costs 30-70 microseconds whatever the
+@@ -840,7 +1161,7 @@
+         let pos = ahead.partition_point(|&(a, _)| a <= first);
+         let covered = (pos > 0 && ahead[pos - 1].1 >= last)
+             || extra.iter().any(|&(a, b)| a <= first && last <= b);
+-        if !covered && let Some(pages) = kernel_written(first, last) {
++        if !covered && let Some(pages) = kernel_written(first, last, true) {
+             written.extend(pages);
+             extra.push((first, last));
+             if extra.len() >= 16 {
+@@ -929,7 +1250,7 @@
+     }
+     let first = pieces[0].0;
+     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+-    if let Some(pages) = kernel_written(first, last) {
++    if let Some(pages) = kernel_written(first, last, true) {
+         written.extend(pages);
+         asked.push((first, last));
+         return;
+@@ -1004,7 +1325,7 @@
+     let mut guards_asked = false;
+     // (View memory read-only by our hand: the kernel would refuse.)
+     let refused = guarded && light() && PROTECTED.any(first, last);
+-    let pages = match if refused { None } else { kernel_written(first, last) } {
++    let pages = match if refused { None } else { kernel_written(first, last, guarded) } {
+         Some(pages) => pages,
+         None => {
+             guards_asked = true;
+@@ -3440,6 +3761,9 @@
+ /// neither guarded nor writable) and a kernel read into it fail, so the
+ /// write access is given back.
+ pub fn title_memory_remapped(at: usize, len: usize) {
++    // The bridge's watched state there is stale (the memory is mapped
++    // anew): unwatched, and registered again at the next ask of it.
++    uffd_forget(at, len);
+     forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+     crate::texback::remapped(at, len);
+     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+@@ -3451,6 +3775,9 @@
+ /// before the unmapping would leave the address guarded, clean and known by
+ /// its bits ([`PUBLISHED`]) with no view behind it.
+ pub fn title_memory_unmapping(at: usize, len: usize) {
++    // The bridge's watched state there is stale: unwatched first, before
++    // any lock of ours is taken for the change.
++    uffd_forget(at, len);
+     forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+     crate::texback::remapped(at, len);
+     let mut g = title_memory_changed(at, len);
+@@ -3476,6 +3803,9 @@
+ /// was noted of its blocks (guarded, clean, absent) would be taken for true
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
++    // The bridge's watched state there is stale: unwatched first (no
++    // length: the whole allocation at `at`, whose end the host names).
++    uffd_forget(at, len);
+     journal_forgot(at, if len == 0 { usize::MAX - at } else { len });
+     placeholders_freed(at, len);
+     crate::shadow::write_combined_freed(at, len);
+@@ -6050,3 +6380,261 @@
+         assert!(j.cells_clean_since(32, 48, 25));
+     }
+ }
++
++/// The uffd watch path's bookkeeping and its scan loop, pure (no bridge,
++/// no kernel memory): registration tracking and truncated scans.
++#[cfg(test)]
++mod uffd_watch_tests {
++    use super::*;
++
++    /// A window of addresses nothing else in the tests uses.
++    const BASE: usize = 0x5000_0000_0000;
++
++    fn at(k: usize) -> usize {
++        BASE + k * PAGE
++    }
++
++    #[test]
++    fn registration_merges_touching_intervals() {
++        let mut r: BTreeMap<usize, usize> = BTreeMap::new();
++        uffd_merged(&mut r, at(0), at(2));
++        assert_eq!(r.get(&at(0)), Some(&at(2)));
++        // Touching at the end is swallowed into one.
++        uffd_merged(&mut r, at(2), at(5));
++        assert_eq!(r.get(&at(0)), Some(&at(5)));
++        assert_eq!(r.len(), 1);
++        // Overlapping is swallowed too.
++        uffd_merged(&mut r, at(4), at(9));
++        assert_eq!(r.get(&at(0)), Some(&at(9)));
++        assert_eq!(r.len(), 1);
++        // A gap keeps intervals apart.
++        uffd_merged(&mut r, at(20), at(21));
++        assert_eq!(r.len(), 2);
++        // One covered whole by a new one leaves the union.
++        uffd_merged(&mut r, at(0), at(30));
++        assert_eq!(r.get(&at(0)), Some(&at(30)));
++        assert_eq!(r.len(), 1);
++    }
++
++    #[test]
++    fn unregistration_takes_the_overlapping_whole() {
++        let mut r: BTreeMap<usize, usize> = BTreeMap::new();
++        uffd_merged(&mut r, at(0), at(4));
++        uffd_merged(&mut r, at(5), at(8));
++        uffd_merged(&mut r, at(10), at(12));
++        // Nothing of [at(20), ...) is touched.
++        assert!(uffd_gone(&mut r, at(20), at(30)).is_empty());
++        // The middle one goes, the others stay.
++        assert_eq!(uffd_gone(&mut r, at(5), at(6)), vec![(at(5), at(8))]);
++        assert_eq!(r.get(&at(0)), Some(&at(4)));
++        assert!(r.get(&at(5)).is_none());
++        assert_eq!(r.get(&at(10)), Some(&at(12)));
++        // A range over two intervals takes both.
++        assert_eq!(
++            uffd_gone(&mut r, at(3), at(11)),
++            vec![(at(0), at(4)), (at(10), at(12))]
++        );
++        assert!(r.is_empty());
++        // An interval ending where the range begins stays.
++        uffd_merged(&mut r, at(0), at(4));
++        assert!(uffd_gone(&mut r, at(4), at(9)).is_empty());
++        assert_eq!(r.get(&at(0)), Some(&at(4)));
++    }
++
++    #[test]
++    fn containment_is_asked_of_the_map() {
++        let mut r: BTreeMap<usize, usize> = BTreeMap::new();
++        r.insert(at(0), at(4));
++        // Whole inside: watched (as `uffd_registered` asks).
++        assert!(r.range(..=at(1)).next_back().is_some_and(|(&s, &e)| s <= at(1) && at(3) <= e));
++        // Reaching past its end: not.
++        assert!(!r.range(..=at(3)).next_back().is_some_and(|(&s, &e)| s <= at(3) && at(5) <= e));
++        // Before it: not.
++        assert!(r.range(..=BASE).next_back().is_none());
++    }
++
++    /// A mock scan: the pages written are named in order, up to `room` of
++    /// them each time, and forgotten once named; past the room (or the
++    /// room the caller's buffer holds) the answer is truncated. From
++    /// `fail_from` scans on it refuses.
++    struct Mock {
++        dirty: std::collections::BTreeSet<u64>,
++        room: usize,
++        fail_from: usize,
++        asked: Vec<(usize, usize)>,
++        calls: usize,
++    }
++
++    impl Mock {
++        fn scan(&mut self, at: usize, len: usize, buf: &mut Vec<u64>) -> Result<(usize, bool), i32> {
++            self.asked.push((at, len));
++            self.calls += 1;
++            if self.calls > self.fail_from {
++                return Err(-5); // EIO, as the bridge would say
++            }
++            let cap = len / KERNEL_PAGE;
++            let named: Vec<u64> = self
++                .dirty
++                .range(at as u64..at.saturating_add(len) as u64)
++                .copied()
++                .take(self.room.min(cap).min(buf.len()))
++                .collect();
++            let truncated =
++                self.dirty.range(at as u64..at.saturating_add(len) as u64).count() > named.len();
++            buf[..named.len()].copy_from_slice(&named);
++            // The bridge forgets a page it named.
++            for a in &named {
++                self.dirty.remove(a);
++            }
++            Ok((named.len(), truncated))
++        }
++    }
++
++    #[test]
++    fn truncated_scans_miss_no_page_and_name_none_twice() {
++        // Dirty 4 KiB pages, all inside one 64 KiB page, spread wider than
++        // the room: the loop resumes after the last page named until the
++        // answer is not truncated, and every part named stands in the
++        // answer, each once.
++        let mut mock = Mock {
++            dirty: (1..=7).map(|k| 0x1000_0000 + k as u64 * KERNEL_PAGE as u64).collect(),
++            room: 3,
++            fail_from: usize::MAX,
++            asked: Vec::new(),
++            calls: 0,
++        };
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        let first = 0x1000_0000;
++        let end = first + 16 * KERNEL_PAGE;
++        assert_eq!(
++            scan_loop(first, end, &mut buf, &mut out, &mut |at, len, buf| mock.scan(at, len, buf)),
++            Ok(())
++        );
++        // One 64 KiB page entry, its seven named parts ORed in.
++        assert_eq!(out, vec![(first / PAGE, 0b1000_1110)]);
++        // The asks: the first from the start, the second from just after
++        // the last page the first named, and the answer of the second is
++        // not truncated (one page was left).
++        assert_eq!(mock.asked.len(), 2);
++        assert_eq!(mock.asked[0], (first, 16 * KERNEL_PAGE));
++        assert_eq!(mock.asked[1], (first + 4 * KERNEL_PAGE, 12 * KERNEL_PAGE));
++    }
++
++    #[test]
++    fn asks_resume_exactly_after_the_last_named_page() {
++        // Five dirty 4 KiB pages in one 64 KiB page, two named at a time:
++        // one ask after another, from just after the last page named.
++        let mut mock = Mock {
++            dirty: (1..=5).map(|k| 0x1000_0000 + k as u64 * KERNEL_PAGE as u64).collect(),
++            room: 2,
++            fail_from: usize::MAX,
++            asked: Vec::new(),
++            calls: 0,
++        };
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        let first = 0x1000_0000;
++        let end = first + 8 * KERNEL_PAGE;
++        assert_eq!(
++            scan_loop(first, end, &mut buf, &mut out, &mut |at, len, buf| mock.scan(at, len, buf)),
++            Ok(())
++        );
++        assert_eq!(mock.asked.len(), 3);
++        assert_eq!(mock.asked[0], (first, 8 * KERNEL_PAGE));
++        assert_eq!(mock.asked[1], (first + 3 * KERNEL_PAGE, 5 * KERNEL_PAGE));
++        assert_eq!(mock.asked[2], (first + 5 * KERNEL_PAGE, 3 * KERNEL_PAGE));
++        // Their five parts, ORed into the one 64 KiB page they share.
++        assert_eq!(out, vec![(first / PAGE, 0b111_110)]);
++    }
++
++    #[test]
++    fn scans_stop_when_the_bridge_fails() {
++        let mut mock = Mock {
++            dirty: (1..=4).map(|k| 0x2000_0000 + k as u64 * KERNEL_PAGE as u64).collect(),
++            room: 2,
++            fail_from: 1, // the second scan fails
++            asked: Vec::new(),
++            calls: 0,
++        };
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        let first = 0x2000_0000;
++        let end = first + 8 * KERNEL_PAGE;
++        assert_eq!(
++            scan_loop(first, end, &mut buf, &mut out, &mut |at, len, buf| mock.scan(at, len, buf)),
++            Err(-5)
++        );
++        // What the first scan named stands; the caller unregisters.
++        assert!(!out.is_empty());
++        assert_eq!(mock.calls, 2);
++    }
++
++    #[test]
++    fn a_truncated_answer_with_no_page_is_a_failure() {
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        // A bridge that says truncated and names nothing: nothing to
++        // resume after.
++        let mut said_truncated = |_: usize, _: usize, _: &mut Vec<u64>| Ok((0, true));
++        assert_eq!(
++            scan_loop(0x3000_0000, 0x3000_0000 + KERNEL_PAGE, &mut buf, &mut out, &mut said_truncated),
++            Err(crate::linux_mm::EINVAL)
++        );
++    }
++
++    #[test]
++    fn a_scan_that_goes_backwards_is_a_failure() {
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        // The bridge names a page from before the one asked from: no
++        // progress, no spin.
++        let mut backwards = |_: usize, _: usize, buf: &mut Vec<u64>| {
++            buf[0] = 0x1000;
++            Ok((1, true))
++        };
++        assert_eq!(
++            scan_loop(0x5000, 0x5000 + 4 * KERNEL_PAGE, &mut buf, &mut out, &mut backwards),
++            Err(crate::linux_mm::EINVAL)
++        );
++        // And one that resumes past the end is simply done.
++        let mut past = |_: usize, _: usize, buf: &mut Vec<u64>| {
++            buf[0] = 0x9000;
++            Ok((1, true))
++        };
++        assert_eq!(
++            scan_loop(0x5000, 0x5000 + 4 * KERNEL_PAGE, &mut buf, &mut out, &mut past),
++            Ok(())
++        );
++    }
++
++    #[test]
++    fn nothing_to_scan_is_done_at_once() {
++        let mut mock = Mock {
++            dirty: (1..=1).map(|k| 0x6000_0000 + k as u64 * KERNEL_PAGE as u64).collect(),
++            room: 8,
++            fail_from: usize::MAX,
++            asked: Vec::new(),
++            calls: 0,
++        };
++        let mut buf: Vec<u64> = Vec::new();
++        let mut out: Vec<(usize, u16)> = Vec::new();
++        let first = 0x6000_0000;
++        // Nothing to scan: done, nothing asked.
++        assert_eq!(
++            scan_loop(first, first, &mut buf, &mut out, &mut |at, len, buf| mock.scan(at, len, buf)),
++            Ok(())
++        );
++        assert_eq!(mock.calls, 0);
++        // One dirty page: one ask, the page named with the part its
++        // address falls in.
++        assert_eq!(
++            scan_loop(first, first + KERNEL_PAGE, &mut buf, &mut out, &mut |at, len, buf| mock
++                .scan(at, len, buf)),
++            Ok(())
++        );
++        assert_eq!(mock.calls, 1);
++        // The dirty page is the second 4 KiB part of the 64 KiB page.
++        assert_eq!(out, vec![(first / PAGE, 1 << 1)]);
++    }
++}
+diff --git a/crates/pluto-hle/src/modules/xmem.rs b/crates/pluto-hle/src/modules/xmem.rs
+--- a/crates/pluto-hle/src/modules/xmem.rs
++++ b/crates/pluto-hle/src/modules/xmem.rs
+@@ -878,10 +878,134 @@
+     // Dropped without the lock: the last page of a section unmaps its window.
+     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+     drop(table);
++    // With the pages out of the table, no mapping call can show them
++    // again; what views still show them stays readable. With the switch
++    // on (`PLUTO_XMEM_PUNCH_HOLE=1`, default OFF), the memory of what
++    // nothing shows any more is punched out of the section's view before
++    // the slices go ([`punch_freed`]: it holds the sections alive).
++    punch_freed(&gone);
+     drop(gone);
+     1
+ }
+ 
++/// `PLUTO_XMEM_PUNCH_HOLE=1` (default OFF): the memory behind the pages
++/// the title frees goes back to Linux at once, punched out of the
++/// section's kept view ([`Section::window`]) through `libpluto_linux_mm.so`
++/// (`pluto_gpu::linux_mm`), instead of when the section dies. A page is
++/// punched only when nothing shows it any more, and the section has a
++/// view: there is nothing else of ours to punch through, and a page the
++/// title still maps stays readable through its views until unmapped (its
++/// memory is not ours to drop). The page's commit bit is cleared with it:
++/// given out again, it is committed then ([`Section::window`] commits what
++/// misses the bit).
++static PUNCH_ON: LazyLock<bool> = LazyLock::new(|| {
++    let on = std::env::var_os("PLUTO_XMEM_PUNCH_HOLE").is_some_and(|v| v == "1");
++    if on {
++        tracing::info!("freed physical pages are punched out of their sections (PLUTO_XMEM_PUNCH_HOLE=1)");
++    }
++    on
++});
++
++/// Said once, of the first free with the switch on: what the bridge can do.
++static PUNCH_SAID: std::sync::Once = std::sync::Once::new();
++
++/// [`XMemFreePhysicalPages`]'s punch part. `gone` are the slices just out
++/// of the page table, still alive, and so are the sections they hold:
++/// every punch goes through its section's view, which must stand while it
++/// runs. No lock of ours is held ([`SHOWN`] is taken for a read only,
++/// after the page table is let go).
++fn punch_freed(gone: &[Slice]) {
++    if gone.is_empty() || !*PUNCH_ON {
++        return;
++    }
++    let cap = pluto_gpu::linux_mm::capabilities();
++    PUNCH_SAID.call_once(|| {
++        if cap & pluto_gpu::linux_mm::PLUTO_MM_CAP_PUNCH_HOLE != 0 {
++            tracing::info!(capabilities = format_args!("{cap:#x}"), "freed pages are punched through the linux_mm bridge");
++        } else {
++            tracing::info!(capabilities = format_args!("{cap:#x}"), "the linux_mm bridge lacks the punch-hole capability: freed pages keep their memory until their sections die");
++        }
++    });
++    if cap & pluto_gpu::linux_mm::PLUTO_MM_CAP_PUNCH_HOLE == 0 {
++        return;
++    }
++    // The freed pages, by section (its pointer as the key; its `Arc` keeps
++    // it, and the view, alive while the punches run).
++    let mut groups: Vec<(usize, Arc<Section>, Vec<usize>)> = Vec::new();
++    for slice in gone {
++        let at = Arc::as_ptr(&slice.section) as usize;
++        match groups.iter_mut().find(|(key, ..)| *key == at) {
++            Some((_, _, indices)) => indices.push(slice.index),
++            None => groups.push((at, slice.section.clone(), vec![slice.index])),
++        }
++    }
++    // What the title still sees of them, page by page, in one read of the
++    // notes the mapping calls keep; nothing can be mapped over a freed
++    // page again (its number is out of the table), so what this says
++    // holds while the punches run.
++    let runs: Vec<(Arc<Section>, Vec<(usize, usize)>)> = {
++        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
++        groups
++            .into_iter()
++            .filter_map(|(_, section, mut indices)| {
++                if section.window.get().is_none_or(|&base| base == 0) {
++                    return None; // no view of ours: nothing to punch through
++                }
++                let runs: Vec<(usize, usize)> = coalesce_page_runs(&mut indices)
++                    .into_iter()
++                    .filter(|&(first, run)| {
++                        !(first..first + run).any(|page| {
++                            !shown.at(&Slice { section: section.clone(), index: page }).is_empty()
++                        })
++                    })
++                    .collect();
++                (!runs.is_empty()).then(|| (section, runs))
++            })
++            .collect()
++    };
++    for (section, runs) in runs {
++        let Some(&base) = section.window.get() else { continue };
++        for (first, run) in runs {
++            for page in first..first + run {
++                // The bit goes with the punch: the page can be given out
++                // again, and is committed then.
++                section.committed[page / 64].fetch_and(!(1u64 << (page % 64)), Ordering::Release);
++            }
++            // The pages are freed: the bridge drops their memory out of the
++            // section's view, and a later failure only leaves them as they
++            // were (their memory stays until the section dies).
++            if let Err(rc) = pluto_gpu::linux_mm::punch_hole(base + first * PAGE, run * PAGE, false) {
++                static WARNED: AtomicU64 = AtomicU64::new(0);
++                if WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
++                    tracing::warn!(
++                        rc,
++                        first,
++                        run,
++                        at = format_args!("{:#x}", base + first * PAGE),
++                        "punching freed pages failed (their memory stays until the section dies)"
++                    );
++                }
++            }
++        }
++    }
++}
++
++/// Sorts page indices, drops repeats, and folds them into contiguous runs:
++/// the first index of each run and its length. Pure, so it can be tested;
++/// [`punch_freed`] uses it to punch whole runs at once.
++fn coalesce_page_runs(indices: &mut [usize]) -> Vec<(usize, usize)> {
++    indices.sort_unstable();
++    let mut runs: Vec<(usize, usize)> = Vec::new();
++    for &index in indices.iter() {
++        match runs.last_mut() {
++            Some((first, len)) if index >= *first && index < first.saturating_add(*len) => {}
++            Some((first, len)) if first.checked_add(*len) == Some(index) => *len += 1,
++            _ => runs.push((index, 1)),
++        }
++    }
++    runs
++}
++
+ /// A view of our own on consecutive slices of one section, committed and
+ /// writable, unmapped when dropped.
+ struct View {
+@@ -2960,6 +3084,29 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn page_runs_coalesce_sorted_and_clean() {
++        // Empty is empty.
++        assert!(coalesce_page_runs(&mut []).is_empty());
++        // One index, one run.
++        assert_eq!(coalesce_page_runs(&mut [7]), vec![(7, 1)]);
++        // Unsorted, with repeats: folded in order, gaps kept.
++        let mut indices = [9, 3, 4, 9, 5, 11, 3];
++        assert_eq!(coalesce_page_runs(&mut indices), vec![(3, 3), (9, 1), (11, 1)]);
++        // One whole run.
++        let mut indices = [5, 6, 8, 7];
++        assert_eq!(coalesce_page_runs(&mut indices), vec![(5, 4)]);
++        // Nothing left over: the input is sorted (and deduplicated) in
++        // place, whatever the runs.
++        assert_eq!(indices, [5, 6, 7, 8]);
++        // Far apart indices, no run longer than one.
++        let mut indices = [0, 2, 4];
++        assert_eq!(coalesce_page_runs(&mut indices), vec![(0, 1), (2, 1), (4, 1)]);
++        // A run starting at 0 with its neighbour.
++        let mut indices = [1, 0];
++        assert_eq!(coalesce_page_runs(&mut indices), vec![(0, 2)]);
++    }
++
+     fn query(address: *const c_void) -> BasicInformation {
+         // SAFETY: plain data; zero is a valid value.
+         let mut info: BasicInformation = unsafe { std::mem::zeroed() };

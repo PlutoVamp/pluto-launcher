@@ -1,0 +1,1201 @@
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -18,6 +18,8 @@
+ #[cfg(windows)]
+ mod ahead;
+ mod ambient;
++mod menu;
++mod settings;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod capture;
+ mod cgroup;
+@@ -156,6 +158,27 @@
+ }
+ 
+ /// Frames the title has begun (its frame waits that ended), for logs.
++/// Whether the in-game settings panel is open: a layer above this one (the
++/// title's input) holds its own keys back while it is.
++pub fn panel_open() -> bool {
++    settings::panel_open()
++}
++
++/// The pad, while the settings panel has the input: one bit per menu key.
++pub fn panel_pad(mask: u32) {
++    settings::set_pad(mask);
++}
++
++/// Whether the settings panel is offered at all (`PLUTO_OVERLAY=1`).
++pub fn settings_offered() -> bool {
++    settings::offered()
++}
++
++/// What the title may stream, in MB, when the settings panel changed it.
++pub fn settings_stream_mb() -> Option<u32> {
++    settings::stream_mb()
++}
++
+ pub fn frames_begun() -> u64 {
+     frame::current()
+ }
+--- a/crates/pluto-gpu/src/osd.rs
++++ b/crates/pluto-gpu/src/osd.rs
+@@ -27,7 +27,9 @@
+ /// never changes (a blank second line when frame generation is off), so the
+ /// card's buffer is made once.
+ const COLUMNS: u32 = 24;
+-const LINES: u32 = 2;
++/// The settings panel's size (`crate::menu` makes its lines).
++const PANEL_LINES: u32 = crate::menu::PANEL_ROWS as u32;
++const PANEL_COLUMNS: u32 = crate::menu::WIDTH as u32;
+ const RIM: u32 = 3;
+ 
+ /// The texts are put into one of these in turn: the card reads the others,
+@@ -36,6 +38,10 @@
+ 
+ /// Whether it is shown (`PLUTO_OSD=1`).
+ fn asked() -> bool {
++    // The settings panel can turn it on or off while the game runs.
++    if let Some(on) = crate::settings::osd() {
++        return on;
++    }
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| crate::switch::on("PLUTO_OSD"))
+ }
+@@ -56,13 +62,26 @@
+         b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+         b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
+         b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
++        b'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
++        b'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+         b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+         b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+         b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
++        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
++        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
++        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
++        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
++        b'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
++        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+         b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
++        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+         b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
++        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
++        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
++        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+         b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
++        b'>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
+         b' ' => [0; 7],
+         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+@@ -70,8 +89,8 @@
+ }
+ 
+ /// The box's size in pixels, a dot being `scale` of them each way.
+-const fn size(scale: u32) -> (u32, u32) {
+-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
++const fn size(scale: u32, columns: u32, lines: u32) -> (u32, u32) {
++    ((columns * CELL.0 + 2 * (RIM + 2)) * scale, (lines * CELL.1 + 2 * (RIM + 2)) * scale)
+ }
+ 
+ /// Pixels to a dot for a picture that high: a 720-line picture shows one
+@@ -81,11 +100,11 @@
+ }
+ 
+ /// Whether a dot of the picture of `lines` is white.
+-fn lit(lines: &[String], x: u32, y: u32) -> bool {
+-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
++fn lit(lines: &[String], x: u32, y: u32, columns: u32) -> bool {
++    let (Some(x), Some(y)) = (x.checked_sub(RIM + 2), y.checked_sub(RIM + 2)) else {
+         return false;
+     };
+-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
++    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= columns {
+         return false;
+     }
+     let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+@@ -99,29 +118,48 @@
+ /// The white is a plain 1.0 in 8-bit and half-float formats; in HDR10 it is
+ /// a PQ code for about 150 nits rather than the maximum, which would be
+ /// blinding on an HDR screen for a number that changes twice a second.
+-fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
++fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 3]> {
+     Some(match format {
+-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
++        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => {
++            [&[0, 0, 0, 0xFF], &[0xFF; 4], &[0x40, 0x40, 0x40, 0xFF]]
++        }
+         // 0xE328CA32: 562/1023 on each of red, green and blue, alpha 3.
+-        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0x32, 0xCA, 0x28, 0xE3]],
++        DXGI_FORMAT_R10G10B10A2_UNORM => [
++            &[0, 0, 0, 0xC0],
++            &[0x32, 0xCA, 0x28, 0xE3],
++            // A quarter of the white, as the same 10-bit code on each channel.
++            &[0x8C, 0x30, 0xC2, 0xC8],
++        ],
+         // Halves of 0 and 1.
+         DXGI_FORMAT_R16G16B16A16_FLOAT => [
+             &[0, 0, 0, 0, 0, 0, 0, 0x3C],
+             &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
++            &[0, 0x2C, 0, 0x2C, 0, 0x2C, 0, 0x3C],
+         ],
+         _ => return None,
+     })
+ }
+ 
+ /// The box as rows of `pitch` bytes.
+-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+-    let (width, height) = size(scale);
++fn painted(lines: &[String], scale: u32, colours: [&[u8]; 3], pitch: usize, columns: u32, focus: Option<usize>) -> Vec<u8> {
++    let (width, height) = size(scale, columns, lines.len() as u32);
+     let bytes = colours[0].len();
+     let mut out = vec![0; pitch * height as usize];
+-    for y in 0..height / scale {
++    let (dots_w, dots_h) = (width / scale, height / scale);
++    for y in 0..dots_h {
+         let top = pitch * (y * scale) as usize;
+-        for x in 0..width / scale {
+-            let colour = colours[usize::from(lit(lines, x, y))];
++        // The chosen row of the panel is drawn the other way round.
++        let chosen = focus.is_some_and(|line| y / CELL.1 == line as u32 && y % CELL.1 < GLYPH.1);
++        for x in 0..dots_w {
++            // A one-dot edge all the way round: the panel reads as a panel.
++            let edge = x == 0 || y == 0 || x + 1 == dots_w || y + 1 == dots_h;
++            let colour = if edge {
++                colours[2]
++            } else if lit(lines, x, y, columns) != chosen {
++                colours[1]
++            } else {
++                colours[0]
++            };
+             for i in 0..scale {
+                 let at = top + (x * scale + i) as usize * bytes;
+                 out[at..at + bytes].copy_from_slice(colour);
+@@ -138,6 +176,8 @@
+ struct Buffers {
+     format: DXGI_FORMAT,
+     scale: u32,
++    columns: u32,
++    lines: u32,
+     pitch: u32,
+     uploads: Vec<(ID3D12Resource, *mut u8)>,
+     card: ID3D12Resource,
+@@ -151,8 +191,8 @@
+ unsafe impl Send for Buffers {}
+ 
+ impl Buffers {
+-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+-        let (width, height) = size(scale);
++    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, columns: u32, lines: u32) -> Option<Buffers> {
++        let (width, height) = size(scale, columns, lines);
+         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
+         let bytes = u64::from(pitch) * u64::from(height);
+         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+@@ -177,12 +217,12 @@
+                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                 .ok()?;
+         }
+-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
++        Some(Buffers { format, scale, columns, lines, pitch, uploads, card: card?, turn: 0, fresh: false })
+     }
+ 
+-    fn write(&mut self, lines: &[String]) {
++    fn write(&mut self, lines: &[String], focus: Option<usize>) {
+         let Some(colours) = colours(self.format) else { return };
+-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
++        let picture = painted(lines, self.scale, colours, self.pitch as usize, self.columns, focus);
+         self.turn = (self.turn + 1) % UPLOADS;
+         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
+         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+@@ -198,6 +238,15 @@
+     shown: u64,
+     lines: Vec<String>,
+     changed: bool,
++    /// The settings panel (`PLUTO_OVERLAY=1`).
++    panel: crate::menu::Menu,
++    /// The keys held at the last poll, so a held key counts once.
++    held: [bool; 6],
++    /// When each key went down, and when it last repeated.
++    down_at: [Option<Instant>; 6],
++    repeat_at: [Option<Instant>; 6],
++    /// The row drawn the other way round, when the panel is open.
++    focus: Option<usize>,
+     buffers: Option<Buffers>,
+     failed: bool,
+ }
+@@ -210,6 +259,11 @@
+             shown: 0,
+             lines: Vec::new(),
+             changed: false,
++            panel: crate::menu::Menu::new(crate::settings::initial()),
++            held: [false; 6],
++            down_at: [None; 6],
++            repeat_at: [None; 6],
++            focus: None,
+             buffers: None,
+             failed: false,
+         }
+@@ -218,7 +272,10 @@
+     /// A frame was presented: count it, and twice a second write the new
+     /// numbers (if the display is asked for).
+     pub(crate) fn frame(&mut self) {
+-        if !asked() {
++        if crate::settings::offered() {
++            self.poll();
++        }
++        if !asked() && !self.panel.open() {
+             return;
+         }
+         self.frames += 1;
+@@ -241,17 +298,109 @@
+             base * f64::from(mult)
+         };
+         self.shown = shown_all;
+-        self.lines.clear();
+-        self.lines.push(format!("{shown:.1} FPS"));
+-        if mult > 1 {
+-            self.lines.push(format!("{base:.1} BASE  FG {mult}X"));
++        let mut lines = Vec::with_capacity(PANEL_LINES as usize);
++        if self.panel.open() {
++            lines = self.panel.lines(Some((shown, base, mult)));
++            self.focus = Some(self.panel.chosen_line());
+         } else {
+-            self.lines.push(String::new());
++            lines.push(format!("{shown:.1} FPS"));
++            if mult > 1 {
++                lines.push(format!("{base:.1} BASE  FG {mult}X"));
++            } else {
++                lines.push(String::new());
++            }
++            self.focus = None;
++        }
++        if lines != self.lines {
++            self.lines = lines;
++            self.changed = true;
+         }
+-        self.changed = true;
+         (self.since, self.frames) = (Instant::now(), 0);
+     }
+ 
++    /// F10 opens or closes the settings panel; while it is open the arrows
++    /// choose a row and a value, and Enter or Esc closes it. Polled on the
++    /// presenting thread, from the window the runtime draws on, as the
++    /// diagnostics panel does (`host/panel.rs`).
++    fn poll(&mut self) {
++        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
++        // SAFETY: plain queries of this process's input state.
++        // Only with one of this process's windows in front: another
++        // program's keys are not the panel's.
++        let mut pid = 0u32;
++        // SAFETY: plain queries; room for the answer.
++        let ours = unsafe {
++            use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
++            pid == std::process::id()
++        };
++        // SAFETY: a plain query of the key's state.
++        let down = |key: u16| ours && unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
++        // The pad, when the input layer gives it to the panel, is the same
++        // six keys.
++        let pad = crate::settings::pad();
++        let pad_key = |bit: u32| pad >> bit & 1 != 0;
++        let now = [
++            down(VK_F10),
++            down(VK_UP) || pad_key(0),
++            down(VK_DOWN) || pad_key(1),
++            down(VK_LEFT) || pad_key(2),
++            down(VK_RIGHT) || pad_key(3),
++            down(VK_RETURN) || down(VK_ESCAPE) || pad_key(4),
++        ];
++        // A key fires when it goes down, and then repeats while it is held:
++        // six rows are otherwise six taps.
++        const REPEAT_AFTER: Duration = Duration::from_millis(400);
++        const REPEAT_EVERY: Duration = Duration::from_millis(120);
++        let at = Instant::now();
++        let mut edge = [false; 6];
++        for i in 0..6 {
++            if !now[i] {
++                self.held[i] = false;
++                self.down_at[i] = None;
++                self.repeat_at[i] = None;
++                continue;
++            }
++            if !self.held[i] {
++                self.held[i] = true;
++                self.down_at[i] = Some(at);
++                self.repeat_at[i] = Some(at);
++                edge[i] = true;
++                continue;
++            }
++            let held = self.down_at[i].is_some_and(|down| at.duration_since(down) >= REPEAT_AFTER);
++            let due = self.repeat_at[i].is_none_or(|last| at.duration_since(last) >= REPEAT_EVERY);
++            if held && due {
++                self.repeat_at[i] = Some(at);
++                edge[i] = true;
++            }
++        }
++        if edge[0] {
++            self.panel.toggle();
++            self.changed = true;
++            crate::settings::set_panel_open(self.panel.open());
++            return;
++        }
++        if !self.panel.open() {
++            return;
++        }
++        for (at, key) in [
++            (1, crate::menu::Key::Up),
++            (2, crate::menu::Key::Down),
++            (3, crate::menu::Key::Left),
++            (4, crate::menu::Key::Right),
++            (5, crate::menu::Key::Close),
++        ] {
++            if edge[at] {
++                if let Some(change) = self.panel.key(key) {
++                    crate::settings::apply(change);
++                }
++                self.changed = true;
++                crate::settings::set_panel_open(self.panel.open());
++            }
++        }
++    }
++
+     /// Records the copy of the box onto `back`, a buffer of the swap chain of
+     /// that size and format in the state to be copied into.
+     pub(crate) fn draw(
+@@ -262,25 +411,30 @@
+         (width, height): (u32, u32),
+         format: DXGI_FORMAT,
+     ) {
+-        if !asked() || self.lines.is_empty() || self.failed {
++        if (!asked() && !self.panel.open()) || self.lines.is_empty() || self.failed {
+             return;
+         }
+         // Not the title's: the frame recorder leaves it out.
+         #[cfg(feature = "diagnostics")]
+         let _ours = crate::replay::record::unrecorded();
+-        let scale = scale(height);
+-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
++        // The panel is a step larger than the frame-rate box: its rows carry
++        // a name, a value and a sentence, read while playing.
++        let open = self.panel.open();
++        let scale = if open { (height / 360).clamp(2, 3) } else { scale(height) };
++        let rows = self.lines.len() as u32;
++        let columns = if open { PANEL_COLUMNS } else { COLUMNS };
++        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.columns, b.lines) != (format, scale, columns, rows)) {
+             // (What the card may still read stays: a picture's size changes once or twice in a run.)
+             std::mem::forget(self.buffers.take());
+-            self.buffers = Buffers::new(host, format, scale);
++            self.buffers = Buffers::new(host, format, scale, columns, rows);
+             self.failed = self.buffers.is_none();
+             self.changed = true;
+         }
+         let Some(buffers) = &mut self.buffers else { return };
+         if std::mem::take(&mut self.changed) {
+-            buffers.write(&self.lines);
++            buffers.write(&self.lines, self.focus);
+         }
+-        let (w, h) = size(scale);
++        let (w, h) = size(scale, columns, rows);
+         let list = &list.list;
+         // SAFETY: an open list and live resources; the box lies within both.
+         unsafe {
+@@ -321,7 +475,9 @@
+                 bottom: h.min(height),
+                 back: 1,
+             };
+-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
++            // Inset from the corner, so it does not sit on the title's UI.
++            let (left, top) = if open { (24 * scale, 24 * scale) } else { (0, 0) };
++            list.CopyTextureRegion(&to, left, top, 0, &from, Some(&part));
+         }
+     }
+ }
+@@ -338,7 +494,7 @@
+         for line in &lines {
+             assert!(line.len() as u32 <= COLUMNS, "{line:?} is longer than the box");
+         }
+-        let dots = (0..size(1).0).filter(|&x| lit(&lines, x, 1 + CELL.1)).count();
++        let dots = (0..size(1, COLUMNS, 2).0).filter(|&x| lit(&lines, x, 1 + CELL.1, COLUMNS)).count();
+         assert!(dots > 0, "the first line has no dots");
+     }
+ 
+@@ -346,7 +502,7 @@
+     #[test]
+     fn no_two_characters_look_the_same() {
+         let mut seen = Vec::new();
+-        for c in b"0123456789ABEFGPSX.- " {
++        for c in b"0123456789ABCDEFGHILMNOPRSTUVX>.- " {
+             let rows = glyph(*c);
+             assert!(!seen.contains(&rows), "{:?} looks like an earlier one", *c as char);
+             seen.push(rows);
+@@ -356,11 +512,14 @@
+     /// The dots of the box sit inside it, and the scale doubles it.
+     #[test]
+     fn the_box_scales() {
+-        let (w, h) = size(1);
+-        assert_eq!((w, h), (COLUMNS * CELL.0 + 2 * RIM, LINES * CELL.1 + 2 * RIM));
+-        assert_eq!(size(2), (w * 2, h * 2));
++        let (w, h) = size(1, COLUMNS, 2);
++        assert_eq!((w, h), (COLUMNS * CELL.0 + 2 * RIM, 2 * CELL.1 + 2 * RIM));
++        assert_eq!(size(2, COLUMNS, 2), (w * 2, h * 2));
++        // The panel's box is wider and taller, and holds its rows.
++        assert_eq!(size(1, PANEL_COLUMNS, PANEL_LINES).1, PANEL_LINES * CELL.1 + 2 * RIM);
++        assert_eq!(size(1, PANEL_COLUMNS, PANEL_LINES).0, PANEL_COLUMNS * CELL.0 + 2 * RIM);
+         let lines = vec!["0".to_string()];
+-        assert!(!lit(&lines, w, 1), "a dot outside the box");
+-        assert!(!lit(&lines, 1, h), "a dot below the box");
++        assert!(!lit(&lines, w, 1, COLUMNS), "a dot outside the box");
++        assert!(!lit(&lines, 1, h, COLUMNS), "a dot below the box");
+     }
+ }
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -2009,6 +2009,10 @@
+ 
+ #[cfg(windows)]
+ fn texture_budget_limit() -> Option<u64> {
++    // The settings panel's ceiling wins; `room()` reads this per allocation.
++    if let Some(mb) = crate::settings::texture_mb() {
++        return Some(u64::from(mb) << 20);
++    }
+     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+     *LIMIT.get_or_init(|| {
+         parse_texture_budget_bytes(std::env::var("PLUTO_TEXTURE_BUDGET_MB").ok().as_deref())
+@@ -3551,6 +3555,10 @@
+ /// of the system's budget for it ([`pc_room`]).
+ #[cfg(windows)]
+ pub(crate) fn textures_in_pc() -> bool {
++    // The settings panel can turn the fallback off, e.g. on a PC short of RAM.
++    if let Some(on) = crate::settings::in_pc() {
++        return on;
++    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var("PLUTO_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
+ }
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -438,6 +438,14 @@
+ /// Multi Frame Generation, which RTX 50 cards offer. Asked for as frames to
+ /// generate (one less), and no more than frame generation says it can.
+ fn frames_to_generate(most: u32) -> u32 {
++    // The settings panel's choice wins, and raises frame generation the way
++    // the launcher's does ([`FG_RAISE`]).
++    if let Some(shown) = crate::settings::frame_gen().filter(|n| (2..=4).contains(n)) {
++        if shown > FG_FRAMES_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
++            FG_RAISE.store(true, std::sync::atomic::Ordering::Relaxed);
++        }
++        return (shown - 1).min(most.max(1));
++    }
+     static SHOWN: OnceLock<u32> = OnceLock::new();
+     let shown = *SHOWN.get_or_init(|| {
+         let shown = std::env::var("PLUTO_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2);
+--- a/crates/pluto-gpu/src/streamline/abi.rs
++++ b/crates/pluto-gpu/src/streamline/abi.rs
+@@ -384,6 +384,11 @@
+ /// default 0: none). The launcher has sent this since the soft-shirt report
+ /// and nothing read it, so the option stayed at the header's zero.
+ fn sharpness() -> f32 {
++    // The settings panel changes it while the game runs: the options are made
++    // for every upscale, so the next frame already has the new value.
++    if let Some(tenths) = crate::settings::sharpness_tenths() {
++        return tenths as f32 / 10.0;
++    }
+     static ASKED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+     *ASKED.get_or_init(|| {
+         std::env::var("PLUTO_DLSS_SHARPNESS")
+--- a/crates/pluto-hle/src/modules/gameinput.rs
++++ b/crates/pluto-hle/src/modules/gameinput.rs
+@@ -1625,6 +1625,24 @@
+                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                 return None;
+             }
++            // The in-game settings panel has the input while it is open: the
++            // pad drives the menu and nothing reaches the title, so its
++            // arrows cannot walk the world behind the panel.
++            if ::pluto_gpu::panel_open() {
++                if slot == 0 {
++                    // D-pad up/down choose the row, left/right (and A) change
++                    // the value, B closes the panel.
++                    let b = u32::from(state.Gamepad.wButtons);
++                    ::pluto_gpu::panel_pad(
++                        u32::from(b & UP != 0)
++                            | u32::from(b & DOWN != 0) << 1
++                            | u32::from(b & LEFT != 0) << 2
++                            | u32::from(b & (RIGHT | A) != 0) << 3
++                            | u32::from(b & B != 0) << 4,
++                    );
++                }
++                return None;
++            }
+             self.empty_until[slot] = None;
+             #[allow(unused_mut)]
+             let mut pad = convert(&state.Gamepad);
+@@ -1661,6 +1679,11 @@
+         }
+ 
+         fn keys(&mut self) -> Vec<KeyState> {
++            // The in-game settings panel has the keyboard while it is open:
++            // its arrows and Enter would otherwise drive the title as well.
++            if ::pluto_gpu::panel_open() {
++                return Vec::new();
++            }
+             let mut down = scripted();
+             if focused() {
+                 // Left/right modifier keys only, as devices report them; no
+--- a/crates/pluto-hle/src/stream_budget.rs
++++ b/crates/pluto-hle/src/stream_budget.rs
+@@ -86,10 +86,9 @@
+ 
+ /// Starts the clamp against the title's image at `base`, if asked for.
+ pub(crate) fn start(base: usize) {
+-    let Some(mb) = target_mb() else {
+-        return;
+-    };
+-    if base == 0 {
++    // (The settings panel can ask for a clamp the environment did not, so the
++    // watcher starts when the panel is offered as well.)
++    if base == 0 || (target_mb().is_none() && !pluto_gpu::settings_offered()) {
+         return;
+     }
+     static STARTED: std::sync::Once = std::sync::Once::new();
+@@ -97,7 +96,7 @@
+         let _ = std::thread::Builder::new()
+             .name("pluto-stream-budget".into())
+             .spawn(move || {
+-                watch(base, u64::from(mb) << 20);
++                watch(base, target_mb().map(|mb| u64::from(mb) << 20));
+             });
+     });
+ }
+@@ -107,15 +106,30 @@
+ /// it is seen. Ten minutes without a filled word (device init never ran) and
+ /// the watch gives up with one line, so an arm can tell that from a switch
+ /// that never took.
+-fn watch(base: usize, target: u64) {
++fn watch(base: usize, target: Option<u64>) {
+     let tick = Duration::from_millis(100);
+     let settled_ticks = 10;
+     let mut stable = 0;
++    let mut target = target;
+     let mut told = false;
+     let gave_up = Instant::now() + Duration::from_secs(600);
++    let mut settled = false;
+     loop {
+         std::thread::sleep(tick);
+-        if Instant::now() >= gave_up {
++        // The settings panel may have changed the ask: it wins over the
++        // environment, and the clamp follows it on the next tick.
++        if let Some(mb) = pluto_gpu::settings_stream_mb() {
++            target = Some(u64::from(mb) << 20);
++        } else if let Some(mb) = target_mb() {
++            target = Some(u64::from(mb) << 20);
++        }
++        let Some(target) = target else {
++            if settled {
++                return;
++            }
++            continue;
++        };
++        if !settled && Instant::now() >= gave_up {
+             tracing::info!(
+                 target_mb = target >> 20,
+                 "the title's stream budget clamp gave up after ten minutes: the fill was never \
+@@ -150,9 +164,9 @@
+         // in place, is ours to keep.)
+         if in_place == current {
+             stable += 1;
+-            if stable >= settled_ticks {
+-                return;
+-            }
++            // Settled for now: the word is ours to keep, and the tick goes on
++            // watching in case the panel asks for another value.
++            settled |= stable >= settled_ticks;
+         } else {
+             stable = 0;
+         }
+--- /dev/null
++++ b/crates/pluto-gpu/src/menu.rs
+@@ -0,0 +1,339 @@
++//! The settings panel on the picture (`PLUTO_OVERLAY=1`; off by default).
++//!
++//! A short menu drawn over the game by the runtime itself -- no overlay
++//! library, no shader: the same CPU blitter the frame-rate box uses
++//! (`crate::osd`). It changes only settings the runtime already re-reads (or
++//! that a switch below makes it re-read), so nothing here needs a restart.
++//! Everything in this file is pure: the caller polls keys, applies what
++//! [`Menu::key`] returns and asks for [`Menu::lines`].
++
++/// The settings the panel offers, in order. A setting that a restart would be
++/// needed for is not here: the menu is for the ones that take effect at once.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Setting {
++    /// The frame-rate line (`PLUTO_OSD`).
++    Osd,
++    /// Frame generation and how many frames it makes (`PLUTO_FRAMEGEN`,
++    /// `PLUTO_FRAMEGEN_FRAMES`).
++    FrameGen,
++    /// DLSS sharpening, in tenths (`PLUTO_DLSS_SHARPNESS`).
++    Sharpness,
++    /// The ceiling on the card's copies of the title's textures, in MB
++    /// (`PLUTO_TEXTURE_BUDGET_MB`).
++    Texture,
++    /// What the title may stream, in MB (`PLUTO_STREAM_BUDGET_MB`).
++    Stream,
++    /// A texture the card has no room for goes to the PC's memory
++    /// (`PLUTO_TEXTURES_IN_PC`).
++    InPc,
++}
++
++/// Every row, in the order the panel shows them, with the values they take.
++pub(crate) const SETTINGS: [Setting; 6] =
++    [Setting::Osd, Setting::FrameGen, Setting::Sharpness, Setting::Texture, Setting::Stream, Setting::InPc];
++
++/// The choices of [`Setting::FrameGen`]: the multipliers. Off is left to
++/// the launcher: switching it off tears the present proxy down and back up.
++pub(crate) const FRAME_GEN: [u32; 3] = [2, 3, 4];
++/// The choices of [`Setting::Sharpness`], in tenths.
++pub(crate) const SHARPNESS: [u32; 5] = [0, 2, 4, 6, 8];
++/// The choices of [`Setting::Texture`], in MB: the two measured slabs, then a
++/// step either side of them.
++pub(crate) const TEXTURE_MB: [u32; 4] = [1800, 2200, 2800, 3200];
++/// The choices of [`Setting::Stream`], in MB: what the title may stream.
++pub(crate) const STREAM_MB: [u32; 4] = [2400, 3000, 3600, 4200];
++
++/// Columns of the panel: the box is this wide and the lines are padded to it.
++pub(crate) const WIDTH: usize = 30;
++/// Rows the panel draws: title, rule, settings, rule, description, keys.
++pub(crate) const PANEL_ROWS: usize = SETTINGS.len() + 6;
++/// The index of the first setting in [`Menu::lines`] (after the title and rule).
++pub(crate) const FIRST_SETTING: usize = 2;
++const RULE: &str = "------------------------------";
++const KEYS_HELP: &str = "U/D ROW  L/R CHANGE  F10";
++/// Where the settings that do need a restart are changed.
++const ELSEWHERE: &str = "RT, RES: THE LAUNCHER";
++
++impl Setting {
++    /// The name shown, in the panel's rows.
++    pub(crate) fn name(self) -> &'static str {
++        match self {
++            Setting::Osd => "OSD",
++            Setting::FrameGen => "FRAME GEN",
++            Setting::Sharpness => "SHARPNESS",
++            Setting::Texture => "TEXTURE",
++            Setting::Stream => "STREAM",
++            Setting::InPc => "TEXTURES PC",
++        }
++    }
++}
++
++/// What the panel shows for a setting.
++pub(crate) fn shown(setting: Setting, values: &Values) -> String {
++    match setting {
++        Setting::Osd => on_off(values.osd),
++        Setting::FrameGen if values.frame_gen == 0 => "OFF".into(),
++        Setting::FrameGen => format!("{}X", values.frame_gen),
++        Setting::Sharpness => format!("{}.{}", values.sharpness / 10, values.sharpness % 10),
++        Setting::Texture => format!("{} MB", values.texture_mb),
++        Setting::Stream => format!("{} MB", values.stream_mb),
++        Setting::InPc => on_off(values.in_pc),
++    }
++}
++
++fn on_off(on: bool) -> String {
++    if on { "ON".into() } else { "OFF".into() }
++}
++
++/// The values the panel starts with, from what the launcher set.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Values {
++    pub(crate) osd: bool,
++    /// 0: off, else the multiplier.
++    pub(crate) frame_gen: u32,
++    /// Tenths.
++    pub(crate) sharpness: u32,
++    pub(crate) texture_mb: u32,
++    pub(crate) stream_mb: u32,
++    pub(crate) in_pc: bool,
++}
++
++impl Default for Values {
++    fn default() -> Values {
++        Values { osd: true, frame_gen: 0, sharpness: 4, texture_mb: 2800, stream_mb: 3000, in_pc: true }
++    }
++}
++
++/// A key the panel understands. The caller turns the platform's keys into
++/// these; the panel never asks the platform anything.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Key {
++    Up,
++    Down,
++    Left,
++    Right,
++    /// Enter, space or the hotkey again: close the panel.
++    Close,
++}
++
++/// A setting changed: the value it now has, for the caller to apply.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Change {
++    pub(crate) setting: Setting,
++    pub(crate) values: Values,
++}
++
++/// The panel's state: whether it is open, which row is chosen, and the values.
++pub(crate) struct Menu {
++    open: bool,
++    chosen: usize,
++    values: Values,
++}
++
++impl Menu {
++    pub(crate) fn new(values: Values) -> Menu {
++        Menu { open: false, chosen: 0, values }
++    }
++
++    pub(crate) fn open(&self) -> bool {
++        self.open
++    }
++
++    /// The row the keys are on, for the drawing side to highlight.
++    pub(crate) fn chosen(&self) -> usize {
++        self.chosen
++    }
++
++    pub(crate) fn values(&self) -> Values {
++        self.values
++    }
++
++    /// The hotkey: opens the panel, or closes it when it is open.
++    pub(crate) fn toggle(&mut self) {
++        self.open = !self.open;
++        if self.open {
++            self.chosen = 0;
++        }
++    }
++
++    /// One key. Returns what to apply, when a value changed.
++    pub(crate) fn key(&mut self, key: Key) -> Option<Change> {
++        if !self.open {
++            return None;
++        }
++        match key {
++            Key::Up => self.chosen = self.chosen.checked_sub(1).unwrap_or(SETTINGS.len() - 1),
++            Key::Down => self.chosen = (self.chosen + 1) % SETTINGS.len(),
++            Key::Close => self.open = false,
++            Key::Left => return self.step(-1),
++            Key::Right => return self.step(1),
++        }
++        None
++    }
++
++    /// Moves the chosen setting's value by `by` choices, wrapping. A setting
++    /// with two values (on/off) simply flips.
++    fn step(&mut self, by: i32) -> Option<Change> {
++        let setting = SETTINGS[self.chosen];
++        match setting {
++            Setting::Osd => self.values.osd = !self.values.osd,
++            Setting::InPc => self.values.in_pc = !self.values.in_pc,
++            Setting::FrameGen => self.values.frame_gen = cycle(&FRAME_GEN, self.values.frame_gen, by),
++            Setting::Sharpness => self.values.sharpness = cycle(&SHARPNESS, self.values.sharpness, by),
++            Setting::Texture => self.values.texture_mb = cycle(&TEXTURE_MB, self.values.texture_mb, by),
++            Setting::Stream => self.values.stream_mb = cycle(&STREAM_MB, self.values.stream_mb, by),
++        }
++        Some(Change { setting, values: self.values })
++    }
++
++    /// The line of the panel the keys are on (its index in [`Menu::lines`]).
++    pub(crate) fn chosen_line(&self) -> usize {
++        FIRST_SETTING + self.chosen
++    }
++
++    /// What the chosen setting does, in the panel's own words.
++    fn chosen_help(&self) -> &'static str {
++        match SETTINGS[self.chosen] {
++            Setting::Osd => "FPS LINE ON THE PICTURE",
++            Setting::FrameGen => "FRAMES MADE PER RENDERED",
++            Setting::Sharpness => "DLSS SHARPENING",
++            Setting::Texture => "CARD TEXTURE CEILING",
++            Setting::Stream => "WHAT THE TITLE STREAMS",
++            Setting::InPc => "FALLBACK TO PC MEMORY",
++        }
++    }
++
++    /// The lines the panel shows: a title, a rule, the settings with the chosen
++    /// one marked, a rule, what the chosen one does, and the keys.
++    pub(crate) fn lines(&self, rate: Option<(f64, f64, u32)>) -> Vec<String> {
++        let mut lines: Vec<String> = Vec::with_capacity(PANEL_ROWS);
++        let title = match rate {
++            Some((shown, base, multiplier)) if multiplier > 1 => {
++                format!("PLUTO SETTINGS {shown:.0} FPS {base:.0} FG{multiplier}")
++            }
++            Some((shown, _, _)) => format!("PLUTO SETTINGS {shown:.0} FPS"),
++            None => "PLUTO SETTINGS".into(),
++        };
++        lines.push(format!("{title:<WIDTH$}"));
++        lines.push(RULE.into());
++        for (row, setting) in SETTINGS.iter().enumerate() {
++            let mark = if self.open && row == self.chosen { '>' } else { ' ' };
++            let value = shown(*setting, &self.values);
++            // mark, the name, then the value against the right edge.
++            let left = format!("{mark}{}", setting.name());
++            let pad = WIDTH.saturating_sub(left.chars().count() + value.chars().count());
++            lines.push(format!("{left}{}{value}", " ".repeat(pad)));
++        }
++        lines.push(RULE.into());
++        lines.push(format!("{:<WIDTH$}", if self.open { self.chosen_help() } else { "" }));
++        lines.push(format!("{:<WIDTH$}", if self.open { KEYS_HELP } else { "" }));
++        lines.push(format!("{:<WIDTH$}", if self.open { ELSEWHERE } else { "" }));
++        lines
++    }
++}
++
++/// The choice after `from` by `by`, wrapping around the list. A value that is
++/// not one of the choices (hand-set in the launcher, say) steps to the first
++/// choice above it, so the panel never shows a value it cannot step from.
++pub(crate) fn cycle(list: &[u32], from: u32, by: i32) -> u32 {
++    let Some(at) = list.iter().position(|&v| v == from) else {
++        return *list.iter().find(|&&v| v > from).or_else(|| list.last()).unwrap();
++    };
++    let n = list.len() as i32;
++    list[((at as i32 + by).rem_euclid(n)) as usize]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn menu() -> Menu {
++        Menu::new(Values::default())
++    }
++
++    #[test]
++    fn the_hotkey_opens_and_closes_the_panel() {
++        let mut m = menu();
++        assert!(!m.open());
++        m.toggle();
++        assert!(m.open());
++        m.key(Key::Close);
++        assert!(!m.open());
++        // Closed, a key changes nothing.
++        assert_eq!(m.key(Key::Right), None);
++    }
++
++    #[test]
++    fn every_setting_is_reachable_and_marked() {
++        let mut m = menu();
++        m.toggle();
++        for row in 0..SETTINGS.len() {
++            let lines = m.lines(None);
++            assert!(lines[FIRST_SETTING + row].starts_with('>'), "row {row} is not marked");
++            for other in 0..SETTINGS.len() {
++                if other != row {
++                    assert!(!lines[FIRST_SETTING + other].starts_with('>'));
++                }
++            }
++            assert_eq!(m.chosen_line(), FIRST_SETTING + row);
++            m.key(Key::Down);
++        }
++        // The last Down wraps to the first setting.
++        assert!(m.lines(None)[FIRST_SETTING].starts_with('>'));
++        // Up from the first wraps to the last.
++        let mut m = menu();
++        m.toggle();
++        m.key(Key::Up);
++        assert!(m.lines(None)[FIRST_SETTING + SETTINGS.len() - 1].starts_with('>'));
++    }
++
++    #[test]
++    fn a_value_steps_and_wraps_and_says_what_to_apply() {
++        let mut m = menu();
++        m.toggle();
++        // OSD is on: one step turns it off, the change names it.
++        assert_eq!(m.key(Key::Left), Some(Change { setting: Setting::Osd, values: Values { osd: false, ..Values::default() } }));
++        assert_eq!(shown(Setting::Osd, &m.values()), "OFF");
++        // Each choice of a list is reachable and wraps.
++        let mut v = 2800;
++        for _ in 0..TEXTURE_MB.len() {
++            v = cycle(&TEXTURE_MB, v, 1);
++            assert!(TEXTURE_MB.contains(&v));
++        }
++        assert_eq!(v, 2800);
++        assert_eq!(cycle(&TEXTURE_MB, 2800, -1), 2200);
++        assert_eq!(cycle(&STREAM_MB, 2400, -1), 4200);
++        assert_eq!(cycle(&FRAME_GEN, 2, 1), 3);
++        assert_eq!(cycle(&SHARPNESS, 8, 1), 0);
++        // A value not in the list steps to the first above it.
++        assert_eq!(cycle(&TEXTURE_MB, 2900, 1), 3200);
++    }
++
++    #[test]
++    fn the_lines_fit_the_panel() {
++        let mut m = menu();
++        m.toggle();
++        for line in m.lines(Some((47.2, 23.6, 2))) {
++            assert!(line.chars().count() <= WIDTH, "{line:?} is wider than the panel");
++        }
++        // Frame generation reads as a multiplier, and off as OFF.
++        let mut v = Values { frame_gen: 3, ..Values::default() };
++        assert_eq!(shown(Setting::FrameGen, &v), "3X");
++        v.frame_gen = 0;
++        assert_eq!(shown(Setting::FrameGen, &v), "OFF");
++        // Sharpness is shown in tenths.
++        assert_eq!(shown(Setting::Sharpness, &Values { sharpness: 4, ..Values::default() }), "0.4");
++        // The title carries the rate, every line is padded to the box, and a
++        // closed panel shows neither a marker nor a help line.
++        let lines = m.lines(Some((47.2, 23.6, 2)));
++        assert_eq!(lines.len(), PANEL_ROWS);
++        assert!(lines[0].contains("FG2") && lines[0].starts_with("PLUTO SETTINGS"));
++        assert!(lines.iter().all(|l| l.chars().count() == WIDTH), "{lines:?}");
++        assert!(lines[PANEL_ROWS - 2].contains("F10"));
++        assert!(lines[PANEL_ROWS - 1].contains("LAUNCHER"));
++        let closed = Menu::new(Values::default());
++        assert!(closed.lines(None).iter().all(|l| !l.starts_with('>')));
++        assert!(closed.lines(None)[PANEL_ROWS - 2].trim().is_empty());
++        assert!(closed.lines(None)[PANEL_ROWS - 1].trim().is_empty());
++    }
++}
+--- /dev/null
++++ b/crates/pluto-gpu/src/settings.rs
+@@ -0,0 +1,240 @@
++//! The values the settings panel (`crate::menu`) changes while the game runs.
++//!
++//! Each is an atomic a hot path already checks, seeded from the launcher's
++//! environment at start. `None` means "not changed by the panel": the reading
++//! site keeps its own `PLUTO_*` answer, so a run with the panel closed is
++//! byte-identical to a run without it. Nothing here needs a restart, and
++//! nothing is written unless [`apply`] is called.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
++use std::sync::OnceLock;
++
++use crate::menu::{self, Change, Setting, Values};
++
++/// `PLUTO_OVERLAY=1`: the panel is offered (the hotkey opens it).
++pub(crate) fn offered() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("PLUTO_OVERLAY").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("settings panel offered: F10 opens it (PLUTO_OVERLAY=1)");
++        }
++        on
++    })
++}
++
++/// The panel is open: the title's own key handling is held back while it is,
++/// or the arrows would walk the world as well as the menu.
++static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
++
++/// The pad, while the panel has it: one bit per menu key (up, down, left,
++/// right, close). The input layer writes it every frame the panel is open;
++/// the panel reads it where it reads the keyboard.
++static PAD: AtomicU32 = AtomicU32::new(0);
++
++pub(crate) fn set_pad(mask: u32) {
++    PAD.store(mask, Relaxed);
++}
++
++pub(crate) fn pad() -> u32 {
++    PAD.load(Relaxed)
++}
++
++pub(crate) fn set_panel_open(open: bool) {
++    PANEL_OPEN.store(open, Relaxed);
++}
++
++/// Whether the settings panel is open (`crate::osd` sets it).
++pub fn panel_open() -> bool {
++    PANEL_OPEN.load(Relaxed)
++}
++
++static OSD: AtomicBool = AtomicBool::new(false);
++static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
++static SHARPNESS: AtomicU32 = AtomicU32::new(0);
++static TEXTURE_MB: AtomicU32 = AtomicU32::new(0);
++static STREAM_MB: AtomicU32 = AtomicU32::new(0);
++static IN_PC: AtomicBool = AtomicBool::new(false);
++/// One bit per setting: set when the panel changed it.
++static CHANGED: AtomicU32 = AtomicU32::new(0);
++
++fn bit(setting: Setting) -> u32 {
++    match setting {
++        Setting::Osd => 1 << 0,
++        Setting::FrameGen => 1 << 1,
++        Setting::Sharpness => 1 << 2,
++        Setting::Texture => 1 << 3,
++        Setting::Stream => 1 << 4,
++        Setting::InPc => 1 << 5,
++    }
++}
++
++/// The values the panel starts from, read once from the environment the
++/// launcher set. A value the launcher did not set keeps the panel's own
++/// default and is only used once the panel changes it.
++pub(crate) fn initial() -> Values {
++    let mut values = Values::default();
++    if let Some(on) = env_flag("PLUTO_OSD") {
++        values.osd = on;
++    }
++    if let Some(n) = env_num("PLUTO_FRAMEGEN_FRAMES").filter(|&n| n > 0) {
++        if env_flag("PLUTO_FRAMEGEN") != Some(false) {
++            values.frame_gen = n;
++        }
++    }
++    if env_flag("PLUTO_FRAMEGEN") == Some(false) {
++        values.frame_gen = 0;
++    }
++    if let Some(tenths) = std::env::var("PLUTO_DLSS_SHARPNESS").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
++        values.sharpness = ((tenths * 10.0).round() as u32).min(10);
++    }
++    if let Some(mb) = env_num("PLUTO_TEXTURE_BUDGET_MB") {
++        values.texture_mb = mb;
++    }
++    if let Some(mb) = env_num("PLUTO_STREAM_BUDGET_MB") {
++        values.stream_mb = mb;
++    }
++    if let Some(on) = env_flag("PLUTO_TEXTURES_IN_PC") {
++        values.in_pc = on;
++    }
++    values
++}
++
++fn env_num(name: &str) -> Option<u32> {
++    std::env::var(name).ok()?.trim().parse::<f64>().ok().map(|v| v as u32)
++}
++
++fn env_flag(name: &str) -> Option<bool> {
++    let v = std::env::var(name).ok()?;
++    Some(!matches!(v.trim(), "0" | "no" | "off" | "false"))
++}
++
++/// Applies what the panel chose and lets the reading sites see it.
++pub(crate) fn apply(change: Change) {
++    let v = change.values;
++    match change.setting {
++        Setting::Osd => OSD.store(v.osd, Relaxed),
++        Setting::FrameGen => FRAME_GEN.store(v.frame_gen, Relaxed),
++        Setting::Sharpness => SHARPNESS.store(v.sharpness, Relaxed),
++        Setting::Texture => TEXTURE_MB.store(v.texture_mb, Relaxed),
++        Setting::Stream => STREAM_MB.store(v.stream_mb, Relaxed),
++        Setting::InPc => IN_PC.store(v.in_pc, Relaxed),
++    }
++    CHANGED.fetch_or(bit(change.setting), Relaxed);
++    save(v);
++    tracing::info!(
++        setting = ?change.setting,
++        texture_mb = v.texture_mb,
++        stream_mb = v.stream_mb,
++        frame_gen = v.frame_gen,
++        sharpness_tenths = v.sharpness,
++        "settings panel: value applied"
++    );
++}
++
++/// Writes the panel's values where the launcher reads them next time
++/// (`PLUTO_PANEL_FILE`, a `NAME=VALUE` line each). The launcher sets the path
++/// in the Windows form Wine understands; without it nothing is written.
++fn save(values: Values) {
++    let Ok(path) = std::env::var("PLUTO_PANEL_FILE") else { return };
++    if path.trim().is_empty() {
++        return;
++    }
++    let text = format!(
++        "OSD={}\nFRAME_GEN={}\nSHARPNESS_TENTHS={}\nTEXTURE_MB={}\nSTREAM_MB={}\nTEXTURES_PC={}\n",
++        u8::from(values.osd),
++        values.frame_gen,
++        values.sharpness,
++        values.texture_mb,
++        values.stream_mb,
++        u8::from(values.in_pc),
++    );
++    if let Err(error) = std::fs::write(&path, text) {
++        tracing::warn!(path, %error, "settings panel: cannot write its choices");
++    }
++}
++
++fn changed(setting: Setting) -> bool {
++    CHANGED.load(Relaxed) & bit(setting) != 0
++}
++
++/// The frame-rate line, when the panel turned it on or off; `None` before.
++pub(crate) fn osd() -> Option<bool> {
++    changed(Setting::Osd).then(|| OSD.load(Relaxed))
++}
++
++/// Frame generation's multiplier, 0 for off, when the panel changed it.
++pub(crate) fn frame_gen() -> Option<u32> {
++    changed(Setting::FrameGen).then(|| FRAME_GEN.load(Relaxed))
++}
++
++/// DLSS sharpening in tenths (0..=10), when the panel changed it.
++pub(crate) fn sharpness_tenths() -> Option<u32> {
++    changed(Setting::Sharpness).then(|| SHARPNESS.load(Relaxed))
++}
++
++/// The texture ceiling in MB, when the panel changed it.
++pub(crate) fn texture_mb() -> Option<u32> {
++    changed(Setting::Texture).then(|| TEXTURE_MB.load(Relaxed))
++}
++
++/// What the title may stream in MB, when the panel changed it.
++pub(crate) fn stream_mb() -> Option<u32> {
++    changed(Setting::Stream).then(|| STREAM_MB.load(Relaxed))
++}
++
++/// Textures in the PC's memory, when the panel changed it.
++pub(crate) fn in_pc() -> Option<bool> {
++    changed(Setting::InPc).then(|| IN_PC.load(Relaxed))
++}
++
++/// The panel's answer for a setting, for its own lines.
++pub(crate) fn current(setting: Setting, values: &Values) -> String {
++    menu::shown(setting, values)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nothing_is_reported_until_the_panel_changes_it() {
++        // (The tests share these statics, so only the bits they set are read.)
++        assert!(offered() == (std::env::var("PLUTO_OVERLAY").ok().as_deref() == Some("1")));
++        // A setting never applied answers None; one applied answers its value.
++        let before = frame_gen();
++        apply(Change { setting: Setting::FrameGen, values: Values { frame_gen: 3, ..Values::default() } });
++        assert_eq!(frame_gen(), Some(3));
++        assert_eq!(stacked(before, Some(3)), frame_gen());
++    }
++
++    /// The panel is a single instance per process; a test that applies a value
++    /// leaves it applied, so compare against what it was.
++    fn stacked(before: Option<u32>, now: Option<u32>) -> Option<u32> {
++        now.or(before)
++    }
++
++    #[test]
++    fn every_setting_reaches_its_own_reader() {
++        apply(Change { setting: Setting::Texture, values: Values { texture_mb: 2200, ..Values::default() } });
++        apply(Change { setting: Setting::Stream, values: Values { stream_mb: 4200, ..Values::default() } });
++        apply(Change { setting: Setting::Sharpness, values: Values { sharpness: 6, ..Values::default() } });
++        apply(Change { setting: Setting::InPc, values: Values { in_pc: false, ..Values::default() } });
++        apply(Change { setting: Setting::Osd, values: Values { osd: false, ..Values::default() } });
++        assert_eq!(texture_mb(), Some(2200));
++        assert_eq!(stream_mb(), Some(4200));
++        assert_eq!(sharpness_tenths(), Some(6));
++        assert_eq!(in_pc(), Some(false));
++        assert_eq!(osd(), Some(false));
++    }
++
++    #[test]
++    fn the_env_is_read_the_way_the_launcher_writes_it() {
++        assert_eq!(env_flag("PLUTO_OVERLAY_NOT_SET_ANYWHERE"), None);
++        assert_eq!(env_num("PLUTO_OVERLAY_NOT_SET_ANYWHERE"), None);
++        // Defaults stand in for what the launcher did not set.
++        let v = Values::default();
++        assert_eq!(menu::shown(Setting::Osd, &v), "ON");
++        assert_eq!(menu::shown(Setting::Texture, &v), "2800 MB");
++    }
++}

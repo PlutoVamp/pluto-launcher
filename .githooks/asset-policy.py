@@ -28,6 +28,9 @@ EXCEPTIONS = {
     "crates/pluto-formats/src/bcpack-tables.bin",
     "github-banner.jpg",
     "pluto-launcher.png",
+    # The Series S profile's backdrop: our own generated artwork, like the
+    # banner, not title material.
+    "pluto-series-s.png",
 }
 
 # the project rules, the three rules that are mechanically checkable here.

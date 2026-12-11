@@ -42,6 +42,7 @@ class LogsPage(Gtk.Box):
         # Each runtime built on this PC, with its own sessions' numbers.
         self.builds_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.builds_box.add_css_class("pluto-block")
+        self.builds_box.add_css_class("pluto-card")
         self.append(self.builds_box)
 
         self.info = Gtk.Label(label="", xalign=0.0)
@@ -108,6 +109,13 @@ class LogsPage(Gtk.Box):
 
         state = state_dir()
         rows = builds.read_build_rows(builds.pluto_cache_dir(), builds.read_sessions(state))
+        # A player does not care that pluto-nvidia-cbcensus exists. Keep the two
+        # runtimes the launcher ships and anything that has actually run on this
+        # PC; count the rest in one line.
+        players = ("pluto-nvidia", "pluto-nvidia-rt")
+        shown = [r for r in rows if r.sessions or r.build_id in players]
+        hidden = len(rows) - len(shown)
+        rows = shown
         if not rows:
             empty = Gtk.Label(label="No runtime has been built on this PC yet.",
                               xalign=0.0)
@@ -132,6 +140,11 @@ class LogsPage(Gtk.Box):
             stats.set_tooltip_text(f"{row.build_id}: {detail}")
             line.append(stats)
             self.builds_box.append(line)
+        if hidden:
+            more = Gtk.Label(label=f"{hidden} other builds are lab variants: no sessions on this PC.",
+                             xalign=0.0)
+            more.add_css_class("pluto-meta")
+            self.builds_box.append(more)
 
     def _show(self, _chooser=None, _unused=None) -> None:
         index = self.chooser.get_selected()

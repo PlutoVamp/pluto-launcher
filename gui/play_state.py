@@ -60,6 +60,53 @@ def save_gui_prefs(prefs: Mapping[str, Any], path: Path | None = None) -> None:
     tmp.replace(target)
 
 
+# --- one profile per console ------------------------------------------------
+# The Series S and Series X choices are not the same game: a 720p profile and a
+# 1440p one want different upscalers, frame generation, ray tracing and HDR.
+# Each is stored and restored separately; the store names which one is active.
+
+CONSOLES = ("series-s", "series-x")
+
+
+def read_store(path: Path | None = None) -> dict[str, Any]:
+    """The whole file: `{"console": ..., "profiles": {...}}`.
+
+    A file from before profiles were separate was one flat set of choices; it
+    becomes the active console's profile, guessed from its resolution.
+    """
+    raw = load_gui_prefs(path)
+    if isinstance(raw.get("profiles"), dict):
+        return {"console": str(raw.get("console") or "series-s"), "profiles": raw["profiles"]}
+    console = "series-s"
+    if isinstance(raw.get("res"), str):
+        try:
+            console = preset_console(raw["res"])
+        except (KeyError, ValueError):
+            console = "series-s"
+    return {"console": console, "profiles": {console: raw} if raw else {}}
+
+
+def active_console(path: Path | None = None) -> str:
+    console = read_store(path)["console"]
+    return console if console in CONSOLES else "series-s"
+
+
+def load_profile(path: Path | None = None, console: str | None = None) -> dict[str, Any]:
+    """The choices of one console's profile (empty when it has never been set)."""
+    store = read_store(path)
+    want = console or store["console"]
+    profile = store["profiles"].get(want)
+    return dict(profile) if isinstance(profile, dict) else {}
+
+
+def save_profile(prefs: Mapping[str, Any], console: str, path: Path | None = None) -> None:
+    """Write one console's choices, and make it the active one."""
+    store = read_store(path)
+    store["console"] = console if console in CONSOLES else "series-s"
+    store["profiles"][store["console"]] = dict(prefs)
+    save_gui_prefs(store, path)
+
+
 def display_env(choice: str) -> dict[str, str]:
     """The runtime env for a display choice (lifecycle.rs's PLUTO_DISPLAY).
 
@@ -399,11 +446,11 @@ def _fmt_num(val: object, suffix: str = "", digits: int = 1) -> str | None:
 # Resolution and upscaler presets (scripts/presets.sh is the authority; the
 # spec: scripts/presets.sh). (id, label, console).
 RES_PRESETS: tuple[tuple[str, str, str], ...] = (
-    ("720-1080", "1080p, drawn at 720p (Series S)", "series-s"),
-    ("1080", "1080p, drawn at 1080p (Series S)", "series-s"),
-    ("1080-1440", "1440p, drawn at 1080p (Series X)", "series-x"),
-    ("1440", "1440p, drawn at 1440p (Series X)", "series-x"),
-    ("4k", "4K, detail set by the upscaler (Series X)", "series-x"),
+    ("720-1080", "1080p output · drawn at 720p — fastest", "series-s"),
+    ("1080", "1080p output · drawn at 1080p", "series-s"),
+    ("1080-1440", "1440p output · drawn at 1080p, DLSS upscales", "series-x"),
+    ("1440", "1440p output · drawn at 1440p — sharpest", "series-x"),
+    ("4k", "4K output — does not fit a 12 GB card", "series-x"),
 )
 DEFAULT_RES = "720-1080"
 _UPSCALE_MODES = ("dlaa", "quality", "balanced", "performance", "ultraperformance")
@@ -530,6 +577,110 @@ def preset_measured_label(res_id: str, upscaler_id: str,
     return f"{fps:.0f} fps median · {vram / 1024:.1f} GB card{tag}"
 
 
+# The pre-profile shared file. Still read once so an upgrade does not lose the
+# panel's last choices; each console then writes its own file below.
+PANEL_CHOICES = Path.home() / ".config" / "pluto-launcher" / "panel-choices"
+
+
+def panel_choices_path(console: str | None = None) -> Path:
+    """The in-game panel's choices file for one console profile.
+
+    Series S and Series X have separate files: the panel changes texture
+    ceilings and stream budgets, which belong to the profile that set them.
+    The directory comes from ``PANEL_CHOICES`` so a test or an override can
+    redirect every console file at once.
+    """
+    if console in ("series-s", "series-x"):
+        return PANEL_CHOICES.parent / f"panel-choices-{console}"
+    return PANEL_CHOICES
+
+
+def panel_choices_file(console: str | None = None) -> str:
+    """The path the runtime writes the panel's choices to, in the form Wine
+    understands (`Z:` is the host's root under Proton)."""
+    return "Z:" + str(panel_choices_path(console)).replace("/", "\\")
+
+
+def read_panel_choices(path: Path | None = None) -> dict[str, str]:
+    """What the in-game panel last chose, as the environment the next launch
+    should carry. Empty when the panel has never written it."""
+    path = path or PANEL_CHOICES
+    try:
+        text = path.read_text()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        name, _, raw = line.partition("=")
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            number = int(raw)
+        except ValueError:
+            continue
+        name = name.strip()
+        if name == "OSD":
+            values["PLUTO_OSD"] = "1" if number else "0"
+        elif name == "FRAME_GEN" and 2 <= number <= 4:
+            values["PLUTO_FRAMEGEN_FRAMES"] = str(number)
+        elif name == "SHARPNESS_TENTHS" and 0 <= number <= 10:
+            values["PLUTO_DLSS_SHARPNESS"] = f"{number / 10:.1f}"
+        elif name == "TEXTURE_MB" and number > 0:
+            values["PLUTO_TEXTURE_BUDGET_MB"] = str(number)
+        elif name == "STREAM_MB" and number > 0:
+            values["PLUTO_STREAM_BUDGET_MB"] = str(number)
+        elif name == "TEXTURES_PC":
+            values["PLUTO_TEXTURES_IN_PC"] = "1" if number else "0"
+    return values
+
+
+# Memory sizing by card, not by the card this project measures on. The 12 GB
+# row is the measured profile; the rest is arithmetic on the same
+# envelope (card total minus the ~2.8 GB the desktop, driver and footroom take)
+# and is deliberately conservative: it can only make a smaller card ask for
+# less, never for more.
+#   card_mb at least, budget, slab at 1440p, slab at 4K, target reserve,
+#   card buffers, window bar
+#   card_mb at least, budget, slab at 1440p, slab at 4K, target reserve,
+#   target reserve at 4K, card buffers, window bar
+MEMORY_PROFILES = (
+    (11264, 9200, 3200, 2200, 2048, 2560, 1024, 1024),
+    (9728, 7500, 2400, 1800, 1536, 1920, 768, 1024),
+    (7168, 6500, 1900, 1500, 1024, 1280, 512, 512),
+    (0, 5000, 1400, 1200, 768, 960, 384, 512),
+)
+
+
+def memory_profile(card_mb: int | None, res: str | None = None) -> dict[str, str]:
+    """The memory switches for this card at this resolution.
+
+    A 12 GB card gets the measured profile. A smaller one gets a smaller
+    budget, slab, target reserve and window bar, so the launcher cannot ask a
+    6-10 GB card for more room than it has. An unknown card keeps the 12 GB
+    numbers, as before: the driver's own budget is the ceiling either way.
+    """
+    row = MEMORY_PROFILES[0]
+    if isinstance(card_mb, int) and card_mb > 0:
+        for candidate in MEMORY_PROFILES:
+            if card_mb >= candidate[0]:
+                row = candidate
+                break
+    _, budget, slab, slab_4k, targets, targets_4k, buffers, bar = row
+    if isinstance(card_mb, int) and card_mb > 0:
+        # Never ask for more than the card has left after the desktop, the
+        # driver and footroom (~2.8 GB): the rows below 12 GB must not become
+        # a promise a 4-6 GB card cannot keep.
+        budget = max(3200, min(budget, card_mb - 2800))
+    return {
+        "PLUTO_VRAM_BUDGET_MB": str(budget),
+        "PLUTO_TEXTURE_BUDGET_MB": str(slab_4k if res == "4k" else slab),
+        "PLUTO_CARD_ROOM_FOR_TARGETS_MB": str(targets_4k if res == "4k" else targets),
+        "PLUTO_CARD_BUFFERS_MB": str(buffers),
+        "PLUTO_WINDOWS_BAR_MB": str(bar),
+    }
+
+
 def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
                      upscaler: str | None = None, quality: str | None = None,
                      rt: bool = False, hw_rt: bool = False,
@@ -537,7 +688,11 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
                      hdr: bool = False, gsync: bool = False,
                      scoped_barriers: bool = False,
                      vram_saver: bool = False,
-                     high_textures: bool = False) -> dict[str, str]:
+                     high_textures: bool = False,
+                     overlay: bool = False,
+                     sharpness: float | None = None,
+                     monitor: str | None = None,
+                     card_mb: int | None = None) -> dict[str, str]:
     """Build the exact per-launch environment for CommandRunner.spawn_play().
 
     Always passes PLUTO_GUI=1 and PLUTO_NO_NOTIFY=1 (in-app shader loader
@@ -548,11 +703,12 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
     `framegen` / `framegen_frames` 2..4, `hdr`, `gsync`, `scoped_barriers`,
     `vram_saver`) are only injected when explicitly requested by the user.
 
-    `quality` (gui/quality.py): "auto" sends nothing (run.sh's own default,
+    `quality` (gui/quality.py): "auto" sends no tier (run.sh's own default,
     and builds that refuse an explicit tier still start); a tier sends
-    PLUTO_QUALITY=<tier> and no resolution or upscaler (the tier decides);
-    "custom" sends PLUTO_QUALITY=off plus the chosen resolution and upscaler.
-    None keeps the behaviour from before the quality choice existed.
+    PLUTO_QUALITY=<tier>; "custom" sends PLUTO_QUALITY=off. The page's own
+    resolution and upscaler are sent in every case where they differ from the
+    defaults, because a tier is a set of defaults and presets.sh keeps an
+    explicit value. None keeps the behaviour from before the quality choice.
     """
     env = {"PLUTO_GUI": "1", "PLUTO_NO_NOTIFY": "1"}
     if hw_rt:
@@ -581,29 +737,49 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         env["PLUTO_BARRIER_GROUPS_SCOPED"] = "1"
         env["PLUTO_SYNC_CACHE_SKIP"] = "1"
     if vram_saver:
-        # Patch 28 shared code table (-2.5 GB VRAM, ) + 12 GB allocation
+        # Patch 28 shared code table (-0.85 GB at 4K, -2.8 GB at 720p) + 12 GB allocation
         # profile + Patch 22 RTAS LRU + Patch 23 Series X
         # stream-budget clamp + Patch 24 DLSS-G save-switch reset + Patch 25
-        # idle target eviction + Patch 27 active 2.2 GB texture-slab ceiling &
+        # idle target eviction + Patch 27 active texture-slab ceiling (2.8 GB;
+        # 2.2 GB at 4K) &
         # lazy depth twins + Patch 31 decoupled staging/PC texture pooling &
         # 1 GB IN_PC cap + Patch 32 128 MB send-spare cap.
-        effective_res = None
-        if quality in (None, "custom"):
-            if res is not None:
-                effective_res = res
-            elif series_x:
-                effective_res = "1440"
+        # The console memory profile follows the resolution the player picked,
+        # not the quality menu. It used to be skipped unless the quality was
+        # Custom, so Auto -- the default -- ran with no texture slab, no stream
+        # budget and no target reserve at all, at any resolution.
+        effective_res = res
+        if effective_res is None and series_x:
+            effective_res = "1440"
         is_series_x = effective_res is not None and preset_console(effective_res) == "series-x"
         env.setdefault("PLUTO_BUILD", "pluto-nvidia-rt")
+        # The engine side is the same on every card: shared shader code table,
+        # one staging pool, lazy depth twins, in-place windows.
         env["PLUTO_SHADER_CODE_TABLE_SHARED"] = "1"
-        env["PLUTO_VRAM_BUDGET_MB"] = "9200"
         env["PLUTO_CARD_WINDOWS_MB"] = "0"
-        env["PLUTO_WINDOWS_BAR_MB"] = "512" if is_series_x else "1024"
-        env["PLUTO_CARD_BUFFERS_MB"] = "1024"
-        env["PLUTO_TEXTURE_STAGE_MS"] = "16"
-        env["PLUTO_EARLY_TEXTURES_MS"] = "12"
+        # The memory side is sized to the card in front of the player, not to
+        # the 12 GB one this project measures on.
+        memory = memory_profile(card_mb, effective_res)
+        if not is_series_x:
+            # Series S never carried a texture slab or an explicit target
+            # reserve in the GUI: the runtime floor and run.sh's own defaults
+            # are what has been tested there.
+            memory.pop("PLUTO_TEXTURE_BUDGET_MB", None)
+            memory.pop("PLUTO_CARD_ROOM_FOR_TARGETS_MB", None)
+        env.update(memory)
+        # Paired run: 4/3 against 16/12 cut the VRAM peak by 1.65 GB
+        # (11.7 -> 10.0 GB), lifted p10 real fps 7.1 -> 21.2 and cut >100 ms
+        # windows by 74%. The higher budgets were buying texture arrival at the
+        # price of the card filling and spilling.
+        env["PLUTO_TEXTURE_STAGE_MS"] = "4"
+        env["PLUTO_EARLY_TEXTURES_MS"] = "3"
         env["PLUTO_DYNAMIC_SLOTS"] = "491520"
         env["PLUTO_DEPTH_TWINS"] = "lazy"
+        # The card reading the title's own memory where it lies instead of a
+        # copy of it (three interleaved pairs: -7.2, -4.3, -4.8 ms;
+        # 72 windows / 344 MB placed). The cap bounds the memory it locks.
+        env["PLUTO_INPLACE"] = "1"
+        env["PLUTO_INPLACE_MB"] = "8192"
         env["PLUTO_STAGING_POOL"] = "1"
         env["PLUTO_PC_TEXTURE_POOL"] = "1"
         env["PLUTO_IN_PC_BUDGET_MB"] = "1024"
@@ -611,17 +787,55 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         if hw_rt:
             env["PLUTO_RT_HOST_AS_LRU"] = "1"
         if is_series_x:
-            env["PLUTO_STREAM_BUDGET_MB"] = "3000"
-            env["PLUTO_TEXTURE_BUDGET_MB"] = "2200"
+            env["PLUTO_STREAM_BUDGET_MB"] = "4200"
+            # 3,200 at 1440p: a measured run had a 2,200 MB slab leaving
+            # 3.34 GB of the card unused while 2.1 GB of textures spilled into
+            # PC memory, and decided this bump. 4K keeps 2,200, the ceiling the
+            # cliff was measured with.
+            # (the slab comes from memory_profile above)
             env["PLUTO_TEXTURE_BUDGET_SWEEP"] = "1"
             env["PLUTO_TARGET_EVICT"] = "1"
             env["PLUTO_SHOW_AFTER"] = "1"  # grey neutral for fresh slots, not null/black
             if effective_res in ("1440", "1080-1440"):
                 env["PLUTO_1440P_LEGACY_UI"] = "1"
-            if effective_res == "1080-1440":
-                env["PLUTO_CARD_ROOM_FOR_TARGETS_MB"] = "2048"
+            # Both 1440 presets: the runtime's own default here is 3,072, so
+            # native 1440 was reserving 1,024 MB more than the 1440p arm that
+            # measured, and that reserve is the difference between the
+            # profile fitting its admission line and not.
+            # (the target reserve comes from memory_profile, sized to the card)
         if framegen:
             env["PLUTO_FRAMEGEN_STALL_RESET_MS"] = "2500"
+    if overlay:
+        # The runtime's own in-game settings panel (F10): the frame-rate line,
+        # the frame-generation multiplier, DLSS sharpness, the texture ceiling,
+        # the title's stream budget and textures in the PC's memory. Everything
+        # it changes takes effect without a restart, and is written to the file
+        # below so the next launch starts from it.
+        env["PLUTO_OVERLAY"] = "1"
+        console = "series-x" if series_x else "series-s"
+        panel_path = panel_choices_path(console)
+        env["PLUTO_PANEL_FILE"] = panel_choices_file(console)
+        try:
+            panel_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # the panel then simply does not remember; the launch still works
+
+        def panel_options(path: Path) -> dict[str, str]:
+            options = read_panel_choices(path)
+            if not framegen:
+                options.pop("PLUTO_FRAMEGEN_FRAMES", None)
+            return options
+
+        remembered = panel_options(panel_path)
+        if not panel_path.is_file():
+            # One-time migration from the shared file, so an upgrade keeps the
+            # choices the panel last made. Once this console writes its own
+            # file, the shared one is no longer consulted.
+            remembered = {**panel_options(PANEL_CHOICES), **remembered}
+        for name, value in remembered.items():
+            # The launcher's own profile wins: what the panel remembered is for
+            # the launches that do not come from this window (./play.sh).
+            env.setdefault(name, value)
     if high_textures:
         # Owner report 2026-12-10: cloth read soft and textures popped to a
         # stand-in. The launcher's 1024 px cap (run.sh TEXTURE_MAX) is the
@@ -638,13 +852,14 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         from .quality import QUALITY_IDS
         if quality not in QUALITY_IDS:
             raise ValueError(f"unknown quality choice: {quality}")
-        if quality != "custom":
-            if quality != "auto":
-                env["PLUTO_QUALITY"] = quality
-            if osd:
-                env["PLUTO_OSD"] = "1"
-            return env
-        env["PLUTO_QUALITY"] = "off"
+        # A tier is a set of defaults, not an override: presets.sh fills a
+        # value only when the launcher did not send one. The page's own
+        # resolution and upscaler therefore still go out below, so the game
+        # can never draw a different resolution than the window shows.
+        if quality == "custom":
+            env["PLUTO_QUALITY"] = "off"
+        elif quality != "auto":
+            env["PLUTO_QUALITY"] = quality
     if res is not None and res != DEFAULT_RES:
         preset_console(res)  # refuse an unknown id
         env["PLUTO_RES"] = res
@@ -654,6 +869,14 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
         if upscaler not in dict(UPSCALER_PRESETS):
             raise ValueError(f"unknown upscaler preset: {upscaler}")
         env["PLUTO_UPSCALER"] = upscaler
+    if monitor:
+        # Which display Wine's Wayland driver calls primary, so the game opens
+        # on the monitor the player picked rather than KDE's priority 1.
+        env["WAYLANDDRV_PRIMARY_MONITOR"] = monitor
+    if sharpness is not None and 0.0 <= sharpness <= 1.0 and env.get("PLUTO_UPSCALER", "").startswith("dlss"):
+        # The player's own choice, over the mild default: a soft picture is the
+        # one complaint this setting answers without a rebuild.
+        env["PLUTO_DLSS_SHARPNESS"] = f"{sharpness:.1f}"
     if env.get("PLUTO_UPSCALER", "").startswith("dlss"):
         # Owner report 2026-12-10: at dlss-performance a shirt read soft.
         # DLSS's own sharpening (0..1); 0.4 is the mild setting. A setting in
@@ -781,7 +1004,9 @@ def compute_launch_state(
             choose_enabled=False,
             options_enabled=False,
             status_title="Playing",
-            status_detail="Quit from the game as usual, or use Stop game.",
+            # (The settings below are frozen for this launch: the environment
+            # was handed to run.sh when Play was pressed.)
+            status_detail="Settings apply at the next launch. Quit from the game as usual, or use Stop game.",
         )
 
     if not gate.allows("play"):
@@ -959,17 +1184,139 @@ def last_launcher_message(text: str, max_chars: int = 240) -> str:
     return msg if len(msg) <= max_chars else msg[:max_chars - 1].rstrip() + "…"
 
 
+FAULT_HINTS = {
+    "13": ("The graphics card faulted (Xid 13)",
+           "A shader read outside its memory. With ray tracing on, that is the ray tracing: "
+           "start again with DXR off (Graphics)."),
+    "109": ("The graphics card reset itself (Xid 109)",
+            "The driver lost the card. Memory is the usual cause: turn High Textures off, "
+            "or close other programs first."),
+    "31": ("The graphics card faulted (Xid 31)",
+           "A write outside a buffer. Turn ray tracing off if it is on."),
+    "79": ("The graphics card fell off the bus (Xid 79)",
+           "The driver lost the card entirely. Reboot before the next run."),
+}
+
+
+MONITORS = re.compile(r"^Output:\s*\d+\s+(\S+)", re.M)
+
+
+def list_monitors(text: str) -> list[str]:
+    """The displays a `kscreen-doctor -o` report names, by output name.
+
+    Only the ones that are connected and enabled: a disabled output is listed
+    but the game cannot open on it. Pure, so the parser is tested without a
+    session.
+    """
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    found: list[str] = []
+    block: list[str] = []
+    for line in clean.splitlines():
+        if line.startswith("Output:"):
+            if block and any(b.strip() == "connected" for b in block) and any("enabled" in b for b in block):
+                found.append(block[0])
+            parts = line.split()
+            block = [parts[2]] if len(parts) >= 3 else []
+        elif block:
+            block.append(line.strip())
+    if block and any(b.strip() == "connected" for b in block) and any("enabled" in b for b in block):
+        found.append(block[0])
+    return found
+
+
+def read_monitors() -> list[str]:
+    """This session's displays, for the picker (empty when KDE cannot say)."""
+    try:
+        out = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return list_monitors(out)
+
+
+def read_ram_mb() -> int | None:
+    """This PC's installed memory, in MB (the kernel's own figure)."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+HIGH_TEXTURES_CARD_MB = 11 * 1024
+HIGH_TEXTURES_RAM_MB = 24 * 1024
+
+
+def recommended_profile(card_mb: int | None, ram_mb: int | None) -> dict[str, bool]:
+    """The switches the Recommended button sets for this PC.
+
+    The measured 12 GB profile: ray tracing off, the scoped barriers and the
+    VRAM headroom on. High Textures only where it fits: the 2K texture cap
+    took the working set from 17-18 GB to 26-27 GB, which swaps a
+    16 GB machine, so it needs a card of 11 GB or more *and* 24 GB of RAM.
+    """
+    card = card_mb or 0
+    ram = ram_mb or 0
+    return {
+        "hw_rt": False,
+        "scoped_barriers": True,
+        "vram_saver": True,
+        "high_textures": card >= HIGH_TEXTURES_CARD_MB and ram >= HIGH_TEXTURES_RAM_MB,
+    }
+
+
+def notice_fault(log_tail: str) -> tuple[str, str] | None:
+    """The first GPU fault class in a run's last lines, if there was one.
+
+    The runtime and run.sh both write it (`Xid (PCI:...) : 13`); the launcher
+    used to show only its own last message, which says nothing about the
+    driver.
+    """
+    for code in ("79", "109", "31", "13"):
+        if f"Xid (PCI:" in log_tail and f"): {code}," in log_tail:
+            return FAULT_HINTS[code]
+    if "Device Removed" in log_tail or "device lost" in log_tail.lower():
+        return ("The graphics card was lost", "Reboot before the next run, then try again.")
+    return None
+
+
+def high_textures_warning(ram_mb: int | None) -> str | None:
+    """What to say when High Textures is on for a PC that cannot hold it.
+
+    The 2K texture cap took the working set from 17-18 GB to 26-27 GB
+    as measured: on a 16 GB machine the run swaps, and the swap is what then
+    kills it.
+    """
+    if ram_mb is None or ram_mb >= HIGH_TEXTURES_RAM_MB:
+        return None
+    return (f"High Textures needs about 27 GB of RAM; this PC has {ram_mb // 1024} GB, "
+            "so the game will swap and stutter. Turn it off unless you add RAM.")
+
+
 def describe_exit(returncode: int | None, user_stopped: bool,
-                  ran_seconds: float = 0.0, message: str = "") -> ExitReport | None:
+                  ran_seconds: float = 0.0, message: str = "",
+                  fault: tuple[str, str] | None = None) -> ExitReport | None:
     """What the Play page says after the game's process ends.
 
     Nothing for a clean exit or a Stop the player asked for; an info line for a
-    stop from elsewhere; an error otherwise, with the launcher's last message.
+    Stop from elsewhere; an error otherwise, with the launcher's last message.
+    A GPU fault in the run's own log wins over the message: it names the cause
+    and what to change, which the exit code never does.
     """
     if returncode is None or returncode == 0:
         return None
     if user_stopped:
         return None
+    if fault is not None:
+        return ExitReport("error", fault[0], fault[1])
+    if returncode == -9:
+        # SIGKILL with no fault line: the kernel or an early-OOM daemon did it.
+        # Naming the likely cause is worth more than "an error occurred".
+        return ExitReport(
+            "error", "The game was killed",
+            "Something killed it outright. The usual cause is memory: turn High Textures off, "
+            "close other programs, or add RAM. The Logs page has the last lines it wrote.")
     if returncode in _STOP_CODES:
         return ExitReport("info", "The game was stopped", message or "It was stopped outside this window.")
     title = "The game didn't start" if ran_seconds < 20 else "The game closed with an error"

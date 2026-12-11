@@ -1,0 +1,1411 @@
+diff --git a/crates/pluto-gpu/src/lib.rs b/crates/pluto-gpu/src/lib.rs
+--- a/crates/pluto-gpu/src/lib.rs
++++ b/crates/pluto-gpu/src/lib.rs
+@@ -62,6 +62,13 @@
+ /// opt-in, default OFF with its users (`PLUTO_XMEM_PUNCH_HOLE`,
+ /// `PLUTO_UFFD_WATCH`).
+ pub mod linux_mm;
++/// True unified memory for the title's sparse physical pages (Idea 3,
++/// Option A): the pure tile-mapping planner and bookkeeper
++/// ([`sparse_unified::TileTable`], [`sparse_unified::TileBook`]) and, for
++/// Windows, the D3D12 reserved-buffer executor. Strictly default OFF
++/// behind `PLUTO_UNIFIED_SPARSE=1`; nothing calls it until Probe B
++/// passes and the paired A/B is registered.
++pub mod sparse_unified;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/pluto-gpu/src/sparse_unified.rs b/crates/pluto-gpu/src/sparse_unified.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pluto-gpu/src/sparse_unified.rs
+@@ -0,0 +1,1389 @@
++//! True unified memory for the title's sparse physical pages: a reserved
++//! (tiled) buffer whose 64 KiB tiles are the title's own pages of an
++//! opened host heap (`inplace.rs`), given and taken by `UpdateTileMappings`
++//! instead of copied by `shadow.rs` (Idea 3, Option A).
++//!
++//!
++//! The three layers are here, self-contained:
++//!
++//! - The switch: [`enabled`] (`PLUTO_UNIFIED_SPARSE=1`, strictly OFF
++//!   otherwise) and [`cap_mb`] (`PLUTO_UNIFIED_SPARSE_MB`, 2048 by
++//!   default, held between 256 and 8192). Nothing in the crate turns this
++//!   on, and nothing calls into the module yet: the wiring into
++//!   `host.rs` and `shadow.rs` is written only when Probe B's gates pass,
++//!   with the paired A/B registered before any run, as the repo rules ask.
++//! - The planner and the bookkeeper ([`TileTable`], [`TileBook`]): pure
++//!   Rust, no D3D12 anywhere near, so every rule of the console's
++//!   scatter-and-alias 64 KiB page table is unit-tested on any machine.
++//! - The executor (`#[cfg(windows)]` `executor`): the same COM calls
++//!   `inplace.rs` and `tiles.rs` already make — an opened host heap
++//!   (`executor::open_backing`), a reserved buffer over it
++//!   (`executor::UnifiedSparse::make`), and tile mappings given on the
++//!   host's queue (`executor::UnifiedSparse::apply`) — translating the
++//!   planner's batches into `D3D12_TILED_RESOURCE_COORDINATE`,
++//!   `D3D12_TILE_REGION_SIZE` and `D3D12_TILE_RANGE_FLAGS`.
++//!
++//! One measured fact stands between this and a run: `inplace.rs`'s file
++//! header — tile mappings into a heap opened from the title's memory are
++//! refused on the software adapter of this PC, and take the device with
++//! them. Probe B tests exactly the driver-side half of that (a sparse
++//! buffer whose `memoryTypeBits` accept the cached sysmem type); the
++//! switch stays OFF until then, and never turns itself on.
++
++use std::collections::{BTreeMap, VecDeque};
++use std::ffi::OsStr;
++use std::fmt;
++use std::sync::OnceLock;
++
++/// The console's physical page, and D3D12's standard tile: 64 KiB.
++pub const TILE_BYTES: usize = 64 << 10;
++
++/// `PLUTO_UNIFIED_SPARSE_MB` bounds and default, in MiB.
++pub const MIN_CAP_MB: usize = 256;
++pub const MAX_CAP_MB: usize = 8192;
++pub const DEFAULT_CAP_MB: usize = 2048;
++
++/// The switch's answer for one value of `PLUTO_UNIFIED_SPARSE`: 1 turns
++/// it on, and nothing else does (not 0, not 01, not " 1", not unset).
++fn switch_from(value: Option<&OsStr>) -> bool {
++    value.is_some_and(|v| v == "1")
++}
++
++/// [`cap_mb`]'s answer for one value of `PLUTO_UNIFIED_SPARSE_MB`: the
++/// number in it, or the default, held inside the bounds. Anything that is
++/// not a number is the default.
++fn cap_from(value: Option<&str>) -> usize {
++    value
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .unwrap_or(DEFAULT_CAP_MB)
++        .clamp(MIN_CAP_MB, MAX_CAP_MB)
++}
++
++/// Whether the prototype is switched on: `PLUTO_UNIFIED_SPARSE=1`, and
++/// nothing else. Read once; the answer never changes while it runs.
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| switch_from(std::env::var_os("PLUTO_UNIFIED_SPARSE").as_deref()))
++}
++
++/// How many MiB of the title's pages the prototype may back at once
++/// (`PLUTO_UNIFIED_SPARSE_MB`, default 2048, held in 256..=8192). Read
++/// once.
++pub fn cap_mb() -> usize {
++    static CAP: OnceLock<usize> = OnceLock::new();
++    *CAP.get_or_init(|| cap_from(std::env::var("PLUTO_UNIFIED_SPARSE_MB").ok().as_deref()))
++}
++
++/// One physical page of a backing heap: which heap, and which of its
++/// 64 KiB tiles. Several virtual slots may name the same pair (the
++/// console's multi-mapped pages, its `CopyPageMappingsBatchX`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TileSource {
++    pub heap_id: u32,
++    pub heap_tile: u32,
++}
++
++/// One batch of tile-mapping work, what the executor turns into exactly
++/// one `UpdateTileMappings` call: a region of `count` consecutive tiles
++/// of the reserved buffer, met by one range of one heap.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TileUpdateOp {
++    /// Consecutive virtual tiles take consecutive tiles of one heap
++    /// (`D3D12_TILE_RANGE_FLAG_NONE`).
++    BindRun {
++        dst_tile: u32,
++        heap_id: u32,
++        src_tile: u32,
++        count: u32,
++    },
++    /// Consecutive virtual tiles all take the same one tile of a heap
++    /// (`D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE`): the console's zero
++    /// and dummy pages, scattered over whole runs at one call.
++    BindReuse {
++        dst_tile: u32,
++        heap_id: u32,
++        src_tile: u32,
++        count: u32,
++    },
++    /// Consecutive virtual tiles lose their memory
++    /// (`D3D12_TILE_RANGE_FLAG_NULL`).
++    UnbindNull { dst_tile: u32, count: u32 },
++}
++
++impl TileUpdateOp {
++    /// The first virtual tile the op names.
++    pub fn dst_tile(&self) -> u32 {
++        match *self {
++            TileUpdateOp::BindRun { dst_tile, .. }
++            | TileUpdateOp::BindReuse { dst_tile, .. }
++            | TileUpdateOp::UnbindNull { dst_tile, .. } => dst_tile,
++        }
++    }
++
++    /// How many virtual tiles the op names.
++    pub fn count(&self) -> u32 {
++        match *self {
++            TileUpdateOp::BindRun { count, .. }
++            | TileUpdateOp::BindReuse { count, .. }
++            | TileUpdateOp::UnbindNull { count, .. } => count,
++        }
++    }
++
++    /// Whether the op gives memory (a bind) rather than taking it away.
++    pub fn binds(&self) -> bool {
++        !matches!(self, TileUpdateOp::UnbindNull { .. })
++    }
++}
++
++/// What a reservation has for the executor, once: the batch of mapping
++/// calls, how each backing heap's live-tile count moves with them, and
++/// how many mapping asks were no-ops (a slot mapped again to exactly
++/// what it had).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Flush {
++    pub ops: Vec<TileUpdateOp>,
++    /// Per heap, tiles bound less tiles unbound, summed over the batch.
++    pub refs: Vec<(u32, i64)>,
++    /// Slots a mapping call named whose mapping did not change.
++    pub skipped_same: usize,
++}
++
++/// Why a mapping call was refused. The reservation is untouched when it
++/// is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MapError {
++    /// The named virtual tiles do not fit in the reservation (`first`
++    /// at or past its end, or `first + count` past it).
++    OutOfRange { first: u32, tile_count: u32 },
++    /// The named source tiles run past what a `u32` tile index can say.
++    SourceRange { first: u32 },
++    /// `count` was 0: nothing is ever done for it.
++    Empty,
++}
++
++impl fmt::Display for MapError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match *self {
++            MapError::OutOfRange { first, tile_count } => {
++                write!(
++                    f,
++                    "tiles from {first} do not fit in the reservation of {tile_count} tiles"
++                )
++            }
++            MapError::SourceRange { first } => {
++                write!(f, "source tiles from {first} run past a u32 tile index")
++            }
++            MapError::Empty => write!(f, "no tiles named"),
++        }
++    }
++}
++
++impl std::error::Error for MapError {}
++
++/// One virtual reservation: `tile_count` 64 KiB slots from `base_va` up,
++/// each either without memory or showing one physical page of one
++/// backing heap ([`TileSource`], the same pair in many slots allowed).
++///
++/// It holds two states of every slot: what the title's page table says
++/// now ([`TileTable::source`]), and what the GPU's tile mappings said at
++/// the last [`TileTable::take_ops`]. A mapping call changes the first
++/// state; [`TileTable::take_ops`] reads the difference and answers with
++/// the smallest batch of [`TileUpdateOp`]s that makes the GPU agree —
++/// runs bound at one call, one tile repeated over a run at one call,
++/// unbound runs at one call, and nothing at all for what already agreed.
++pub struct TileTable {
++    base_va: usize,
++    /// What the title's page table says now.
++    slots: Vec<Option<TileSource>>,
++    /// What the GPU's tile mappings said at the last `take_ops`.
++    committed: Vec<Option<TileSource>>,
++    /// Slots a mapping call named since the last `take_ops`: a call that
++    /// asked for what the slot already had is counted, and costs nothing.
++    touched: Vec<bool>,
++}
++
++impl TileTable {
++    /// A reservation of `tile_count` empty slots from `base_va` (meant
++    /// to be 64 KiB aligned; [`TileTable::tile_at_va`] checks that
++    /// itself).
++    pub fn new(base_va: usize, tile_count: usize) -> TileTable {
++        TileTable {
++            base_va,
++            slots: vec![None; tile_count],
++            committed: vec![None; tile_count],
++            touched: vec![false; tile_count],
++        }
++    }
++
++    /// The reservation's first byte.
++    pub fn base_va(&self) -> usize {
++        self.base_va
++    }
++
++    /// The reservation's tiles.
++    pub fn tile_count(&self) -> usize {
++        self.slots.len()
++    }
++
++    /// What the title's page table says the slot shows now.
++    pub fn source(&self, dst_tile: u32) -> Option<TileSource> {
++        self.slots.get(dst_tile as usize).copied().flatten()
++    }
++
++    /// What the GPU's tile mappings say the slot shows (the last
++    /// [`TileTable::take_ops`]).
++    pub fn committed_source(&self, dst_tile: u32) -> Option<TileSource> {
++        self.committed.get(dst_tile as usize).copied().flatten()
++    }
++
++    /// Whether any slot differs from what the GPU last agreed to.
++    pub fn pending(&self) -> bool {
++        self.slots
++            .iter()
++            .zip(self.committed.iter())
++            .any(|(s, c)| s != c)
++    }
++
++    /// The first byte of virtual tile `dst_tile`; `None` past the
++    /// reservation.
++    pub fn va_of_tile(&self, dst_tile: u32) -> Option<usize> {
++        let tile = dst_tile as usize;
++        (tile < self.slots.len()).then(|| self.base_va + tile * TILE_BYTES)
++    }
++
++    /// Which virtual tile the 64 KiB-aligned byte `va` opens; `None` if
++    /// `va` is not on a 64 KiB line or lies outside the reservation.
++    pub fn tile_at_va(&self, va: usize) -> Option<u32> {
++        let within = va.checked_sub(self.base_va)?;
++        if within % TILE_BYTES != 0 {
++            return None;
++        }
++        let tile = within / TILE_BYTES;
++        (tile < self.slots.len()).then_some(tile as u32)
++    }
++
++    /// The half-open range of slots a call of `count` from `first`
++    /// names, if it fits in the reservation and names any.
++    fn range(&self, first: u32, count: u32) -> Result<std::ops::Range<usize>, MapError> {
++        if count == 0 {
++            return Err(MapError::Empty);
++        }
++        let first = first as usize;
++        let count = count as usize;
++        let end = first
++            .checked_add(count)
++            .filter(|&end| end <= self.slots.len())
++            .ok_or(MapError::OutOfRange {
++                first: first as u32,
++                tile_count: self.slots.len() as u32,
++            })?;
++        Ok(first..end)
++    }
++
++    fn fill(
++        &mut self,
++        range: std::ops::Range<usize>,
++        source: impl Fn(usize) -> Option<TileSource>,
++    ) {
++        for (i, slot) in self.slots[range.clone()].iter_mut().enumerate() {
++            *slot = source(range.start + i);
++            self.touched[range.start + i] = true;
++        }
++    }
++
++    /// Virtual tiles `[dst_tile, dst_tile + count)` take consecutive
++    /// tiles `[src_tile, src_tile + count)` of heap `heap_id` — one run
++    /// of the console's page table, met by one
++    /// `D3D12_TILE_RANGE_FLAG_NONE` range.
++    pub fn map_run(
++        &mut self,
++        dst_tile: u32,
++        heap_id: u32,
++        src_tile: u32,
++        count: u32,
++    ) -> Result<(), MapError> {
++        let range = self.range(dst_tile, count)?;
++        let src_last = u64::from(src_tile) + u64::from(count) - 1;
++        if src_last > u64::from(u32::MAX) {
++            return Err(MapError::SourceRange { first: src_tile });
++        }
++        self.fill(range, |i| {
++            Some(TileSource {
++                heap_id,
++                heap_tile: src_tile + (i as u32),
++            })
++        });
++        Ok(())
++    }
++
++    /// Virtual tiles `[dst_tile, dst_tile + count)` all take the one
++    /// tile `src_tile` of heap `heap_id` — the console's zero or dummy
++    /// page scattered over a run, met by one
++    /// `D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE` range.
++    pub fn map_reuse(
++        &mut self,
++        dst_tile: u32,
++        heap_id: u32,
++        src_tile: u32,
++        count: u32,
++    ) -> Result<(), MapError> {
++        let range = self.range(dst_tile, count)?;
++        self.fill(range, |_| {
++            Some(TileSource {
++                heap_id,
++                heap_tile: src_tile,
++            })
++        });
++        Ok(())
++    }
++
++    /// Virtual tiles `[dst_tile, dst_tile + count)` lose their memory,
++    /// met by one `D3D12_TILE_RANGE_FLAG_NULL` range.
++    pub fn unmap(&mut self, dst_tile: u32, count: u32) -> Result<(), MapError> {
++        let range = self.range(dst_tile, count)?;
++        self.fill(range, |_| None);
++        Ok(())
++    }
++
++    /// What virtual tiles `[src_tile, src_tile + count)` show is shown
++    /// by `[dst_tile, dst_tile + count)` too — the console's
++    /// `CopyPageMappingsBatchX`, aliases and all (the copy is taken from
++    /// a snapshot, so a source and a destination that touch do not
++    /// interfere).
++    pub fn copy_mapping(
++        &mut self,
++        src_tile: u32,
++        dst_tile: u32,
++        count: u32,
++    ) -> Result<(), MapError> {
++        let from = self.range(src_tile, count)?;
++        let to = self.range(dst_tile, count)?;
++        let taken: Vec<Option<TileSource>> = self.slots[from].to_vec();
++        self.fill(to, |i| taken[i]);
++        Ok(())
++    }
++
++    /// The smallest batch of ops that makes the GPU's tile mappings
++    /// agree with the title's page table, and how each backing heap's
++    /// live-tile count moves with it. The reservation's committed state
++    /// becomes the new one; a second call at once answers with nothing
++    /// ([`Flush::ops`] empty, [`Flush::refs`] empty), and every slot a
++    /// call named in vain is counted in [`Flush::skipped_same`].
++    pub fn take_ops(&mut self) -> Flush {
++        let n = self.slots.len();
++        // The refcount moves first, over the whole reservation: a slot's
++        // old source loses one, its new source gains one.
++        let mut refs: BTreeMap<u32, i64> = BTreeMap::new();
++        let mut skipped = 0;
++        for i in 0..n {
++            if self.committed[i] == self.slots[i] {
++                skipped += usize::from(self.touched[i]);
++                continue;
++            }
++            if let Some(old) = self.committed[i] {
++                *refs.entry(old.heap_id).or_default() -= 1;
++            }
++            if let Some(new) = self.slots[i] {
++                *refs.entry(new.heap_id).or_default() += 1;
++            }
++        }
++        // The ops: runs of change, in address order, cut into the fewest
++        // calls the three range kinds can say.
++        let mut ops = Vec::new();
++        let mut i = 0;
++        while i < n {
++            if self.committed[i] == self.slots[i] {
++                i += 1;
++                continue;
++            }
++            if self.slots[i].is_none() {
++                let mut j = i + 1;
++                while j < n && self.committed[j].is_some() && self.slots[j].is_none() {
++                    j += 1;
++                }
++                ops.push(TileUpdateOp::UnbindNull {
++                    dst_tile: i as u32,
++                    count: (j - i) as u32,
++                });
++                self.committed[i..j].fill(None);
++                i = j;
++                continue;
++            }
++            let heap = self.slots[i].map(|s| s.heap_id).unwrap_or_default();
++            // The whole run of changed binds of this heap, then the
++            // fewest reuse and run ranges over it.
++            let mut end = i + 1;
++            while end < n
++                && self.committed[end] != self.slots[end]
++                && self.slots[end].is_some_and(|s| s.heap_id == heap)
++            {
++                end += 1;
++            }
++            let mut at = i;
++            while at < end {
++                let first_tile = self.slots[at].map(|s| s.heap_tile).unwrap_or_default();
++                let mut same_end = at + 1;
++                while same_end < end
++                    && self.slots[same_end].map(|s| s.heap_tile) == Some(first_tile)
++                {
++                    same_end += 1;
++                }
++                if same_end - at >= 2 {
++                    ops.push(TileUpdateOp::BindReuse {
++                        dst_tile: at as u32,
++                        heap_id: heap,
++                        src_tile: first_tile,
++                        count: (same_end - at) as u32,
++                    });
++                    at = same_end;
++                    continue;
++                }
++                let mut run_end = at + 1;
++                let mut prev = u64::from(first_tile);
++                while run_end < end {
++                    let tile = self.slots[run_end]
++                        .map(|s| u64::from(s.heap_tile))
++                        .unwrap_or_default();
++                    if tile != prev + 1 {
++                        break;
++                    }
++                    prev = tile;
++                    run_end += 1;
++                }
++                ops.push(TileUpdateOp::BindRun {
++                    dst_tile: at as u32,
++                    heap_id: heap,
++                    src_tile: first_tile,
++                    count: (run_end - at) as u32,
++                });
++                at = run_end;
++            }
++            self.committed[i..end].clone_from_slice(&self.slots[i..end]);
++            i = end;
++        }
++        self.touched.fill(false);
++        Flush {
++            ops,
++            refs: refs.into_iter().filter(|&(_, delta)| delta != 0).collect(),
++            skipped_same: skipped,
++        }
++    }
++}
++
++/// Why a bookkeeping call was refused.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BookError {
++    /// No reservation was added at this address.
++    UnknownTable { base_va: usize },
++    /// The heap was never opened, or was released already.
++    UnknownHeap { heap_id: u32 },
++    /// A heap of this number is open, or waits in the retirement queue.
++    DuplicateHeap { heap_id: u32 },
++    /// A reservation is already kept at this address.
++    DuplicateTable { base_va: usize },
++    /// The heap still has tiles bound: unbind before closing it.
++    HeapBound { heap_id: u32, live_tiles: usize },
++    /// The heap is closed and waits for its fence: nothing may bind to
++    /// it, and closing it again says nothing new.
++    HeapClosed { heap_id: u32 },
++    /// A batch unbinds a tile the book never counted as bound.
++    RefcountUnderflow { heap_id: u32, live_tiles: usize },
++}
++
++impl fmt::Display for BookError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match *self {
++            BookError::UnknownTable { base_va } => write!(f, "no reservation at {base_va:#x}"),
++            BookError::UnknownHeap { heap_id } => write!(f, "no backing heap {heap_id}"),
++            BookError::DuplicateHeap { heap_id } => {
++                write!(f, "backing heap {heap_id} is already kept")
++            }
++            BookError::DuplicateTable { base_va } => {
++                write!(f, "a reservation is already kept at {base_va:#x}")
++            }
++            BookError::HeapBound {
++                heap_id,
++                live_tiles,
++            } => {
++                write!(
++                    f,
++                    "backing heap {heap_id} still has {live_tiles} tiles bound"
++                )
++            }
++            BookError::HeapClosed { heap_id } => write!(
++                f,
++                "backing heap {heap_id} is closed and waits for its fence"
++            ),
++            BookError::RefcountUnderflow {
++                heap_id,
++                live_tiles,
++            } => {
++                write!(
++                    f,
++                    "backing heap {heap_id} has {live_tiles} tiles live, and the batch unbinds more"
++                )
++            }
++        }
++    }
++}
++
++impl std::error::Error for BookError {}
++
++/// One backing heap let go of, waiting for the GPU to finish what its
++/// tiles were mapped for: released only once the fence named here is
++/// complete ([`TileBook::retire_ready`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RetiredHeap {
++    pub heap_id: u32,
++    pub fence: u64,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct HeapState {
++    live_tiles: usize,
++    closed: bool,
++}
++
++/// The bookkeeper over the reservations and the backing heaps of one
++/// prototype: which heap has how many tiles bound, and which heap may be
++/// released (no tile bound, closed, and its fence complete). A heap
++/// opened from the title's memory is never released while any tile is
++/// still bound or in flight on the GPU — [`TileBook::close_heap`]
++/// refuses while tiles are bound, and [`TileBook::retire_ready`] names a
++/// closed heap only once its fence is complete.
++pub struct TileBook {
++    tables: BTreeMap<usize, TileTable>,
++    heaps: BTreeMap<u32, HeapState>,
++    retired: VecDeque<RetiredHeap>,
++}
++
++impl TileBook {
++    pub fn new() -> TileBook {
++        TileBook {
++            tables: BTreeMap::new(),
++            heaps: BTreeMap::new(),
++            retired: VecDeque::new(),
++        }
++    }
++
++    /// Keeps a reservation. Two at one address are refused.
++    pub fn add_table(&mut self, table: TileTable) -> Result<(), BookError> {
++        if self.tables.contains_key(&table.base_va) {
++            return Err(BookError::DuplicateTable {
++                base_va: table.base_va,
++            });
++        }
++        self.tables.insert(table.base_va, table);
++        Ok(())
++    }
++
++    pub fn table(&self, base_va: usize) -> Option<&TileTable> {
++        self.tables.get(&base_va)
++    }
++
++    pub fn table_mut(&mut self, base_va: usize) -> Option<&mut TileTable> {
++        self.tables.get_mut(&base_va)
++    }
++
++    /// A backing heap of number `heap_id` is opened (or opened again,
++    /// after [`TileBook::retire_ready`] released one of that number).
++    pub fn open_heap(&mut self, heap_id: u32) -> Result<(), BookError> {
++        if self.heaps.contains_key(&heap_id) {
++            return Err(BookError::DuplicateHeap { heap_id });
++        }
++        self.heaps.insert(
++            heap_id,
++            HeapState {
++                live_tiles: 0,
++                closed: false,
++            },
++        );
++        Ok(())
++    }
++
++    /// How many tiles of the heap are bound now; `None` if it is not
++    /// kept.
++    pub fn heap_live_tiles(&self, heap_id: u32) -> Option<usize> {
++        self.heaps.get(&heap_id).map(|state| state.live_tiles)
++    }
++
++    /// The heap is let go of: it may have no tile bound, and once its
++    /// fence of `fence` is complete [`TileBook::retire_ready`] names it
++    /// for release. Refused while tiles are bound, for a heap never
++    /// opened, and for one already closed.
++    pub fn close_heap(&mut self, heap_id: u32, fence: u64) -> Result<RetiredHeap, BookError> {
++        let Some(state) = self.heaps.get_mut(&heap_id) else {
++            return Err(BookError::UnknownHeap { heap_id });
++        };
++        if state.closed {
++            return Err(BookError::HeapClosed { heap_id });
++        }
++        if state.live_tiles != 0 {
++            return Err(BookError::HeapBound {
++                heap_id,
++                live_tiles: state.live_tiles,
++            });
++        }
++        state.closed = true;
++        let retired = RetiredHeap { heap_id, fence };
++        self.retired.push_back(retired);
++        Ok(retired)
++    }
++
++    /// The backing heaps whose fence of `completed_fence` or less is
++    /// complete: their numbers, and their records gone (a number is free
++    /// for [`TileBook::open_heap`] again). Everything else waits.
++    pub fn retire_ready(&mut self, completed_fence: u64) -> Vec<u32> {
++        let mut ready = Vec::new();
++        while self
++            .retired
++            .front()
++            .is_some_and(|r| r.fence <= completed_fence)
++        {
++            if let Some(r) = self.retired.pop_front() {
++                self.heaps.remove(&r.heap_id);
++                ready.push(r.heap_id);
++            }
++        }
++        ready
++    }
++
++    /// Books a [`Flush`] of the reservation at `base_va`: every heap it
++    /// names must be open and open for binding (not closed), no count
++    /// may go under zero; then the live-tile counts move, and the ops
++    /// come back for the executor to give to the GPU. Refused batches
++    /// change nothing.
++    pub fn apply(&mut self, _base_va: usize, flush: Flush) -> Result<Vec<TileUpdateOp>, BookError> {
++        for &(heap_id, delta) in &flush.refs {
++            let Some(state) = self.heaps.get(&heap_id) else {
++                return Err(BookError::UnknownHeap { heap_id });
++            };
++            if state.closed && delta > 0 {
++                return Err(BookError::HeapClosed { heap_id });
++            }
++            if state.live_tiles as i64 + delta < 0 {
++                return Err(BookError::RefcountUnderflow {
++                    heap_id,
++                    live_tiles: state.live_tiles,
++                });
++            }
++        }
++        for &(heap_id, delta) in &flush.refs {
++            let Some(state) = self.heaps.get_mut(&heap_id) else {
++                continue;
++            };
++            state.live_tiles = (state.live_tiles as i64 + delta) as usize;
++        }
++        Ok(flush.ops)
++    }
++
++    /// Whether any reservation differs from what the GPU last agreed to.
++    pub fn pending(&self) -> bool {
++        self.tables.values().any(TileTable::pending)
++    }
++}
++
++impl Default for TileBook {
++    fn default() -> Self {
++        TileBook::new()
++    }
++}
++
++/// The D3D12 half: an opened host heap, a reserved buffer over it, and
++/// the planner's batches given to the GPU as `UpdateTileMappings` calls
++/// on the host's queue, exactly as `inplace.rs` opens its heaps and
++/// `tiles.rs` gives its tiles. Nothing here is reached until Probe B
++/// passes and the wiring is written; until then the batch and the book
++/// are tested on their own.
++#[cfg(windows)]
++pub(crate) mod executor {
++    #![allow(dead_code)] // the executor stays unwired until Probe B passes
++
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++
++    use super::{Flush, TILE_BYTES, TileUpdateOp};
++
++    /// Since the start: `UpdateTileMappings` calls; tiles given memory;
++    /// tiles whose memory was taken away; mapping asks that asked for
++    /// what the slot already had; the microseconds of the calls.
++    pub(crate) static BIND_CALLS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static TILES_BOUND: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static TILES_UNBOUND: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static TILES_SKIPPED_SAME: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static UPDATE_US: AtomicU64 = AtomicU64::new(0);
++
++    /// A reserved buffer whose tiles are the title's own pages of one
++    /// opened host heap, and the fence its batches are waited on by.
++    /// Dropping it drops the buffer first, then the heap, so no mapping
++    /// outlives the heap it names.
++    pub(crate) struct UnifiedSparse {
++        pub(crate) buffer: ID3D12Resource,
++        pub(crate) heap: ID3D12Heap,
++        /// The GPU address of the buffer's first tile.
++        pub(crate) gpu: u64,
++        pub(crate) tile_count: u32,
++        fence: ID3D12Fence,
++        /// The value of the last batch's signal: a heap retired behind
++        /// the mappings of that batch waits for at least this.
++        signalled: u64,
++    }
++
++    // SAFETY: D3D12 resources, heaps and fences are free-threaded; the
++    // batch's fence value is plain numbers behind no lock.
++    unsafe impl Send for UnifiedSparse {}
++    // SAFETY: as above.
++    unsafe impl Sync for UnifiedSparse {}
++
++    /// Opens a heap on memory the process has, by `inplace.rs`'s two
++    /// openings: `From::Section` (`OpenExistingHeapFromFileMapping`, for
++    /// a `SEC_COMMIT` section) or `From::Part`
++    /// (`OpenExistingHeapFromAddress1`, for committed memory by address).
++    pub(crate) fn open_backing(
++        device: &ID3D12Device,
++        from: crate::inplace::From,
++    ) -> windows::core::Result<ID3D12Heap> {
++        crate::inplace::open(device, from)
++    }
++
++    impl UnifiedSparse {
++        /// A reserved buffer of the first `bytes / 64 KiB` whole tiles of
++        /// `heap`, in the common state, shaders reading and writing it as
++        /// any buffer: `ALLOW_CROSS_ADAPTER` because the opened heap is
++        /// cross-adapter shared, `ALLOW_UNORDERED_ACCESS` because shaders
++        /// write it. The mappings start all empty (a tile without memory
++        /// reads zeros, as D3D12 says).
++        pub(crate) fn make(
++            device: &ID3D12Device,
++            heap: &ID3D12Heap,
++            bytes: u64,
++        ) -> windows::core::Result<UnifiedSparse> {
++            let tile_count = (bytes as usize / TILE_BYTES) as u32;
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: u64::from(tile_count) * TILE_BYTES as u64,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                SampleDesc: DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
++                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                ..Default::default()
++            };
++            let mut made: Option<ID3D12Resource> = None;
++            // SAFETY: plain creation of a reserved resource in a live heap.
++            unsafe {
++                device.CreateReservedResource(
++                    &desc,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    None,
++                    &mut made,
++                )?
++            };
++            let buffer = made.ok_or_else(windows::core::Error::empty)?;
++            // SAFETY: a live reserved buffer.
++            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++            // SAFETY: valid device handle.
++            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
++            Ok(UnifiedSparse {
++                buffer,
++                heap: heap.clone(),
++                gpu,
++                tile_count,
++                fence,
++                signalled: 0,
++            })
++        }
++
++        /// Gives one [`Flush`]'s ops to the GPU, one
++        /// `UpdateTileMappings` call an op, on the host's queue and in
++        /// order with its lists (as `tiles.rs` gives its tiles), then
++        /// signals the fence once for the whole batch: everything the
++        /// batch mapped is on the card before the signal is complete.
++        pub(crate) fn apply(&mut self, flush: &Flush) -> windows::core::Result<()> {
++            let Some(host) = crate::host::host() else {
++                return Err(windows::core::Error::empty());
++            };
++            for op in &flush.ops {
++                let (flag, start) = match *op {
++                    TileUpdateOp::BindRun { src_tile, .. } => {
++                        (D3D12_TILE_RANGE_FLAG_NONE, src_tile)
++                    }
++                    TileUpdateOp::BindReuse { src_tile, .. } => {
++                        (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, src_tile)
++                    }
++                    TileUpdateOp::UnbindNull { .. } => (D3D12_TILE_RANGE_FLAG_NULL, 0),
++                };
++                let at = D3D12_TILED_RESOURCE_COORDINATE {
++                    X: op.dst_tile(),
++                    Y: 0,
++                    Z: 0,
++                    Subresource: 0,
++                };
++                let size = D3D12_TILE_REGION_SIZE {
++                    NumTiles: op.count(),
++                    ..Default::default()
++                };
++                let flags = [flag];
++                let starts = [start];
++                let counts = [op.count()];
++                let began = std::time::Instant::now();
++                // SAFETY: a live reserved buffer and a live heap of ours;
++                // one region of `op.count()` tiles from the buffer's tile
++                // `op.dst_tile()`, one range whose count is the same, in
++                // three arrays of one that live through the call.
++                unsafe {
++                    host.queue().UpdateTileMappings(
++                        &self.buffer,
++                        1,
++                        Some(&raw const at),
++                        Some(&raw const size),
++                        &self.heap,
++                        1,
++                        Some(flags.as_ptr()),
++                        Some(starts.as_ptr()),
++                        Some(counts.as_ptr()),
++                        D3D12_TILE_MAPPING_FLAG_NONE,
++                    );
++                }
++                BIND_CALLS.fetch_add(1, Ordering::Relaxed);
++                UPDATE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
++                crate::host::tiles_mapped_on(host.queue());
++                match *op {
++                    TileUpdateOp::BindRun { count, .. } | TileUpdateOp::BindReuse { count, .. } => {
++                        TILES_BOUND.fetch_add(u64::from(count), Ordering::Relaxed);
++                    }
++                    TileUpdateOp::UnbindNull { count, .. } => {
++                        TILES_UNBOUND.fetch_add(u64::from(count), Ordering::Relaxed);
++                    }
++                }
++            }
++            TILES_SKIPPED_SAME.fetch_add(flush.skipped_same as u64, Ordering::Relaxed);
++            self.signalled = self.signalled.wrapping_add(1);
++            // SAFETY: our fence on the host's queue; the signal is
++            // ordered after the mappings of this batch, as any queue
++            // work is.
++            unsafe { host.queue().Signal(&self.fence, self.signalled)? };
++            Ok(())
++        }
++
++        /// The value of the last batch's signal.
++        pub(crate) fn fence_value(&self) -> u64 {
++            self.signalled
++        }
++
++        /// Whether the GPU has finished everything mapped so far: every
++        /// batch's signal is complete. A backing heap is released only
++        /// once this holds for the batch that last named its tiles.
++        pub(crate) fn settled(&self) -> bool {
++            // SAFETY: a live fence; GetCompletedValue is thread-safe.
++            unsafe { self.fence.GetCompletedValue() >= self.signalled }
++        }
++    }
++
++    /// The line of what the prototype has done, for the log at the frame
++    /// line.
++    pub(crate) fn status() {
++        let calls = BIND_CALLS.load(Ordering::Relaxed);
++        if calls == 0 {
++            return;
++        }
++        let us = UPDATE_US.load(Ordering::Relaxed);
++        tracing::info!(
++            "sparse unified memory: {} UpdateTileMappings calls in {} microseconds ({} a call), {} tiles given, {} taken back, {} mapping asks were no-ops",
++            calls,
++            us,
++            us / calls.max(1),
++            TILES_BOUND.load(Ordering::Relaxed),
++            TILES_UNBOUND.load(Ordering::Relaxed),
++            TILES_SKIPPED_SAME.load(Ordering::Relaxed),
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 1: consecutive linear mappings coalesce into one `BindRun`.
++    #[test]
++    fn bind_run_coalesces_consecutive_tiles() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        t.map_run(0, 7, 100, 3).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![TileUpdateOp::BindRun {
++                dst_tile: 0,
++                heap_id: 7,
++                src_tile: 100,
++                count: 3
++            }]
++        );
++        assert_eq!(flush.refs, vec![(7, 3)]);
++        assert_eq!(flush.skipped_same, 0);
++        assert!(!t.pending());
++    }
++
++    /// 2: the same one tile repeated over a run coalesces into one
++    /// `BindReuse`.
++    #[test]
++    fn bind_reuse_coalesces_repeated_single_tile() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        t.map_reuse(2, 9, 55, 4).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![TileUpdateOp::BindReuse {
++                dst_tile: 2,
++                heap_id: 9,
++                src_tile: 55,
++                count: 4
++            }]
++        );
++        assert_eq!(flush.refs, vec![(9, 4)]);
++    }
++
++    /// 3: unmaps of a run coalesce into one `UnbindNull`, and the heap's
++    /// count loses what the bind added.
++    #[test]
++    fn unbind_null_coalesces() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        t.map_run(0, 7, 100, 3).unwrap();
++        let first = t.take_ops();
++        assert_eq!(first.refs, vec![(7, 3)]);
++        t.unmap(0, 3).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![TileUpdateOp::UnbindNull {
++                dst_tile: 0,
++                count: 3
++            }]
++        );
++        assert_eq!(flush.refs, vec![(7, -3)]);
++    }
++
++    /// 4: a mixed ask — unmap, overwrite, reuse and an aliased copy —
++    /// comes out as the fewest ops of the right kinds, in address order.
++    #[test]
++    fn mixed_map_unmap_overwrite_and_alias() {
++        let mut t = TileTable::new(0x1_0000, 6);
++        t.map_run(0, 1, 10, 3).unwrap();
++        let _ = t.take_ops();
++        // Slot 1 loses its memory; slots 3 and 4 take one tile of heap 2;
++        // slot 5 shows what slot 0 shows (an alias).
++        t.unmap(1, 1).unwrap();
++        t.map_reuse(3, 2, 80, 2).unwrap();
++        t.copy_mapping(0, 5, 1).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![
++                TileUpdateOp::UnbindNull {
++                    dst_tile: 1,
++                    count: 1
++                },
++                TileUpdateOp::BindReuse {
++                    dst_tile: 3,
++                    heap_id: 2,
++                    src_tile: 80,
++                    count: 2
++                },
++                TileUpdateOp::BindRun {
++                    dst_tile: 5,
++                    heap_id: 1,
++                    src_tile: 10,
++                    count: 1
++                },
++            ]
++        );
++        // Heap 1: one tile unbound and one bound (the alias): nothing.
++        // Heap 2: two tiles bound.
++        assert_eq!(flush.refs, vec![(2, 2)]);
++        assert_eq!(
++            t.source(5),
++            Some(TileSource {
++                heap_id: 1,
++                heap_tile: 10
++            })
++        );
++        assert_eq!(t.source(0), t.source(5), "the copy made an alias");
++    }
++
++    /// 5: a copy from a source that spans mapped and unmapped slots
++    /// copies exactly that.
++    #[test]
++    fn copy_mapping_takes_unmapped_sources_too() {
++        let mut t = TileTable::new(0x1_0000, 4);
++        t.map_run(0, 3, 5, 1).unwrap();
++        let _ = t.take_ops();
++        // Slots 0 and 1: mapped and unmapped. Slots 2 and 3 take them.
++        t.copy_mapping(0, 2, 2).unwrap();
++        let flush = t.take_ops();
++        // Slot 2 takes slot 0's page; slot 3 takes slot 1's (nothing):
++        // one bind, one tile.
++        assert_eq!(
++            flush.ops,
++            vec![TileUpdateOp::BindRun {
++                dst_tile: 2,
++                heap_id: 3,
++                src_tile: 5,
++                count: 1
++            }]
++        );
++        assert_eq!(flush.refs, vec![(3, 1)]);
++        assert_eq!(t.source(3), None);
++    }
++
++    /// 6: mapping a slot again to exactly what it has costs nothing.
++    #[test]
++    fn idempotent_remap_emits_nothing() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        t.map_run(0, 3, 10, 2).unwrap();
++        let _ = t.take_ops();
++        t.map_run(0, 3, 10, 2).unwrap();
++        t.map_reuse(1, 3, 11, 1).unwrap();
++        let flush = t.take_ops();
++        assert!(flush.ops.is_empty(), "no ops for what already agrees");
++        assert!(
++            flush.refs.is_empty(),
++            "no refcount moves for what already agrees"
++        );
++        assert_eq!(
++            flush.skipped_same, 2,
++            "both slots were named and asked in vain"
++        );
++        assert!(!t.pending());
++    }
++
++    /// 7: out-of-bounds asks are refused, and nothing changes.
++    #[test]
++    fn out_of_bounds_is_refused() {
++        let mut t = TileTable::new(0x1_0000, 4);
++        assert_eq!(
++            t.map_run(4, 1, 0, 1),
++            Err(MapError::OutOfRange {
++                first: 4,
++                tile_count: 4
++            })
++        );
++        assert_eq!(
++            t.map_run(0, 1, 0, u32::MAX),
++            Err(MapError::OutOfRange {
++                first: 0,
++                tile_count: 4
++            })
++        );
++        assert_eq!(
++            t.unmap(3, 2),
++            Err(MapError::OutOfRange {
++                first: 3,
++                tile_count: 4
++            })
++        );
++        assert_eq!(
++            t.copy_mapping(2, 3, 2),
++            Err(MapError::OutOfRange {
++                first: 3,
++                tile_count: 4
++            })
++        );
++        assert_eq!(t.map_run(0, 1, 0, 0), Err(MapError::Empty));
++        assert_eq!(t.unmap(0, 0), Err(MapError::Empty));
++        // Nothing was written by any refused call.
++        assert!(!t.pending());
++        assert!(t.take_ops().ops.is_empty());
++    }
++
++    /// 8: a source run past what a `u32` tile index can say is refused.
++    #[test]
++    fn source_range_overflow_is_refused() {
++        let mut t = TileTable::new(0x1_0000, 4);
++        assert_eq!(
++            t.map_run(0, 1, u32::MAX, 2),
++            Err(MapError::SourceRange { first: u32::MAX })
++        );
++        // The last tile of the address space alone is fine.
++        t.map_run(0, 1, u32::MAX - 1, 2).unwrap();
++        assert_eq!(
++            t.source(1),
++            Some(TileSource {
++                heap_id: 1,
++                heap_tile: u32::MAX
++            })
++        );
++    }
++
++    /// 9: an overwrite in the middle of a bound run splits the batch,
++    /// and the refcounts move both ways.
++    #[test]
++    fn overwrite_mid_run_splits_the_batch() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        t.map_run(0, 7, 10, 4).unwrap();
++        let _ = t.take_ops();
++        t.map_run(2, 8, 50, 1).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![TileUpdateOp::BindRun {
++                dst_tile: 2,
++                heap_id: 8,
++                src_tile: 50,
++                count: 1
++            }]
++        );
++        assert_eq!(flush.refs, vec![(7, -1), (8, 1)]);
++    }
++
++    /// 10: aliased pages in a run are said with fewest calls: two equal
++    /// neighbours make a `BindReuse`, the straight run around them a
++    /// `BindRun`.
++    #[test]
++    fn alias_runs_split_into_reuse_and_run() {
++        let mut t = TileTable::new(0x1_0000, 8);
++        // Slots 0 and 1 take page 5 twice; slots 2 and 3 take 6 and 7.
++        t.map_reuse(0, 4, 5, 2).unwrap();
++        t.map_run(2, 4, 6, 2).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            flush.ops,
++            vec![
++                TileUpdateOp::BindReuse {
++                    dst_tile: 0,
++                    heap_id: 4,
++                    src_tile: 5,
++                    count: 2
++                },
++                TileUpdateOp::BindRun {
++                    dst_tile: 2,
++                    heap_id: 4,
++                    src_tile: 6,
++                    count: 2
++                },
++            ]
++        );
++        assert_eq!(flush.refs, vec![(4, 4)]);
++    }
++
++    /// 11: the bookkeeper's live-tile counts follow the batches, and a
++    /// heap is never released while tiles are bound or its fence is in
++    /// the air.
++    #[test]
++    fn book_tracks_refcounts_and_fenced_retirement() {
++        let mut book = TileBook::new();
++        book.open_heap(5).unwrap();
++        let t = TileTable::new(0x1_0000, 8);
++        book.add_table(t).unwrap();
++        let table = book.table_mut(0x1_0000).unwrap();
++        table.map_run(0, 5, 10, 3).unwrap();
++        let flush = table.take_ops();
++        let ops = book.apply(0x1_0000, flush).unwrap();
++        assert_eq!(ops.len(), 1);
++        assert_eq!(book.heap_live_tiles(5), Some(3));
++        // Refused while tiles are bound, however good the fence value.
++        assert_eq!(
++            book.close_heap(5, 10),
++            Err(BookError::HeapBound {
++                heap_id: 5,
++                live_tiles: 3
++            })
++        );
++        // Unbind everything: two batches, since the ops differ.
++        let table = book.table_mut(0x1_0000).unwrap();
++        table.unmap(0, 3).unwrap();
++        let flush = table.take_ops();
++        let ops = book.apply(0x1_0000, flush).unwrap();
++        assert_eq!(
++            ops,
++            vec![TileUpdateOp::UnbindNull {
++                dst_tile: 0,
++                count: 3
++            }]
++        );
++        assert_eq!(book.heap_live_tiles(5), Some(0));
++        // A batch that binds a closed heap is refused before it moves
++        // any count.
++        book.close_heap(5, 10).unwrap();
++        let fresh = TileTable::new(0x2_0000, 2);
++        book.add_table(fresh).unwrap();
++        let fresh = book.table_mut(0x2_0000).unwrap();
++        fresh.map_run(0, 5, 0, 1).unwrap();
++        let flush = fresh.take_ops();
++        assert_eq!(
++            book.apply(0x2_0000, flush),
++            Err(BookError::HeapClosed { heap_id: 5 })
++        );
++        // The fence in the air: the heap is not named yet.
++        assert!(book.retire_ready(9).is_empty());
++        assert_eq!(book.heap_live_tiles(5), Some(0), "the closed record waits");
++        // The fence complete: the heap is named, and its number is free.
++        assert_eq!(book.retire_ready(10), vec![5]);
++        assert_eq!(book.heap_live_tiles(5), None);
++        assert!(book.retire_ready(10).is_empty(), "nothing waits twice");
++        book.open_heap(5).unwrap();
++        assert_eq!(book.heap_live_tiles(5), Some(0));
++    }
++
++    /// 12: a batch naming a heap the book never opened is refused, as is
++    /// one that unbinds more than the book counts.
++    #[test]
++    fn apply_rejects_unknown_heaps_and_underflow() {
++        let mut book = TileBook::new();
++        let mut t = TileTable::new(0x1_0000, 4);
++        t.map_run(0, 6, 0, 1).unwrap();
++        let flush = t.take_ops();
++        assert_eq!(
++            book.apply(0x1_0000, flush.clone()),
++            Err(BookError::UnknownHeap { heap_id: 6 })
++        );
++        book.open_heap(1).unwrap();
++        // A hand-made batch that unbinds two tiles of a heap with none.
++        let undo = Flush {
++            refs: vec![(1, -2)],
++            ..Flush::default()
++        };
++        assert_eq!(
++            book.apply(0x1_0000, undo),
++            Err(BookError::RefcountUnderflow {
++                heap_id: 1,
++                live_tiles: 0
++            })
++        );
++        // Nothing moved by any refused batch.
++        assert_eq!(book.heap_live_tiles(1), Some(0));
++        assert!(!book.pending());
++    }
++
++    /// 13: unbinding a slot that never had memory costs nothing (and is
++    /// counted among the asks in vain).
++    #[test]
++    fn unmap_of_never_mapped_makes_nothing() {
++        let mut t = TileTable::new(0x1_0000, 4);
++        t.unmap(0, 4).unwrap();
++        let flush = t.take_ops();
++        assert!(flush.ops.is_empty());
++        assert!(flush.refs.is_empty());
++        assert_eq!(flush.skipped_same, 4);
++    }
++
++    /// 14: `CopyPageMappingsBatchX`'s alias counting: unbinding one of
++    /// two slots that show the same page leaves the page's other user.
++    #[test]
++    fn aliased_unbind_keeps_the_other_alias() {
++        let mut book = TileBook::new();
++        book.open_heap(2).unwrap();
++        let t = TileTable::new(0x1_0000, 4);
++        book.add_table(t).unwrap();
++        let table = book.table_mut(0x1_0000).unwrap();
++        table.map_run(0, 2, 7, 1).unwrap();
++        table.copy_mapping(0, 1, 1).unwrap();
++        let flush = table.take_ops();
++        let ops = book.apply(0x1_0000, flush).unwrap();
++        assert_eq!(
++            ops,
++            vec![TileUpdateOp::BindReuse {
++                dst_tile: 0,
++                heap_id: 2,
++                src_tile: 7,
++                count: 2
++            }],
++            "both changed slots show the same page: one reuse range"
++        );
++        assert_eq!(book.heap_live_tiles(2), Some(2));
++        let table = book.table_mut(0x1_0000).unwrap();
++        table.unmap(0, 1).unwrap();
++        let flush = table.take_ops();
++        let ops = book.apply(0x1_0000, flush).unwrap();
++        assert_eq!(
++            ops,
++            vec![TileUpdateOp::UnbindNull {
++                dst_tile: 0,
++                count: 1
++            }]
++        );
++        assert_eq!(
++            book.heap_live_tiles(2),
++            Some(1),
++            "the alias on slot 1 keeps the page"
++        );
++    }
++
++    /// 15: the switch is strictly `1`.
++    #[test]
++    fn switch_is_strictly_one() {
++        use std::ffi::OsString;
++        assert!(!switch_from(None));
++        assert!(switch_from(Some(&OsString::from("1"))));
++        for no in ["0", "2", "01", " 1", "1 ", "true", "yes", "-1"] {
++            assert!(
++                !switch_from(Some(&OsString::from(no))),
++                "{no:?} must not turn it on"
++            );
++        }
++    }
++
++    /// 16: the cap is the number given, or the default, inside the
++    /// bounds.
++    #[test]
++    fn cap_is_clamped() {
++        assert_eq!(cap_from(None), DEFAULT_CAP_MB);
++        assert_eq!(cap_from(Some("2048")), 2048);
++        assert_eq!(cap_from(Some(" 1024 ")), 1024);
++        assert_eq!(cap_from(Some("100")), MIN_CAP_MB);
++        assert_eq!(cap_from(Some("0")), MIN_CAP_MB);
++        assert_eq!(cap_from(Some("255")), MIN_CAP_MB);
++        assert_eq!(cap_from(Some("8192")), MAX_CAP_MB);
++        assert_eq!(cap_from(Some("8193")), MAX_CAP_MB);
++        assert_eq!(cap_from(Some("99999999999")), MAX_CAP_MB);
++        assert_eq!(cap_from(Some("not a number")), DEFAULT_CAP_MB);
++    }
++
++    /// 17: the virtual-address helpers agree both ways, and refuse what
++    /// is not on a 64 KiB line or outside the reservation.
++    #[test]
++    fn va_helpers_round_trip() {
++        let base = 0x1_0000_0000;
++        let t = TileTable::new(base, 4);
++        for tile in [0u32, 1, 3] {
++            let va = t.va_of_tile(tile).unwrap();
++            assert_eq!(va, base + tile as usize * TILE_BYTES);
++            assert_eq!(t.tile_at_va(va), Some(tile));
++        }
++        assert_eq!(t.va_of_tile(4), None, "past the reservation");
++        assert_eq!(
++            t.tile_at_va(base + 3 * TILE_BYTES + 1),
++            None,
++            "not on a 64 KiB line"
++        );
++        assert_eq!(
++            t.tile_at_va(base - TILE_BYTES),
++            None,
++            "before the reservation"
++        );
++    }
++
++    /// 18: two reservations at one address are refused, and an unknown
++    /// one is answered with nothing.
++    #[test]
++    fn book_tables_are_keyed_by_address() {
++        let mut book = TileBook::new();
++        book.add_table(TileTable::new(0x1_0000, 4)).unwrap();
++        assert_eq!(
++            book.add_table(TileTable::new(0x1_0000, 4)),
++            Err(BookError::DuplicateTable { base_va: 0x1_0000 })
++        );
++        assert!(book.table(0x1_0000).is_some());
++        assert!(book.table(0x2_0000).is_none());
++        assert!(book.table_mut(0x2_0000).is_none());
++        // A kept reservation with nothing mapped is not waiting for the
++        // GPU: there is nothing to agree on.
++        assert!(!book.pending());
++    }
++}

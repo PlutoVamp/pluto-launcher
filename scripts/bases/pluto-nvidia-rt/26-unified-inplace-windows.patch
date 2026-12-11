@@ -1,0 +1,380 @@
+--- a/crates/pluto-gpu/src/inplace.rs
++++ b/crates/pluto-gpu/src/inplace.rs
+@@ -111,6 +111,225 @@
+     pub(crate) gpu: u64,
+     /// Bytes from the buffer's first byte to the title memory's first.
+     pub(crate) bias: u64,
++    /// Owned `MapViewOfFile` base address to unmap once `heap`'s COM refcount
++    /// reaches 1 (`0` when no view is owned by this `Placed`).
++    pub(crate) owned_view: usize,
++}
++
++/// `PLUTO_INPLACE_FALLBACK=1` (default OFF): for loose windows that did not
++/// fit in BAR VRAM and would otherwise allocate a duplicate 4 MiB shadow copy
++/// in PC system RAM, opens either private committed title memory or a
++/// contiguous `xmem` `SEC_COMMIT` section run directly in place via
++/// `OpenExistingHeapFromAddress1` (zero duplicate host RAM, zero write-watch,
++/// zero CPU copy overhead). Bounded by `PLUTO_INPLACE_MB` (default 4096 MB).
++pub(crate) fn fallback_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_INPLACE_FALLBACK").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!(
++                cap_mb = most() >> 20,
++                "unified in-place fallback for system-RAM loose windows enabled (PLUTO_INPLACE_FALLBACK=1)"
++            );
++        }
++        on
++    })
++}
++
++/// Pure eligibility check for [`place_fallback`] given a view cover and
++/// whether the section (if `Cover::Run`) is committed (`SEC_COMMIT`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum FallbackPlan {
++    Private,
++    Section(usize, u64),
++    Skip,
++}
++
++fn fallback_plan(cover: Cover, section_committed: bool, aligned_offset: bool) -> FallbackPlan {
++    match cover {
++        Cover::None => FallbackPlan::Private,
++        Cover::Run(section, offset) if section_committed && aligned_offset => FallbackPlan::Section(section, offset),
++        _ => FallbackPlan::Skip,
++    }
++}
++
++/// Fallback counters: [private_ok, section_ok, skipped_scattered, refused_host, over_cap, views_unmapped].
++static FALLBACK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++
++/// Deferred section-view unmaps kept until `heap`'s COM refcount reaches 1
++/// (proving no `ID3D12Resource`, descriptor slot, command list, or flight still
++/// references the heap).
++struct DeferredUnmap {
++    heap: ID3D12Heap,
++    view: usize,
++}
++
++// SAFETY: D3D12 heaps are free-threaded; `view` is an opaque VA owned until unmap.
++unsafe impl Send for DeferredUnmap {}
++
++static DEFERRED_UNMAPS: std::sync::Mutex<Vec<DeferredUnmap>> = std::sync::Mutex::new(Vec::new());
++
++/// Hands a dropped in-place `Shadow`'s heap and optional owned view to the
++/// deferred unmap list. Never unmaps synchronously inside `Shadow::drop`,
++/// because `Shadow.buffer` drops after `Drop::drop` returns.
++pub(crate) fn retire_view(heap: ID3D12Heap, view: usize) {
++    if view == 0 {
++        drop(heap);
++        return;
++    }
++    DEFERRED_UNMAPS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push(DeferredUnmap { heap, view });
++}
++
++/// Unmaps any retired section views whose `ID3D12Heap` COM refcount is down to
++/// 1 (held only by `DEFERRED_UNMAPS`), dropping the heap before unmapping.
++fn drain_deferred_unmaps() {
++    let mut list = DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
++    let mut ready = Vec::new();
++    let mut i = 0;
++    while i < list.len() {
++        if crate::host::references(&list[i].heap) == 1 {
++            ready.push(list.swap_remove(i));
++        } else {
++            i += 1;
++        }
++    }
++    drop(list);
++    for item in ready {
++        let view = item.view;
++        drop(item.heap);
++        // SAFETY: `heap` held the sole COM reference (no buffer, list, or slot
++        // references it) and is now dropped; `view` was created by our own
++        // `MapViewOfFile`.
++        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }) };
++        FALLBACK_STATS[5].fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// Whether every page of `[at, at + len)` is committed.
++fn view_committed(at: usize, len: usize) -> bool {
++    let mut here = at;
++    while here < at + len {
++        // SAFETY: plain data filled in by the query.
++        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: valid out pointer.
++        if unsafe { mem::VirtualQuery(here as *const c_void, &mut info, size_of_val(&info)) } == 0
++            || info.State != mem::MEM_COMMIT
++        {
++            return false;
++        }
++        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
++    }
++    true
++}
++
++/// Unified-memory zero-copy fallback for loose windows that would otherwise
++/// allocate a duplicate shadow buffer in PC system RAM (`PLUTO_INPLACE_FALLBACK=1`).
++pub(crate) fn place_fallback(start: u64, len: u64) -> Option<Placed> {
++    if !fallback_on() || len == 0 {
++        return None;
++    }
++    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
++        FALLBACK_STATS[4].fetch_add(1, Ordering::Relaxed);
++        return None;
++    }
++    let host = crate::host::host()?;
++    let at = (start & !(K64 as u64 - 1)) as usize;
++    let bytes = ((start + len).next_multiple_of(K64 as u64) - at as u64) as usize;
++    // Check cover & map section view while holding `views()` read lock so
++    // `title_memory_section_gone` cannot close the section concurrently.
++    let mapped_section: Option<usize> = {
++        let v = views();
++        let cov = cover_in(&v.views, at, bytes);
++        let (committed_sec, aligned_off) = match cov {
++            Cover::Run(sec, off) => (
++                v.sections.iter().any(|&(s, _, c)| s == sec && c),
++                off.is_multiple_of(K64 as u64),
++            ),
++            _ => (false, false),
++        };
++        match fallback_plan(cov, committed_sec, aligned_off) {
++            FallbackPlan::Private => None,
++            FallbackPlan::Skip => {
++                FALLBACK_STATS[2].fetch_add(1, Ordering::Relaxed);
++                return None;
++            }
++            FallbackPlan::Section(section, offset) => {
++                // SAFETY: `section` is live in `v.sections` under the `views()` read lock
++                // (`title_memory_section_gone` takes the write lock before CloseHandle).
++                let view = unsafe {
++                    mem::MapViewOfFile(
++                        section as _,
++                        mem::FILE_MAP_WRITE,
++                        (offset >> 32) as u32,
++                        offset as u32,
++                        bytes,
++                    )
++                }
++                .Value as usize;
++                if view == 0 {
++                    FALLBACK_STATS[3].fetch_add(1, Ordering::Relaxed);
++                    return None;
++                }
++                Some(view)
++            }
++        }
++    };
++    if let Some(view) = mapped_section {
++        let unmap = || unsafe {
++            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void });
++        };
++        if !view_committed(view, bytes) {
++            unmap();
++            FALLBACK_STATS[2].fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        let heap = match open(&host.device, From::Part(view, bytes)) {
++            Ok(h) => h,
++            Err(e) => {
++                unmap();
++                if FALLBACK_STATS[3].fetch_add(1, Ordering::Relaxed) < 8 {
++                    tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "in-place fallback (section) refused by host");
++                }
++                return None;
++            }
++        };
++        let buffer = match place(&host.device, &heap, 0, bytes as u64) {
++            Ok(b) => b,
++            Err(e) => {
++                drop(heap);
++                unmap();
++                if FALLBACK_STATS[3].fetch_add(1, Ordering::Relaxed) < 8 {
++                    tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "in-place fallback (section) buffer placement failed");
++                }
++                return None;
++            }
++        };
++        // SAFETY: live placed buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at as u64);
++        counted(true, len);
++        FALLBACK_STATS[1].fetch_add(1, Ordering::Relaxed);
++        return Some(Placed { buffer, heap, gpu, bias: start - at as u64, owned_view: view });
++    }
++    match place_part(&host.device, start, len) {
++        Ok(placed) => {
++            counted(true, len);
++            FALLBACK_STATS[0].fetch_add(1, Ordering::Relaxed);
++            Some(placed)
++        }
++        Err(None) => {
++            FALLBACK_STATS[2].fetch_add(1, Ordering::Relaxed);
++            None
++        }
++        Err(Some(e)) => {
++            if FALLBACK_STATS[3].fetch_add(1, Ordering::Relaxed) < 8 {
++                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "in-place fallback (private) refused by host");
++            }
++            None
++        }
++    }
+ }
+ 
+ /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
+@@ -127,7 +346,7 @@
+     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+     // SAFETY: a live buffer.
+     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+-    Ok(Placed { buffer, heap, gpu, bias: start - at })
++    Ok(Placed { buffer, heap, gpu, bias: start - at, owned_view: 0 })
+ }
+ 
+ /// Title memory `[start, start + len)` in place, for a window outside
+@@ -324,6 +543,7 @@
+ pub fn title_memory_section_gone(section: usize) {
+     let whole = {
+         let mut v = views_mut();
++        v.sections.retain(|s| s.0 != section);
+         let at = v.whole.iter().position(|w| w.0 == section);
+         at.map(|i| v.whole.swap_remove(i).1)
+     };
+@@ -1263,8 +1483,30 @@
+ /// census (on a thread of its own: it asks Windows about every copy) 30
+ /// and 150 seconds later.
+ pub(crate) fn tick() {
+-    if level() > 0 {
++    drain_deferred_unmaps();
++    if level() > 0 || fallback_on() {
+         say();
++        if fallback_on() {
++            static LAST_FB: AtomicU64 = AtomicU64::new(0);
++            let now = crate::host::now_ms();
++            let last = LAST_FB.load(Ordering::Relaxed);
++            if now >= last + 10_000
++                && LAST_FB.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
++            {
++                let f: Vec<u64> = FALLBACK_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
++                let pending = DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).len();
++                tracing::info!(
++                    private_ok = f[0],
++                    section_ok = f[1],
++                    skipped_scattered = f[2],
++                    refused_host = f[3],
++                    over_cap = f[4],
++                    views_unmapped = f[5],
++                    views_pending = pending,
++                    "unified in-place loose-window fallback (PLUTO_INPLACE_FALLBACK=1)"
++                );
++            }
++        }
+     }
+     if probe_level() == 0 {
+         return;
+@@ -1522,4 +1764,19 @@
+             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+         }
+     }
++
++    #[test]
++    fn fallback_plan_selects_private_or_committed_aligned_section_only() {
++        assert_eq!(fallback_plan(Cover::None, false, false), FallbackPlan::Private);
++        assert_eq!(
++            fallback_plan(Cover::Run(42, 0x2_0000), true, true),
++            FallbackPlan::Section(42, 0x2_0000)
++        );
++        // Uncommitted (SEC_RESERVE) or unaligned offset -> Skip (falls back to shared copy).
++        assert_eq!(fallback_plan(Cover::Run(42, 0x2_0000), false, true), FallbackPlan::Skip);
++        assert_eq!(fallback_plan(Cover::Run(42, 0x1234), true, false), FallbackPlan::Skip);
++        // Scattered or holes -> Skip.
++        assert_eq!(fallback_plan(Cover::Scattered, true, true), FallbackPlan::Skip);
++        assert_eq!(fallback_plan(Cover::Holes, true, true), FallbackPlan::Skip);
++    }
+ }
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -108,8 +108,9 @@
+     /// heap opened on the title memory itself, so shaders read and write
+     /// the title's own bytes and nothing is copied either way. The heap,
+     /// and the bytes from the buffer's first byte to `start` (the heap
+-    /// begins on a 64 KiB line; a title buffer need not).
+-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
++    /// begins on a 64 KiB line; a title buffer need not), plus an optional
++    /// owned `MapViewOfFile` VA (`0` if none) retired on drop.
++    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, usize)>,
+ }
+ 
+ /// The CPU's side of a copy in the card's memory ([`Card`]).
+@@ -3781,9 +3782,10 @@
+ 
+ impl Drop for Shadow {
+     fn drop(&mut self) {
+-        if self.place.is_some() {
++        if let Some((heap, _, view)) = self.place.take() {
+             // Never counted with the copies (`Shadow::placed`).
+             crate::inplace::gone(self.window, self.len);
++            crate::inplace::retire_view(heap, view);
+             return;
+         }
+         LIVE[0].fetch_sub(1, Ordering::Relaxed);
+@@ -4267,7 +4269,7 @@
+         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.window = window;
+-        shadow.place = Some((placed.heap, placed.bias));
++        shadow.place = Some((placed.heap, placed.bias, placed.owned_view));
+         shadow
+     }
+ 
+@@ -6993,21 +6995,33 @@
+                 let data = own.0;
+                 (on_card, data, Some(card_of(CardCpu::Own(own))))
+             }
+-            // One side, which the card reads: a buffer.
++            // One side, which the card reads: try unified in-place fallback
++            // before allocating a duplicate 4 MiB shadow buffer in PC RAM.
+             None => {
+                 drop(own);
++                if let Some(placed) = crate::inplace::place_fallback(start, len) {
++                    let shadow = Arc::new(Shadow::placed(placed, start, len, true));
++                    return finish(shadow);
++                }
+                 let (buffer, data) = shared()?;
+                 (buffer, data, None)
+             }
+         }
+     } else {
+-        let (buffer, data) = shared()?;
+         match window_card_for(len) {
+             Some(on_card) => {
++                let (buffer, data) = shared()?;
+                 named_on_card(&on_card);
+                 (on_card, data, Some(card_of(CardCpu::Shared(buffer))))
+             }
+-            None => (buffer, data, None),
++            None => {
++                if let Some(placed) = crate::inplace::place_fallback(start, len) {
++                    let shadow = Arc::new(Shadow::placed(placed, start, len, true));
++                    return finish(shadow);
++                }
++                let (buffer, data) = shared()?;
++                (buffer, data, None)
++            }
+         }
+     };
+     // SAFETY: a live buffer.
+--- a/crates/pluto-gpu/src/port.rs
++++ b/crates/pluto-gpu/src/port.rs
+@@ -164,7 +164,7 @@
+     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+     // SAFETY: a live buffer.
+     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
++    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, owned_view: 0 })
+ }
+ 
+ /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through

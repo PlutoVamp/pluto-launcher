@@ -1,0 +1,247 @@
+diff --git a/crates/pluto-hle/src/lib.rs b/crates/pluto-hle/src/lib.rs
+index c5bf228..3e0f0b3 100644
+--- a/crates/pluto-hle/src/lib.rs
++++ b/crates/pluto-hle/src/lib.rs
+@@ -20,6 +20,7 @@ pub use pluto_gpu::frames_begun;
+ pub mod modules;
+ mod registry;
+ pub mod runtime;
++mod stream_budget;
+ 
+ pub use host::HostPolicy;
+ pub use registry::{HleExport, HleModule, registry};
+diff --git a/crates/pluto-hle/src/runtime.rs b/crates/pluto-hle/src/runtime.rs
+index ce61e2f..a10148d 100644
+--- a/crates/pluto-hle/src/runtime.rs
++++ b/crates/pluto-hle/src/runtime.rs
+@@ -11,6 +11,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+ pub fn set_main_image(base: usize) {
+     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+     crate::image_watch::start(base);
++    crate::stream_budget::start(base);
+ }
+ 
+ pub fn main_image() -> Option<usize> {
+diff --git a/crates/pluto-hle/src/stream_budget.rs b/crates/pluto-hle/src/stream_budget.rs
+new file mode 100644
+index 0000000..5b47858
+--- /dev/null
++++ b/crates/pluto-hle/src/stream_budget.rs
+@@ -0,0 +1,217 @@
++//! The title's streaming-pool budget clamp (`PLUTO_STREAM_BUDGET_MB`; off by
++//! default).
++//!
++//! The title's streamed-memory allocator hands memory out of one byte budget
++//! held in its own image — the single budget the allocator enforces: each
++//! batch ask sums the page-rounded demand of its entries and, when demand
++//! plus what is used would pass the budget, refuses the whole batch and sets
++//! the allocator's starved flag; otherwise the pages are given out and the
++//! used counter takes the bytes. The budget is filled once at device init —
++//! one rip-relative store of one of two compile-time constants a cached
++//! small-memory probe picks between — and read on every ask after that.
++//! Lowering it makes the allocator refuse earlier, and the title's own
++//! priority-band thinning above the allocator decides what is not streamed at
++//! full detail — the competitor's `pager.rs::lower_budget` mechanism, which
++//! needs no per-texture work on our side. Their own tracker reports that too
++//! low an ask wedges the title at the menu (their 2000 MiB), so the arms
++//! start gently and the gate on one is the menu reaching its picture.
++//!
++//! `PLUTO_STREAM_BUDGET_MB=<mb>` asks for a clamp to `mb` MiB. It is never
++//! raised: what is stored is `min(the title's own, the ask)`, and while the
++//! title's own is still zero (its fill has not run) nothing is stored — the
++//! fill stores unconditionally, so a store of ours before it would be
++//! overwritten by it, and the log's "was" with it. The used counter, the
++//! starved flag, the peak counter and the pager lock are not touched.
++//!
++//! The store is re-applied by a thread until the value is seen to stay, not
++//! made once at a call site:
++//!
++//! - the fill is known exactly (`budget_fill`, called once from the title's
++//!   device init): one rip-relative store of a compile-time constant, one of
++//!   two literals the probe picks between, and the image census finds no
++//!   other store to the word. But both imports our runtime already
++//!   intercepts (`D3D12ConfigureVirtualMemoryX`, the region's configuration,
++//!   and `D3D12XboxCreateDevice`) run BEFORE the fill, so a one-shot written
++//!   in either is overwritten by it — and a call site guessed to be after it
++//!   cannot be proven to be, while a one-shot that loses loses silently: the
++//!   arm then runs stock while its manifest says treated, the worst way an
++//!   A/B can fail. (Patching the fill's two immediate loads instead would
++//!   patch the title's code — the exe-patch class — for one data word.)
++//! - hooking the ask function's prologue — whose first call is provably after
++//!   the fill, since an ask cannot run before its allocator exists — would
++//!   put bytes of the title's code on the line: a jump over its first
++//!   instructions into a stub, the code page made writable for that, and the
++//!   bytes put back while other threads may be inside them. Machinery out of
++//!   all proportion to one eight-byte store;
++//! - re-applying on a timer needs none of it: one aligned eight-byte store
++//!   against the title's aligned eight-byte load (atomic on x86-64, no lock
++//!   between them), a guess that cannot lose silently, and a stop once the
++//!   value has held the ask for a second. A read of eight bytes every 100 ms
++//!   until then is the whole cost.
++//!
++//! The offset below is ours
++//!: the budget word's
++//! place in the title's image, read off the compare that enforces it, the
++//! store that fills it and the read-back check after the fill — each verified
++//! against the instruction bytes. The two constants the fill stores are ours
++//! too: about 3.882 GiB on the 4 GiB region SKU, about 6.095 GiB on the 6 GiB
++//! one (our card), so the log's "was" should read about 6.1 GiB here; the
++//! exact number the line prints is the measured value.
++
++use std::time::{Duration, Instant};
++
++/// The budget word, as an offset from the image base.
++const BUDGET_OFFSET: usize = 0x9c3_e060;
++
++/// The ask, in MiB, read once at start: `None` leaves the clamp off (unset,
++/// empty, not a whole number, or zero — a zero ask is an off switch, and
++/// storing zero is not a clamp).
++fn target_mb() -> Option<u32> {
++    parse_mb(std::env::var("PLUTO_STREAM_BUDGET_MB").ok().as_deref())
++}
++
++/// The MiB in `text`, or `None` when the clamp is off. Whitespace is allowed
++/// around the number, as the allocation tracer reads its kilobytes.
++fn parse_mb(text: Option<&str>) -> Option<u32> {
++    text.and_then(|text| text.trim().parse::<u32>().ok())
++        .filter(|&mb| mb > 0)
++}
++
++/// What to store: the ask when the title's own is above it, `None` when
++/// nothing is to be stored — it is already at or below the ask (never a
++/// raise), or the fill has not run and the word is still zero.
++fn clamp(current: u64, target: u64) -> Option<u64> {
++    (current > target).then_some(target)
++}
++
++/// Starts the clamp against the title's image at `base`, if asked for.
++pub(crate) fn start(base: usize) {
++    let Some(mb) = target_mb() else {
++        return;
++    };
++    if base == 0 {
++        return;
++    }
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    STARTED.call_once(|| {
++        let _ = std::thread::Builder::new()
++            .name("pluto-stream-budget".into())
++            .spawn(move || {
++                watch(base, u64::from(mb) << 20);
++            });
++    });
++}
++
++/// Applies the clamp every 100 ms until the word has held the ask for a
++/// second, and tells the log what the title's own budget was the first time
++/// it is seen. Ten minutes without a filled word (device init never ran) and
++/// the watch gives up with one line, so an arm can tell that from a switch
++/// that never took.
++fn watch(base: usize, target: u64) {
++    let tick = Duration::from_millis(100);
++    let settled_ticks = 10;
++    let mut stable = 0;
++    let mut told = false;
++    let gave_up = Instant::now() + Duration::from_secs(600);
++    loop {
++        std::thread::sleep(tick);
++        if Instant::now() >= gave_up {
++            tracing::info!(
++                target_mb = target >> 20,
++                "the title's stream budget clamp gave up after ten minutes: the fill was never \
++                 seen, or the word never settled (PLUTO_STREAM_BUDGET_MB)",
++            );
++            return;
++        }
++        let current = read_u64(base + BUDGET_OFFSET);
++        if current == 0 {
++            stable = 0;
++            continue;
++        }
++        let in_place = current.min(target);
++        if let Some(value) = clamp(current, target) {
++            write_u64(base + BUDGET_OFFSET, value);
++        }
++        if !told {
++            told = true;
++            tracing::info!(
++                mb = in_place >> 20,
++                was_mb = current >> 20,
++                was_bytes = current,
++                "the title's stream budget is {} MB (was {} MB) (PLUTO_STREAM_BUDGET_MB)",
++                in_place >> 20,
++                current >> 20,
++            );
++        }
++        // The word is at or below the ask from this tick's read on: the next
++        // tick's read decides whether it held. (Once the fill's own nonzero
++        // number is in place, nothing in the title's image stores the word
++        // again — the census found one store, the fill's — so the ask, once
++        // in place, is ours to keep.)
++        if in_place == current {
++            stable += 1;
++            if stable >= settled_ticks {
++                return;
++            }
++        } else {
++            stable = 0;
++        }
++    }
++}
++
++/// The u64 at `address`.
++///
++/// # Safety
++/// `address` is the aligned start of eight bytes that are mapped and readable.
++fn read_u64(address: usize) -> u64 {
++    // SAFETY: by the caller.
++    unsafe { (address as *const u64).read_volatile() }
++}
++
++/// Puts `value` in the u64 at `address`.
++///
++/// # Safety
++/// `address` is the aligned start of eight bytes that are mapped and
++/// writable, and the title's own aligned eight-byte reads and writes of the
++/// word see it whole.
++fn write_u64(address: usize, value: u64) {
++    // SAFETY: by the caller.
++    unsafe { (address as *mut u64).write_volatile(value) }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_ask_is_a_positive_whole_number_of_mebibytes() {
++        assert_eq!(parse_mb(None), None);
++        assert_eq!(parse_mb(Some("")), None);
++        assert_eq!(parse_mb(Some("0")), None);
++        assert_eq!(parse_mb(Some("off")), None);
++        assert_eq!(parse_mb(Some("0x1000")), None);
++        assert_eq!(parse_mb(Some("4294967296")), None);
++        assert_eq!(parse_mb(Some(" 3000 ")), Some(3000));
++        assert_eq!(parse_mb(Some("6000")), Some(6000));
++    }
++
++    #[test]
++    fn the_clamp_lowers_and_never_raises() {
++        let mebi = 1u64 << 20;
++        // The title's own above the ask: lowered to the ask.
++        assert_eq!(clamp(6144 * mebi, 3000 * mebi), Some(3000 * mebi));
++        // The title's own below the ask: nothing stored (never a raise).
++        assert_eq!(clamp(4096 * mebi, 6000 * mebi), None);
++        // Exactly the ask: nothing to do.
++        assert_eq!(clamp(3000 * mebi, 3000 * mebi), None);
++        // The fill has not run: nothing stored (a store here would block the
++        // fill's zero check, and the log would lose its "was").
++        assert_eq!(clamp(0, 3000 * mebi), None);
++        // The stock values the fill stores, and the two asks the ladder
++        // starts with: both sit below the stock on the 6 GiB region SKU, so
++        // both arms clamp; on the 4 GiB SKU a 6000 ask is a no-op.
++        assert_eq!(clamp(0x185C00000, 6000 << 20), Some(6000 << 20));
++        assert_eq!(clamp(0x185C00000, 3000 << 20), Some(3000 << 20));
++        assert_eq!(clamp(0xF8900000, 6000 << 20), None);
++    }
++}

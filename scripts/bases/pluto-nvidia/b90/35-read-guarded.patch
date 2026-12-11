@@ -1,0 +1,55 @@
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -2548,6 +2548,36 @@
+ 
+ /// The guards' lock, with what faults opened without it settled first
+ /// ([`settle`]).
++/// `PLUTO_READ_GUARDED=1` (patch 35, default OFF): a copy of title memory
++/// whose range lies wholly in blocks this process made read-only reads them
++/// with a plain memory read instead of one `ReadProcessMemory` system call
++/// per page. The bytes are the same: [`guard`] left the pages committed and
++/// unwritable, and [`open`] takes a block out of the set before it makes it
++/// writable again, under this same lock.
++fn read_guarded_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("PLUTO_READ_GUARDED").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("copies of guarded title memory read it directly (PLUTO_READ_GUARDED=1)");
++        }
++        on
++    })
++}
++
++/// Whether a copy of `[at, at + len)` may read it directly ([`read_guarded_on`]).
++/// False whenever the answer cannot be given at once: the guard is held by
++/// this thread's caller, or the range is not wholly guarded.
++pub(crate) fn read_guarded(at: usize, len: usize) -> bool {
++    if len == 0 || !read_guarded_on() {
++        return false;
++    }
++    let Ok(g) = GUARDS.try_lock() else { return false };
++    let first = at / BLOCK;
++    let last = at.saturating_add(len).div_ceil(BLOCK);
++    (first..last).all(|b| g.protected.contains(b) && !g.absent.contains(b))
++}
++
+ fn guards() -> std::sync::MutexGuard<'static, Guards> {
+     let mut g = match GUARDS.try_lock() {
+         Ok(g) => g,
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -10362,6 +10362,13 @@
+         // a source page that is not there fails the copy.
+         return unsafe { crate::safecopy::copy(dst, src, len) };
+     }
++    if crate::watch::read_guarded(src as usize, len) {
++        // SAFETY: the range lies in blocks this process made read-only, so it
++        // is committed and nothing writes it until `open` takes them out of
++        // the set; the destination is mapped writable for `len` bytes.
++        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
++        return true;
++    }
+     let mut done = 0;
+     // SAFETY: the destination is mapped writable memory of `len` bytes; the
+     // kernel checks the source.

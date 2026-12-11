@@ -1,0 +1,526 @@
+diff --git a/apps/pluto/src/native_1440p.rs b/apps/pluto/src/native_1440p.rs
+index c7a186f..1d82b9c 100644
+--- a/apps/pluto/src/native_1440p.rs
++++ b/apps/pluto/src/native_1440p.rs
+@@ -28,57 +28,143 @@ pub(super) const WIDTH: u32 = 2560;
+ pub(super) const HEIGHT: u32 = 1440;
+ const SDR_MODE: u32 = 0x0615_c100;
+ const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
++const LEGACY_UI_WIDTH: u32 = 3840;
++const LEGACY_UI_HEIGHT: u32 = 2160;
+ const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+ const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+ const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
++/// Video settings copy tail (`vmovdqu` + `vzeroupper`, 11 bytes) in the retail
++/// image; rewritten from DexNom/VIctory (GPL-3.0-or-later) to enable the 4K
++/// legacy UI canvas at 2560x1440 output (`PLUTO_1440P_LEGACY_UI=1`).
++const SETTINGS_COPY: u32 = 0x01d7_0b98;
++const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
++const SETTINGS_COPY_LEN: usize = 11;
++/// Unused `int3` padding inside the mapped code section (59 bytes usable).
++const SETTINGS_CAVE: u32 = 0x055f_f285;
++const SETTINGS_CAVE_LEN: usize = 59;
+ 
+-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
+-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
+-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+-    ensure!(
+-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+-        "1440p output is only known for the retail build {RETAIL_BUILD}"
+-    );
++/// `PLUTO_1440P_LEGACY_UI=1` (default OFF): keep the title's 4K logical UI
++/// canvas (`legacy_ui_flag=1, legacy_ui_size=3840x2160, output_size=2560x1440`,
++/// UI pool 94 MiB) instead of overwriting `SDR_MODE` to 2560x1440, so menus,
++/// HUD and text render at native proportions instead of 1.5x oversized.
++pub(super) fn parse_legacy_ui_flag(raw: Option<&str>) -> bool {
++    raw.is_some_and(|v| v.trim() == "1")
++}
+ 
+-    let mode = field::<16>(image, SDR_MODE)?;
+-    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
+-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
++pub(super) fn legacy_ui_enabled() -> bool {
++    parse_legacy_ui_flag(std::env::var("PLUTO_1440P_LEGACY_UI").ok().as_deref())
++}
+ 
+-    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
+-    // rounded to 2 MiB, matching the title's allocation check.
++fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
+     let texture = Texture::new(&TextureDesc {
+         dimension: Dimension::Tex2d,
+-        width: WIDTH,
+-        height: HEIGHT,
++        width,
++        height,
+         depth_or_array: 1,
+         mips: 1,
+         format: 28,
+         samples: 1,
+         swizzle: Swizzle::SW_64KB_D_X,
+     })
+-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
+-    let pool_size =
+-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
+-    let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
+-    ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
+-    reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
++    .map_err(|error| anyhow::anyhow!("UI surface layout ({width}x{height}): {error:?}"))?;
++    Ok(texture.size.next_multiple_of(64 * 1024))
++}
++
++fn legacy_ui_pool_size() -> Result<u32> {
++    let total = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2
++        + ui_surface_bytes(WIDTH, HEIGHT)? * 2;
++    Ok(u32::try_from(total.next_multiple_of(2 << 20))?)
++}
++
++fn legacy_ui_cave_bytes() -> Result<Vec<u8>> {
++    let pack = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
++    let mut code = Vec::with_capacity(SETTINGS_CAVE_LEN);
++    // Replay original store: vmovdqu [rsi+0x638], ymm0
++    code.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]);
++    // Set legacy_ui_flag = 1 at +0x638
++    code.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]);
++    // Set legacy_ui_size = 3840x2160 at +0x63c
++    code.extend_from_slice(&[0x48, 0xb8]);
++    code.extend_from_slice(&pack(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
++    code.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]);
++    // Set output_size = 2560x1440 at +0x654
++    code.extend_from_slice(&[0x48, 0xb8]);
++    code.extend_from_slice(&pack(WIDTH, HEIGHT));
++    code.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]);
++    // Replay vzeroupper
++    code.extend_from_slice(&[0xc5, 0xf8, 0x77]);
++    // Jump back to SETTINGS_COPY + SETTINGS_COPY_LEN
++    let rel = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64
++        - (i64::from(SETTINGS_CAVE) + code.len() as i64 + 5);
++    code.push(0xe9);
++    code.extend_from_slice(&i32::try_from(rel)?.to_le_bytes());
++    ensure!(code.len() <= SETTINGS_CAVE_LEN, "legacy UI settings cave overflow");
++    Ok(code)
++}
++
++fn legacy_ui_site_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
++    let mut site = [0x90; SETTINGS_COPY_LEN];
++    site[0] = 0xe9;
++    let rel = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
++    site[1..5].copy_from_slice(&i32::try_from(rel)?.to_le_bytes());
++    Ok(site)
++}
++
++/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
++/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
++pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, legacy_ui: bool) -> Result<(u32, u32)> {
++    ensure!(
++        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
++        "1440p output is only known for the retail build {RETAIL_BUILD}"
++    );
++
++    let mode = field::<16>(image, SDR_MODE)?;
++    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
++
++    if legacy_ui {
++        // Leave SDR_MODE at stock 3840x2160 and expand the UI memory pool to
++        // hold two 4K legacy UI surfaces plus two 1440p UI targets (94 MiB).
++        let pool_size = legacy_ui_pool_size()?;
++        let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
++        ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
++        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
++
++        let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
++        ensure!(same(&site[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
++        let cave = field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?;
++        ensure!(cave.iter().all(|b| *b == 0xcc), "settings cave is not free padding");
++        let code = legacy_ui_cave_bytes()?;
++        cave[..code.len()].copy_from_slice(&code);
++        *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = legacy_ui_site_bytes()?;
++    } else {
++        mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
++        mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
++
++        // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
++        // rounded to 2 MiB, matching the title's allocation check.
++        let pool_size = u32::try_from((ui_surface_bytes(WIDTH, HEIGHT)? * 2).next_multiple_of(2 << 20))?;
++        let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
++        ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
++        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
++    }
+ 
+     let scale = field::<4>(image, TEMPORAL_SCALE)?;
+     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
+     let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
+     *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+ 
+-    // Settings lays out its preview panels with a viewport setter of its
+-    // own that loads the legacy UI size (3840x2160) even when a 1440p UI
+-    // surface was made: it reads the selected SDR mode instead.
+-    let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
+-    ensure!(
+-        *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
+-        "unexpected Settings viewport size load"
+-    );
+-    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+-    viewport[4..].copy_from_slice(&displacement.to_le_bytes());
++    if !legacy_ui {
++        // Settings lays out its preview panels with a viewport setter of its
++        // own that loads the legacy UI size (3840x2160) even when a 1440p UI
++        // surface was made: it reads the selected SDR mode instead.
++        let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
++        ensure!(
++            *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
++            "unexpected Settings viewport size load"
++        );
++        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
++        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
++    }
+     Ok((render_width, render_height))
+ }
+ 
+@@ -170,7 +256,7 @@ mod tests {
+         let bytes = std::fs::read(path).unwrap();
+         for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+             let mut image = pluto_loader::prepare(&bytes).unwrap();
+-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
++            assert_eq!(prepare(&mut image, render_1080p, false).unwrap(), scene);
+             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
+             assert_eq!(mode[..4], WIDTH.to_le_bytes());
+             assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
+@@ -180,10 +266,30 @@ mod tests {
+             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
+             assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
+             // Patched once, the image is no longer the stock one: refused.
+-            assert!(prepare(&mut image, render_1080p).is_err());
++            assert!(prepare(&mut image, render_1080p, false).is_err());
+         }
+     }
+ 
++    #[test]
++    fn legacy_ui_trampoline_and_pool_size_are_exact() {
++        assert!(!parse_legacy_ui_flag(None));
++        assert!(!parse_legacy_ui_flag(Some("0")));
++        assert!(parse_legacy_ui_flag(Some("1")));
++        assert_eq!(legacy_ui_pool_size().unwrap(), 0x05E0_0000);
++        let site = legacy_ui_site_bytes().unwrap();
++        assert_eq!(site[0], 0xe9);
++        let to_cave = i32::from_le_bytes(site[1..5].try_into().unwrap());
++        assert_eq!((SETTINGS_COPY + 5).wrapping_add_signed(to_cave), SETTINGS_CAVE);
++        let cave = legacy_ui_cave_bytes().unwrap();
++        assert!(cave.len() <= SETTINGS_CAVE_LEN);
++        assert_eq!(cave[cave.len() - 5], 0xe9);
++        let back = i32::from_le_bytes(cave[cave.len() - 4..].try_into().unwrap());
++        assert_eq!(
++            (SETTINGS_CAVE + cave.len() as u32).wrapping_add_signed(back),
++            SETTINGS_COPY + SETTINGS_COPY_LEN as u32
++        );
++    }
++
+     /// With the retail executable (as above): the upscaler path at each
+     /// scale, alone (4K output) and after the 1440p patch; the scaled
+     /// branch then loads the mode's scale and the noted mode is its
+@@ -198,7 +304,7 @@ mod tests {
+             for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+                 let mut image = pluto_loader::prepare(&bytes).unwrap();
+                 if native {
+-                    prepare(&mut image, false).unwrap();
++                    prepare(&mut image, false, false).unwrap();
+                 }
+                 prepare_upscaler(&mut image, mode).unwrap();
+                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
+diff --git a/apps/pluto/src/run.rs b/apps/pluto/src/run.rs
+index da59410..9f95a31 100644
+--- a/apps/pluto/src/run.rs
++++ b/apps/pluto/src/run.rs
+@@ -163,31 +163,44 @@ pub fn run(
+         if upscaler.is_some() && render_1080p {
+             println!("display        PLUTO_RENDER_1080P is left out: PLUTO_DLSS_MODE sets the scene's size");
+         }
+-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
++        let legacy_ui = native_1440p::legacy_ui_enabled();
++        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), legacy_ui)
+             .map_err(|e| if pluto_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+         // SAFETY: nothing else runs yet; the title and the display mode list
+         // read these later.
+         unsafe {
+-            std::env::set_var("PLUTO_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
++            if !legacy_ui {
++                std::env::set_var("PLUTO_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
++            }
+             std::env::set_var("PLUTO_NATIVE_1440P", "1");
+         }
++        let ui_tag = if legacy_ui { "legacy-ui-" } else { "" };
+         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
+             Some((mode, Ok(()))) => {
+                 let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                 println!(
+-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
++                    "display        {}x{} {}, scene {rw}x{rh} through the title's FidelityFX path ({})",
+                     native_1440p::WIDTH,
+                     native_1440p::HEIGHT,
++                    if legacy_ui { "SDR/HDR (4K UI canvas)" } else { "SDR" },
+                     mode.name()
+                 );
+-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
++                cfg.cache_subdir(&format!("images/native-1440p-{ui_tag}upscaler-{}-sdr", mode.name()))?
+             }
+             other => {
+                 if let Some((_, Err(e))) = other {
+                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                 }
+-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
+-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
++                println!(
++                    "display        {}x{} {}, scene {w}x{h}",
++                    native_1440p::WIDTH,
++                    native_1440p::HEIGHT,
++                    if legacy_ui { "SDR/HDR (4K UI canvas)" } else { "SDR" }
++                );
++                cfg.cache_subdir(&format!(
++                    "images/{}-{ui_tag}sdr",
++                    if render_1080p { "1080p-to-1440p" } else { "native-1440p" }
++                ))?
+             }
+         }
+     } else if let Some(mode) = upscaler {
+diff --git a/crates/pluto-gpu/src/compose.rs b/crates/pluto-gpu/src/compose.rs
+index f415354..515eb78 100644
+--- a/crates/pluto-gpu/src/compose.rs
++++ b/crates/pluto-gpu/src/compose.rs
+@@ -51,23 +51,39 @@ float3 linear_to_pq(float3 nits) {
+     float3 p = pow(y, 0.1593017578125);
+     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+ }
++float3 srgb_to_linear(float3 c) {
++    float3 lo = c / 12.92;
++    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
++    return lerp(hi, lo, step(c, 0.04045));
++}
++float3 bt709_to_bt2020(float3 c) {
++    return float3(
++        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
++        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
++        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
++    );
++}
+ [RootSignature(RS_HDR)]
+ float4 ps_hdr(V v) : SV_Target {
+     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+     float4 o = over.SampleLevel(smooth_, v.uv, 0);
+     float a = saturate(o.a);
+-    if (a < 1e-5) {
++    if (a < 1e-5 && max(o.r, max(o.g, o.b)) < 1e-5) {
+         return float4(s.rgb, 1.0);
+     }
+     float3 scene_nits = pq_to_linear(s.rgb);
+-    float3 ui_srgb = saturate(o.rgb / a);
+-    float3 lin709 = pow(ui_srgb, 2.2);
+-    float3 lin2020 = float3(
+-        0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+-        0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+-        0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+-    );
+-    float3 blended_nits = lin2020 * (paper_white_nits * a) + scene_nits * (1.0 - a);
++    float3 ui_nits = float3(0.0, 0.0, 0.0);
++    if (a >= 1e-5) {
++        float3 base_srgb = saturate(o.rgb / a);
++        ui_nits += bt709_to_bt2020(srgb_to_linear(base_srgb)) * (paper_white_nits * a);
++        float3 add_srgb = saturate(o.rgb - a);
++        if (max(add_srgb.r, max(add_srgb.g, add_srgb.b)) > 1e-5) {
++            ui_nits += bt709_to_bt2020(srgb_to_linear(add_srgb)) * paper_white_nits;
++        }
++    } else {
++        ui_nits += bt709_to_bt2020(srgb_to_linear(saturate(o.rgb))) * paper_white_nits;
++    }
++    float3 blended_nits = ui_nits + scene_nits * (1.0 - a);
+     return float4(linear_to_pq(blended_nits), 1.0);
+ }
+ "#;
+diff --git a/crates/pluto-gpu/src/hdr.rs b/crates/pluto-gpu/src/hdr.rs
+index a290455..72dd425 100644
+--- a/crates/pluto-gpu/src/hdr.rs
++++ b/crates/pluto-gpu/src/hdr.rs
+@@ -39,6 +39,15 @@ pub(crate) fn stale() -> bool {
+     told() && !APPLIED_TOLD.load(Ordering::Acquire)
+ }
+ 
++/// Marks the swap chain's HDR colour space / metadata stale so the next
++/// present re-applies them (e.g. after Streamline DLSS-G recreates its swap
++/// chain buffers).
++pub(crate) fn mark_stale() {
++    if told() {
++        APPLIED_TOLD.store(false, Ordering::Release);
++    }
++}
++
+ /// SDR UI overlay paper-white brightness in nits on an HDR10 swap chain
+ /// (`PLUTO_HDR_PAPER_WHITE`, clamped to `80.0..=500.0`, default `150.0`).
+ pub fn paper_white() -> f32 {
+@@ -152,16 +161,7 @@ mod win {
+         }
+     }
+ 
+-    /// Sets `swap_chain`'s colour space for `format` (after it is made and
+-    /// after every resize) and, for HDR, its HDR10 metadata. Does nothing
+-    /// unless HDR was wanted. A refusal: sRGB, one warning a run.
+-    pub(crate) fn apply(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+-        if !super::wanted() {
+-            return;
+-        }
+-        let told = super::told();
+-        super::APPLIED_TOLD.store(told, std::sync::atomic::Ordering::Release);
+-        let space = color_space(format, told);
++    fn apply_one(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, space: DXGI_COLOR_SPACE_TYPE, label: &str) {
+         // SAFETY: our live swap chain; no back buffer is held by the caller.
+         let set = unsafe {
+             let flags = swap_chain.CheckColorSpaceSupport(space).unwrap_or(0);
+@@ -172,11 +172,11 @@ mod win {
+             }
+         };
+         match set {
+-            Ok(()) => tracing::info!(format = format.0, color_space = space.0, "HDR output: swap chain colour space set"),
++            Ok(()) => tracing::info!(target = label, format = format.0, color_space = space.0, "HDR output: swap chain colour space set"),
+             Err(e) => {
+                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                 if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+-                    tracing::warn!(error = %e, format = format.0, color_space = space.0, "HDR output: the host refused this colour space; presenting sRGB (colours are wrong if the title renders HDR: unset PLUTO_HDR)");
++                    tracing::warn!(target = label, error = %e, format = format.0, color_space = space.0, "HDR output: the host refused this colour space; presenting sRGB (colours are wrong if the title renders HDR: unset PLUTO_HDR)");
+                 }
+                 // SAFETY: as above; sRGB is always presentable.
+                 let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
+@@ -208,8 +208,25 @@ mod win {
+             // SAFETY: as above.
+             .and_then(|s4| unsafe { s4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
+         match sent {
+-            Ok(()) => tracing::info!(max, min_e4 = min, cll, fall, "HDR output: HDR10 metadata sent"),
+-            Err(e) => tracing::warn!(error = %e, "HDR output: HDR10 metadata not taken (the compositor may see none)"),
++            Ok(()) => tracing::info!(target = label, max, min_e4 = min, cll, fall, "HDR output: HDR10 metadata sent"),
++            Err(e) => tracing::warn!(target = label, error = %e, "HDR output: HDR10 metadata not taken (the compositor may see none)"),
++        }
++    }
++
++    /// Sets `swap_chain`'s colour space for `format` (after it is made and
++    /// after every resize) and, for HDR, its HDR10 metadata. When `swap_chain`
++    /// is Streamline's DLSS-G proxy, also applies to the underlying native
++    /// swap chain so Wayland/DXVK always receives PQ BT.2020 metadata.
++    pub(crate) fn apply(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
++        if !super::wanted() {
++            return;
++        }
++        let told = super::told();
++        super::APPLIED_TOLD.store(told, std::sync::atomic::Ordering::Release);
++        let space = color_space(format, told);
++        apply_one(swap_chain, format, space, "swapchain");
++        if let Some(native) = crate::streamline::native_swap_chain(swap_chain) {
++            apply_one(&native, format, space, "native-swapchain");
+         }
+     }
+ }
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 5bd73c1..4901000 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -11366,6 +11366,15 @@ impl Host {
+                 }
+             }
+         }
++        // HDR output: re-apply colour space and rebuild the two-plane composer
++        // before initializing `p.composer` if HDR was enabled after creation
++        // or after Streamline recreated the swap chain.
++        if crate::hdr::stale() {
++            crate::hdr::apply(&p.swap_chain, p.format);
++            if p.format == DXGI_FORMAT_R10G10B10A2_UNORM {
++                p.composer = None;
++            }
++        }
+         if planes.is_some() && p.composer.is_none() {
+             let Some(made) = composer_for(self, format) else {
+                 drop(presenter);
+@@ -11380,13 +11389,6 @@ impl Host {
+                 }
+             }
+         }
+-        // HDR output: the title was told HDR after the swap chain was made.
+-        if crate::hdr::stale() {
+-            crate::hdr::apply(&p.swap_chain, p.format);
+-            if p.format == DXGI_FORMAT_R10G10B10A2_UNORM {
+-                p.composer = None;
+-            }
+-        }
+         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+         // SAFETY: our swap chain, list and live source texture(s).
+         unsafe {
+diff --git a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
+index 3ca0245..1dc8142 100644
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -904,6 +904,24 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+     Some(native)
+ }
+ 
++/// Underlying native `IDXGISwapChain3` behind Streamline's proxy swap chain,
++/// or `None` when `swap_chain` is not proxied or already native.
++pub(crate) fn native_swap_chain(swap_chain: &IDXGISwapChain3) -> Option<IDXGISwapChain3> {
++    if !SWAP_CHAIN_PROXIED.load(Acquire) {
++        return None;
++    }
++    let sl = SL.get()?;
++    let mut native = std::ptr::null_mut();
++    // SAFETY: live proxied swap chain; Streamline returns an owning reference.
++    let code = unsafe { (sl.get_native_interface)(swap_chain.as_raw(), &mut native) };
++    if code != 0 || native.is_null() || native == swap_chain.as_raw() {
++        return None;
++    }
++    // SAFETY: the reference `slGetNativeInterface` added.
++    let unk = unsafe { windows::core::IUnknown::from_raw(native) };
++    unk.cast::<IDXGISwapChain3>().ok()
++}
++
+ /// For frame generation: Streamline's proxy of `factory` and the queue
+ /// proxy to make the swap chain with; `None` to make it as before.
+ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+@@ -1627,10 +1645,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+         ];
+         // Two planes: the scene is the colour without the interface, the
+         // interface plane its colour and alpha (premultiplied, as `compose`
+-        // blends it).
++        // blends it). In HDR10 the overlay plane is raw 8-bit sRGB while the
++        // swap chain and base plane are PQ BT.2020: keep hudless color and omit
++        // the mismatched sRGB UI tag so Streamline does not warp UI in PQ space.
+         if let Some((over, over_state)) = planes.overlay {
+             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
+-            resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
++            if !crate::hdr::told() {
++                resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
++            }
+         } else if let Some(copy) = &hudless {
+             // One plane with the interface drawn into it: the copy taken in
+             // front of the interface composite (ours, always a copy's
+@@ -1712,6 +1734,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+         options.num_back_buffers = 2;
+         options.color_width = planes.size[0];
+         options.color_height = planes.size[1];
++        // Populate the actual swap-chain / hudless DXGI format so Streamline's
++        // DLSS-G optical flow knows whether frames are 10-bit PQ HDR10 or 8-bit SDR.
++        // SAFETY: live D3D12 resource.
++        let base_fmt = unsafe { planes.base.0.GetDesc() }.Format;
++        if let Some(swap_fmt) = crate::host::swap_format(base_fmt) {
++            options.color_buffer_format = swap_fmt.0 as u32;
++            if planes.overlay.is_some() || hudless.is_some() {
++                options.hud_less_buffer_format = swap_fmt.0 as u32;
++            }
++        }
+         options.on_error_callback = Some(present_error);
+         // SAFETY: filled options for viewport 0, on the presenting thread.
+         let code = unsafe { set_options(&viewport, &options) };
+@@ -1730,6 +1762,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+             tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+         }
+         if code == 0 {
++            if on && !calls.framegen_on {
++                // Re-apply HDR10 colour space & metadata on the next present in case
++                // Streamline recreated the swap chain buffers when enabling DLSS-G.
++                crate::hdr::mark_stale();
++            }
+             calls.framegen_on = on;
+             calls.retained_while_off = !on && transition.retain;
+         }

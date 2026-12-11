@@ -1,0 +1,456 @@
+diff --git a/crates/pluto-gpu/src/pool.rs b/crates/pluto-gpu/src/pool.rs
+--- a/crates/pluto-gpu/src/pool.rs
++++ b/crates/pluto-gpu/src/pool.rs
+@@ -90,22 +90,24 @@
+         pool.reclaim(tick, limit, true);
+     }
+     if let Ok(mut pool) = STAGING.try_lock() {
++        let staging_cap = if staging_on() && !on() { 2 } else { STAGING_KEPT };
+         let staging_limit = if crate::residency::critical_commit() {
+             0
+         } else if pressure {
+             1
+         } else {
+-            limit
++            limit.min(staging_cap)
+         };
+         pool.reclaim(tick, staging_limit, true);
+     }
+     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
++        let pc_cap = if pc_texture_on() && !on() { 4 } else { STAGING_KEPT };
+         let pc_limit = if crate::residency::critical_commit() {
+             0
+         } else if pressure {
+             1
+         } else {
+-            limit
++            limit.min(pc_cap)
+         };
+         pool.reclaim(tick, pc_limit, true);
+     }
+@@ -132,6 +134,42 @@
+     *ON.get_or_init(|| std::env::var_os("PLUTO_TEXTURE_POOL").is_none_or(|v| v != "0"))
+ }
+ 
++fn parse_pool_override(raw: Option<&str>, base: bool) -> bool {
++    match raw.map(str::trim) {
++        Some("1") => true,
++        Some("0") => false,
++        _ => base,
++    }
++}
++
++/// Whether texture upload staging buffers are suballocated from 64 MiB blocks
++/// (`PLUTO_STAGING_POOL=1`: on even when `PLUTO_TEXTURE_POOL=0`; `0`: off;
++/// unset: follows `PLUTO_TEXTURE_POOL`).
++pub(crate) fn staging_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = parse_pool_override(std::env::var("PLUTO_STAGING_POOL").ok().as_deref(), on());
++        if on && !self::on() {
++            tracing::info!("texture staging upload pool enabled independently (PLUTO_STAGING_POOL=1)");
++        }
++        on
++    })
++}
++
++/// Whether PC-memory (`IN_PC`) textures are placed in 16 MiB heaps
++/// (`PLUTO_PC_TEXTURE_POOL=1`: on even when `PLUTO_TEXTURE_POOL=0`; `0`: off;
++/// unset: follows `PLUTO_TEXTURE_POOL`).
++pub(crate) fn pc_texture_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = parse_pool_override(std::env::var("PLUTO_PC_TEXTURE_POOL").ok().as_deref(), on());
++        if on && !self::on() {
++            tracing::info!("PC-memory texture heap pool enabled independently (PLUTO_PC_TEXTURE_POOL=1)");
++        }
++        on
++    })
++}
++
+ /// How many blocks of textures are made ahead, so that one has been there
+ /// for a while when its first piece is taken (`PLUTO_RIPE_BLOCKS`, 12;
+ /// 0: none, and new blocks are used at once, as before).
+@@ -570,7 +608,7 @@
+ /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
+ /// that buffer, and its mapping. `None`: not pooled.
+ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+-    if !on() {
++    if !staging_on() {
+         return None;
+     }
+     // Copies from a buffer begin at multiples of 512.
+@@ -1110,7 +1148,11 @@
+     desc: *const D3D12_RESOURCE_DESC,
+     state: D3D12_RESOURCE_STATES,
+ ) -> Option<(ID3D12Resource, u64)> {
+-    if !on() {
++    if pc {
++        if !pc_texture_on() {
++            return None;
++        }
++    } else if !on() {
+         return None;
+     }
+     // Small textures lie at multiples of 4 KiB where the host allows it
+@@ -1564,4 +1606,15 @@
+         assert_eq!(cache.drain_all().len(), 2);
+         assert_eq!(cache.bytes, 0);
+     }
++
++    #[test]
++    fn decoupled_staging_and_pc_pool_overrides_follow_base_when_unset() {
++        assert!(!parse_pool_override(None, false));
++        assert!(parse_pool_override(None, true));
++        assert!(parse_pool_override(Some("1"), false));
++        assert!(parse_pool_override(Some(" 1 "), false));
++        assert!(!parse_pool_override(Some("0"), true));
++        assert!(!parse_pool_override(Some("other"), false));
++        assert!(parse_pool_override(Some("other"), true));
++    }
+ }
+diff --git a/crates/pluto-gpu/src/resource.rs b/crates/pluto-gpu/src/resource.rs
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -2015,6 +2015,28 @@
+     })
+ }
+ 
++/// Optional byte cap on live PC-memory (`IN_PC`) texture copies
++/// (`PLUTO_IN_PC_BUDGET_MB`, default OFF/unset). When live `IN_PC` copies
++/// exceed this cap, `let_go_idle` actively reaps idle PC copies (>= 5 s idle)
++/// so host RAM and driver GPU VA mappings stay bounded across long sessions.
++#[cfg(windows)]
++fn in_pc_budget_limit() -> Option<u64> {
++    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let lim = parse_texture_budget_bytes(std::env::var("PLUTO_IN_PC_BUDGET_MB").ok().as_deref());
++        if let Some(bytes) = lim {
++            tracing::info!(budget_mb = bytes >> 20, "PC-memory texture budget cap enabled (PLUTO_IN_PC_BUDGET_MB)");
++        }
++        lim
++    })
++}
++
++/// Excess bytes of live PC-memory (`IN_PC`) textures above an optional cap.
++#[cfg(any(windows, test))]
++fn in_pc_excess_bytes(in_pc_alive: u64, limit: Option<u64>) -> u64 {
++    limit.map_or(0, |lim| in_pc_alive.saturating_sub(lim))
++}
++
+ /// `PLUTO_TEXTURE_BUDGET_SWEEP=1` (default OFF): couples `let_go_idle()` and
+ /// VRAM-floor safety guards to `PLUTO_TEXTURE_BUDGET_MB` so texture slab
+ /// high-water mark stays bounded and slabs recycle in place.
+@@ -2822,6 +2844,7 @@
+             crate::host::retire(host);
+         }
+     }
++    sweep_in_pc_over_budget(&all);
+     back_to_card(&all, memory);
+     evict_idle_targets(&all, memory);
+     SWEPT_US[0].fetch_add(1, Relaxed);
+@@ -2843,6 +2866,70 @@
+     }
+ }
+ 
++/// Actively reaps idle PC-memory (`in_pc`) texture copies when
++/// `PLUTO_IN_PC_BUDGET_MB` is set and live `IN_PC_ALIVE` bytes exceed it,
++/// preventing unbounded host RAM and GPU VA mapping growth during roaming.
++#[cfg(windows)]
++fn sweep_in_pc_over_budget(all: &std::collections::BTreeSet<usize>) {
++    use std::sync::atomic::Ordering::Relaxed;
++    const IN_PC_IDLE_MS: u64 = 5_000;
++    const IDLE_FRAMES: u64 = 4;
++    let excess = in_pc_excess_bytes(IN_PC_ALIVE[1].load(Relaxed), in_pc_budget_limit());
++    if excess == 0 {
++        return;
++    }
++    let mut by_age: Vec<(u64, usize)> = Vec::new();
++    for &at in all.iter() {
++        // SAFETY: table lock held by caller.
++        let r = unsafe { &*(at as *const Resource) };
++        let used = r.host.used.load(Relaxed);
++        if used != 0 && fills(&r.desc) && crate::host::long_ago(used, IN_PC_IDLE_MS, IDLE_FRAMES) {
++            by_age.push((used & 0xffff_ffff, at));
++        }
++    }
++    by_age.sort_unstable();
++    let mut freed = 0u64;
++    for &(_, at) in &by_age {
++        if freed >= excess {
++            break;
++        }
++        // SAFETY: table lock held by caller.
++        let r = unsafe { &*(at as *const Resource) };
++        let used = r.host.used.load(Relaxed);
++        if used == 0
++            || !fills(&r.desc)
++            || !crate::host::long_ago(used, IN_PC_IDLE_MS, IDLE_FRAMES)
++            || crate::texture::host_wrote(at)
++        {
++            continue;
++        }
++        let gone = {
++            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++            let idle_pc = made.as_ref().is_some_and(|(host, _)| {
++                host.in_pc
++                    && crate::host::long_ago(r.host.used.load(Relaxed), IN_PC_IDLE_MS, IDLE_FRAMES)
++                    && std::sync::Arc::strong_count(host) == 1
++                    && crate::host::references(&host.texture) == 1
++            });
++            if idle_pc {
++                crate::texture::unstage(at as This);
++                r.host.wanted.store(u32::MAX, Relaxed);
++                r.host.used.store(0, Relaxed);
++                made.take()
++            } else {
++                None
++            }
++        };
++        if let Some((host, _)) = gone {
++            r.host.gone.store(true, Relaxed);
++            KINDS[2].fetch_add(1, Relaxed);
++            KINDS[3].fetch_add(host.bytes, Relaxed);
++            freed += host.bytes;
++            crate::host::retire(host);
++        }
++    }
++}
++
+ /// `PLUTO_TARGET_EVICT=1` (default OFF): reclaims dead-weight render targets
+ /// and depth twins (`!fills(&r.desc)`) that [`let_go_idle`] otherwise never
+ /// frees, preventing monotonic VRAM growth across roaming and character
+@@ -6110,5 +6197,10 @@
+         // card textures are trimmed below the texture budget.
+         assert_eq!(back_room(2800 * MIB, card_filled_bytes(3200 * MIB, 900 * MIB, 0)), 64 * MIB);
+         assert_eq!(back_room(2800 * MIB, card_filled_bytes(2900 * MIB, 0, 0)), 0);
++
++        // PC-memory texture budget cap computes excess only when enabled and exceeded.
++        assert_eq!(in_pc_excess_bytes(2048 * MIB, None), 0);
++        assert_eq!(in_pc_excess_bytes(900 * MIB, Some(1024 * MIB)), 0);
++        assert_eq!(in_pc_excess_bytes(1800 * MIB, Some(1024 * MIB)), 776 * MIB);
+     }
+ }
+diff --git a/crates/pluto-gpu/src/host_as.rs b/crates/pluto-gpu/src/host_as.rs
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -526,16 +526,6 @@
+     pool().lock().unwrap_or_else(|e| e.into_inner()).idle_bytes
+ }
+ 
+-/// How many structures a later build replaced, since the start.
+-fn replacements() -> u64 {
+-    pool().lock().unwrap_or_else(|e| e.into_inner()).replacements
+-}
+-
+-/// How many stale bottom-level structures LRU eviction reclaimed, since the start.
+-fn evicted_count() -> u64 {
+-    pool().lock().unwrap_or_else(|e| e.into_inner()).evicted
+-}
+-
+ /// Total bytes of AS build scratch currently alive (held by lists or idle in [`SCRATCH_FREE`]).
+ static SCRATCH_ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+@@ -710,11 +700,50 @@
+     idle: BTreeMap<(u64, bool), Vec<IdleBuf>>,
+     idle_bytes: u64,
+     replacements: u64,
++    allocs: u64,
++    idle_hits: u64,
+     use_seq: u64,
+     tlas_seq: u64,
+     evicted: u64,
+ }
+ 
++/// `PLUTO_RT_HOST_AS_GLOBAL_IDLE=1` (default OFF): allows completed idle AS
++/// buffers to be reused across different title destination VAs (matching `top`
++/// and size bucket) instead of calling `CreateCommittedResource` for every new
++/// streamed-in BLAS address.
++fn global_idle() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_RT_HOST_AS_GLOBAL_IDLE").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("host AS cross-destination idle buffer reuse enabled (PLUTO_RT_HOST_AS_GLOBAL_IDLE=1)");
++        }
++        on
++    })
++}
++
++/// Rounds an AS buffer allocation size into reusable size buckets so evicted
++/// or retired buffers fit new streamed-in geometries cleanly.
++fn as_alloc_bucket(need: u64) -> u64 {
++    const MIN_BUCKET: u64 = 64 << 10;
++    const POW2_MAX: u64 = 4 << 20;
++    const STEP_LARGE: u64 = 1 << 20;
++    let n = need.max(256).next_multiple_of(256);
++    if n <= MIN_BUCKET {
++        MIN_BUCKET
++    } else if n <= POW2_MAX {
++        n.next_power_of_two()
++    } else {
++        n.next_multiple_of(STEP_LARGE)
++    }
++}
++
++/// Upper size bound for cross-destination idle reuse of a buffer for `need`.
++fn global_idle_fit(buf_size: u64, need: u64) -> bool {
++    let max_fit = need.saturating_mul(2).max(need.saturating_add(64 << 10));
++    buf_size >= need && buf_size <= max_fit
++}
++
+ /// Pure eligibility predicate for LRU eviction of a live bottom-level AS entry.
+ fn lru_eligible(
+     own: bool,
+@@ -778,10 +807,15 @@
+     }
+     /// Moves completed retired buffers into the bounded per-destination idle ring
+     /// (or drops them once `IDLE_AS_CAP` is reached).
++    /// Also requires COM `references == 1` so an AS buffer still kept alive by an
++    /// in-flight command list or TLAS bind (`hl.keep`) is never overwritten on the
++    /// GPU (prevents Xid 13 `0x1c813b60` MMU faults).
+     fn sweep_retired(&mut self, completed: u64) {
+         let mut i = 0;
+         while i < self.retiring.len() {
+-            if self.retiring[i].flight.is_idle(completed) {
++            if self.retiring[i].flight.is_idle(completed)
++                && crate::host::references(&self.retiring[i].resource) == 1
++            {
+                 let done = self.retiring.swap_remove(i);
+                 self.retired_bytes = self.retired_bytes.saturating_sub(done.size);
+                 if !no_reuse() && self.idle_bytes + done.size <= idle_as_cap() {
+@@ -801,6 +835,31 @@
+         }
+     }
+ 
++    /// Takes the smallest completed idle buffer matching `top` across any
++    /// destination that fits `need` without excessive waste.
++    fn take_global_idle(&mut self, top: bool, need: u64) -> Option<IdleBuf> {
++        let best = self
++            .idle
++            .iter()
++            .filter(|&(&(_, k_top), v)| k_top == top && !v.is_empty())
++            .flat_map(|(&key, v)| {
++                v.iter()
++                    .enumerate()
++                    .filter(|(_, b)| global_idle_fit(b.size, need) && crate::host::references(&b.resource) == 1)
++                    .map(move |(idx, b)| (b.size, key, idx))
++            })
++            .min_by_key(|&(sz, _, _)| sz);
++        let (_, key, idx) = best?;
++        let slot = self.idle.get_mut(&key)?;
++        let buf = slot.swap_remove(idx);
++        let empty = slot.is_empty();
++        self.idle_bytes = self.idle_bytes.saturating_sub(buf.size);
++        if empty {
++            self.idle.remove(&key);
++        }
++        Some(buf)
++    }
++
+     /// Evicts cached idle buffers until `bytes + retired_bytes + idle_bytes + need <= POOL_CAP`
+     /// (or no idle buffers remain), so idle cache never causes a spurious `PoolFull`.
+     fn evict_idle_for(&mut self, need: u64) {
+@@ -838,6 +897,8 @@
+             idle: BTreeMap::new(),
+             idle_bytes: 0,
+             replacements: 0,
++            allocs: 0,
++            idle_hits: 0,
+             use_seq: 0,
+             tlas_seq: 0,
+             evicted: 0,
+@@ -1210,6 +1271,7 @@
+                 && b.top == plan.top
+                 && b.size >= full
+                 && b.flight.is_idle(completed)
++                && crate::host::references(&b.resource) == 1
+             {
+                 b.flight.reserve();
+                 Pick::Reuse(b.resource.clone(), b.gpu, b.size)
+@@ -1218,7 +1280,7 @@
+                 && let Some((idx, _)) = slot
+                     .iter()
+                     .enumerate()
+-                    .filter(|(_, b)| b.size >= full)
++                    .filter(|(_, b)| b.size >= full && crate::host::references(&b.resource) == 1)
+                     .min_by_key(|(_, b)| b.size)
+             {
+                 let buf = slot.swap_remove(idx);
+@@ -1227,9 +1289,17 @@
+                 if empty {
+                     pool.idle.remove(&(plan.dest, plan.top));
+                 }
++                pool.idle_hits = pool.idle_hits.saturating_add(1);
++                Pick::Idle(buf.resource, buf.gpu, buf.size)
++            } else if !no_reuse()
++                && global_idle()
++                && let Some(buf) = pool.take_global_idle(plan.top, full)
++            {
++                pool.idle_hits = pool.idle_hits.saturating_add(1);
+                 Pick::Idle(buf.resource, buf.gpu, buf.size)
+             } else {
+-                let size = (full * room()).max(256).next_multiple_of(256);
++                let raw_size = (full * room()).max(256).next_multiple_of(256);
++                let size = if global_idle() { as_alloc_bucket(raw_size) } else { raw_size };
+                 let cap = pool_cap();
+                 pool.evict_idle_for(size);
+                 if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > cap {
+@@ -1238,6 +1308,7 @@
+                 if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > cap {
+                     Pick::Full
+                 } else {
++                    pool.allocs = pool.allocs.saturating_add(1);
+                     Pick::Allocate(size)
+                 }
+             }
+@@ -1547,13 +1618,15 @@
+     if let Some(h) = host() {
+         pool().lock().unwrap_or_else(|e| e.into_inner()).sweep_retired(h.fence_completed());
+     }
+-    let replacements = replacements();
+-    let evicted = evicted_count();
++    let (replacements, evicted, allocs, idle_hits) = {
++        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
++        (p.replacements, p.evicted, p.allocs, p.idle_hits)
++    };
+     let rtas_live = RTAS_BINDS[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+     let rtas_empty = RTAS_BINDS[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+     tracing::info!(
+         "host structures built: per second {:.1} bottom-level, {:.1} top-level ({:.1} updates, \
+-         {:.1} copies), {} built in all ({} replaced, {} evicted); {} refused ({}); live pool {} MB \
++         {:.1} copies), {} built in all ({} replaced, {} evicted, {} allocs, {} idle hits); {} refused ({}); live pool {} MB \
+          ({} MB retired, {} MB idle), scratch {} MB; rtas binds {} live ({} empty); \
+          build time {:.1} ms/s ({:.2} ms a call)",
+         per(logged.bottom),
+@@ -1563,6 +1636,8 @@
+         total + logged.bottom + logged.top,
+         replacements,
+         evicted,
++        allocs,
++        idle_hits,
+         refused,
+         if named.is_empty() { "none".to_owned() } else { named },
+         pool_bytes() >> 20,
+@@ -2473,4 +2548,21 @@
+         assert_eq!(decode_packed_winding(&records, &dwords, &values, 1, 10, false), Some(vec![3, 4, 5]));
+         assert_eq!(decode_packed_winding(&records, &dwords, &values, 1, 10, true), Some(vec![5, 4, 3]));
+     }
++
++    #[test]
++    fn global_idle_buckets_and_fit_bounds() {
++        assert_eq!(as_alloc_bucket(256), 64 << 10);
++        assert_eq!(as_alloc_bucket(64 << 10), 64 << 10);
++        assert_eq!(as_alloc_bucket((64 << 10) + 256), 128 << 10);
++        assert_eq!(as_alloc_bucket(300 << 10), 512 << 10);
++        assert_eq!(as_alloc_bucket(4 << 20), 4 << 20);
++        assert_eq!(as_alloc_bucket((4 << 20) + 1), 5 << 20);
++
++        assert!(global_idle_fit(64 << 10, 32 << 10));
++        assert!(global_idle_fit(64 << 10, 4 << 10));
++        assert!(!global_idle_fit(128 << 10, 32 << 10));
++        assert!(global_idle_fit(256 << 10, 128 << 10));
++        assert!(!global_idle_fit(512 << 10, 128 << 10));
++        assert!(!global_idle_fit(32 << 10, 64 << 10));
++    }
+ }

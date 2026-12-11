@@ -1,0 +1,594 @@
+# Scoped barrier groups (`PLUTO_BARRIER_GROUPS_SCOPED=1`) and console cache-flush split (`PLUTO_SYNC_CACHE_SKIP=1`), default OFF
+#
+# Both switches are default OFF and wired on both direct (`list.rs`) and thin-recorded (`list/thin.rs`) paths:
+# - PLUTO_BARRIER_GROUPS_SCOPED=1: parses the title's BarrierX D3D12_BARRIER_GROUP
+#   buffer and texture records into scoped, deduplicated D3D12_GLOBAL_BARRIERs on
+#   ID3D12GraphicsCommandList7 instead of emitting one full legacy UAV barrier per call
+#   (unblocks the 4-6 ms barrier cost measured when those waits were left out). On the thin
+#   path (`PLUTO_THIN=1`), parses on the title's recording thread while `groups` is live
+#   and serializes only the compact deduplicated `GlobalBarrier` slice for replay.
+# - PLUTO_SYNC_CACHE_SKIP=1: splits vtable slot 129 (0x408 / newer 0x418, console
+#   GPU cache write-back/invalidate) from slot 130 (0x410 / newer 0x420, pipeline
+#   wait) and skips emitting a full UAV barrier on slot 129 cache actions while
+#   keeping slot 130 pipeline waits intact.
+#
+# Inspired by GPL-3 DekompileDisDih/larp-xmem (`barriers.rs`, `list.rs`),
+# rewritten cleanly as our own with credit in CREDITS.md and LICENSE.
+--- a/crates/pluto-gpu/src/list.rs
++++ b/crates/pluto-gpu/src/list.rs
+@@ -1867,6 +1867,44 @@
+     }
+ }
+ 
++/// `PLUTO_SYNC_CACHE_SKIP=1` (default OFF): slot 129 (`vt+0x408` / newer
++/// `vt+0x418`) is the console's GPU cache write-back/invalidate action, while
++/// slot 130 (`vt+0x410` / newer `vt+0x420`) is the pipeline wait. When on,
++/// `sync_cache` records no GPU barrier because PC D3D12 barriers already make
++/// memory visible; `sync` (slot 130) keeps its full wait.
++pub(super) fn sync_cache_skip() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_SYNC_CACHE_SKIP").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("sync_cache: skipping console cache-flush UAV barriers (PLUTO_SYNC_CACHE_SKIP=1)");
++        }
++        on
++    })
++}
++
++pub(super) fn note_sync_cache_skipped(flags: u32, control: u32) {
++    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    if n == 1 || n % 20_000 == 0 {
++        tracing::info!(
++            calls = n,
++            flags = format_args!("{flags:#x}"),
++            control = format_args!("{control:#x}"),
++            "sync_cache: skipped console cache-flush barrier (PLUTO_SYNC_CACHE_SKIP=1)"
++        );
++    }
++}
++
++extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
++    if sync_cache_skip() {
++        note_sync_cache_skipped(flags, control);
++        let _ = (this, address, size);
++        return;
++    }
++    sync(this, flags, control, address, size);
++}
++
+ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+     #[cfg(windows)]
+     {
+@@ -2544,6 +2582,344 @@
+     }
+ }
+ 
++/// `PLUTO_BARRIER_GROUPS_SCOPED=1` (default OFF): translates the title's
++/// `BarrierX` (`D3D12_BARRIER_GROUP`) buffer and texture records into scoped,
++/// deduplicated `D3D12_GLOBAL_BARRIER`s on `ID3D12GraphicsCommandList7` instead
++/// of emitting one full legacy UAV barrier per call.
++///
++/// Layout and D3D12 Enhanced Barrier global-compatibility rules follow the
++/// standard D3D12 specification (inspired by GPL-3 `larp-xmem` `barriers.rs`).
++pub(crate) mod scoped_groups {
++    use std::sync::OnceLock;
++    #[cfg(windows)]
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    pub(crate) const SYNC_NONE: u32 = 0;
++    pub(crate) const SYNC_ALL: u32 = 0x1;
++    pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
++    pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
++    pub(crate) const SYNC_SPLIT: u32 = 0x8000_0000;
++
++    /// Known PC `D3D12_BARRIER_SYNC` bits accepted from title barrier groups
++    /// (excludes `SYNC_SPLIT`, which falls back conservatively to `FULL`).
++    const SYNC_KNOWN: u32 =
++        0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000;
++
++    pub(crate) const ACCESS_COMMON: u32 = 0;
++    pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
++    pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
++    pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
++
++    const ACCESS_KNOWN: u32 =
++        0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
++
++    /// Access sets compatible within a single D3D12 texture layout, used to
++    /// widen global barriers whose combined texture-access bits D3D12 refuses.
++    const LAYOUT_ACCESSES: [u32; 5] = [
++        0x80 | 0x400 | 0x800 | 0x10,
++        0x80 | 0x800 | 0x40 | 0x2000 | 0x10000,
++        0x8,
++        0x20 | 0x40,
++        0x1000,
++    ];
++
++    const MOST_GROUPS: u32 = 256;
++    const MOST_RECORDS: u32 = 1024;
++    pub(crate) const GROUP_TEXTURE: u32 = 1;
++    pub(crate) const GROUP_BUFFER: u32 = 2;
++
++    #[repr(C)]
++    pub(crate) struct Group {
++        pub(crate) kind: u32,
++        pub(crate) count: u32,
++        pub(crate) records: *const u8,
++    }
++
++    #[repr(C)]
++    pub(crate) struct BufferRecord {
++        pub(crate) sync: [u32; 2],
++        pub(crate) access: [u32; 2],
++        pub(crate) resource: usize,
++        pub(crate) offset: u64,
++        pub(crate) size: u64,
++    }
++
++    #[repr(C)]
++    pub(crate) struct TextureRecord {
++        pub(crate) sync: [u32; 2],
++        pub(crate) access: [u32; 2],
++        pub(crate) layout: [u32; 2],
++        pub(crate) resource: usize,
++        pub(crate) sub: [u32; 6],
++        pub(crate) flags: u32,
++        pub(crate) _pad: u32,
++    }
++
++    #[repr(C)]
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub(crate) struct GlobalBarrier {
++        pub(crate) sync: [u32; 2],
++        pub(crate) access: [u32; 2],
++    }
++
++    pub(crate) const FULL: GlobalBarrier = GlobalBarrier {
++        sync: [SYNC_ALL, SYNC_ALL],
++        access: [ACCESS_COMMON, ACCESS_COMMON],
++    };
++
++    const _: () = assert!(size_of::<Group>() == 16);
++    const _: () = assert!(size_of::<BufferRecord>() == 40);
++    const _: () = assert!(size_of::<TextureRecord>() == 64);
++    const _: () = assert!(size_of::<GlobalBarrier>() == 16);
++
++    #[derive(Default, Debug, PartialEq, Eq)]
++    pub(crate) struct ParseStats {
++        pub(crate) buf_entries: u64,
++        pub(crate) tex_entries: u64,
++        pub(crate) dropped_none: u64,
++        pub(crate) widened_access: u64,
++        pub(crate) fallback_full: u64,
++    }
++
++    pub(crate) fn enabled() -> bool {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| {
++            let on = std::env::var_os("PLUTO_BARRIER_GROUPS_SCOPED").is_some_and(|v| v == "1");
++            if on {
++                tracing::info!("barrier_groups: scoped global enhanced barriers enabled (PLUTO_BARRIER_GROUPS_SCOPED=1)");
++            }
++            on
++        })
++    }
++
++    fn known(g: GlobalBarrier) -> bool {
++        let ok_access = |a: u32| a == ACCESS_NO_ACCESS || (a & !ACCESS_KNOWN) == 0;
++        g.sync.iter().all(|&s| (s & !SYNC_KNOWN) == 0) && g.access.iter().all(|&a| ok_access(a))
++    }
++
++    fn global_takes(access: [u32; 2]) -> bool {
++        let [before, after] = access;
++        if before == ACCESS_COMMON || after == ACCESS_COMMON {
++            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
++        }
++        if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
++            return false;
++        }
++        let all_tex = LAYOUT_ACCESSES.iter().fold(0u32, |acc, &m| acc | m);
++        let tex_bits = (before | after) & all_tex;
++        LAYOUT_ACCESSES.iter().any(|&layout| (tex_bits & !layout) == 0)
++    }
++
++    fn normalize(mut g: GlobalBarrier, stats: &mut ParseStats) -> Option<GlobalBarrier> {
++        if !known(g) {
++            stats.fallback_full += 1;
++            return Some(FULL);
++        }
++        if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
++            stats.dropped_none += 1;
++            return None;
++        }
++        for s in &mut g.sync {
++            if *s & SYNC_ALL != 0 {
++                *s = SYNC_ALL;
++            }
++        }
++        // Order our indirect-clamp compute pass alongside ExecuteIndirect.
++        if g.sync[1] != SYNC_ALL && (g.sync[1] & SYNC_EXECUTE_INDIRECT) != 0 {
++            g.sync[1] |= SYNC_COMPUTE_SHADING;
++        }
++        if g.access[1] != ACCESS_COMMON
++            && g.access[1] != ACCESS_NO_ACCESS
++            && (g.access[1] & ACCESS_INDIRECT_ARGUMENT) != 0
++        {
++            g.access[1] |= ACCESS_SHADER_RESOURCE;
++        }
++        if !global_takes(g.access) {
++            g.access = [ACCESS_COMMON, ACCESS_COMMON];
++            stats.widened_access += 1;
++        }
++        Some(g)
++    }
++
++    pub(crate) fn dedup_globals(globals: &mut Vec<GlobalBarrier>) {
++        if globals.len() <= 1 {
++            return;
++        }
++        let has_full = globals.contains(&FULL);
++        let mut write = 0;
++        for read in 0..globals.len() {
++            let g = globals[read];
++            if has_full && g != FULL && (g.sync[0] & SYNC_SPLIT) == 0 && (g.sync[1] & SYNC_SPLIT) == 0 {
++                continue;
++            }
++            if !globals[..write].contains(&g) {
++                globals[write] = g;
++                write += 1;
++            }
++        }
++        globals.truncate(write);
++    }
++
++    /// Parses `count` title barrier groups into deduplicated scoped global
++    /// barriers in `out`. Conservative fallback to `FULL` on invalid pointers,
++    /// unknown group kinds, out-of-range counts, or unknown flag bits.
++    pub(crate) unsafe fn parse_groups(count: u32, groups: *const u8, out: &mut Vec<GlobalBarrier>) -> ParseStats {
++        out.clear();
++        let mut stats = ParseStats::default();
++        if groups.is_null() || count == 0 || count > MOST_GROUPS {
++            stats.fallback_full += 1;
++            out.push(FULL);
++            return stats;
++        }
++        // SAFETY: caller passes `count` valid `Group` headers.
++        let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
++        for g in gs {
++            if g.records.is_null() || g.count == 0 || g.count > MOST_RECORDS {
++                stats.fallback_full += 1;
++                out.push(FULL);
++                continue;
++            }
++            match g.kind {
++                GROUP_BUFFER => {
++                    stats.buf_entries += u64::from(g.count);
++                    // SAFETY: `g.records` holds `g.count` `BufferRecord` entries.
++                    let rs = unsafe { std::slice::from_raw_parts(g.records.cast::<BufferRecord>(), g.count as usize) };
++                    for r in rs {
++                        if let Some(gb) = normalize(GlobalBarrier { sync: r.sync, access: r.access }, &mut stats) {
++                            out.push(gb);
++                        }
++                    }
++                }
++                GROUP_TEXTURE => {
++                    stats.tex_entries += u64::from(g.count);
++                    // SAFETY: `g.records` holds `g.count` `TextureRecord` entries.
++                    let rs = unsafe { std::slice::from_raw_parts(g.records.cast::<TextureRecord>(), g.count as usize) };
++                    for r in rs {
++                        if let Some(gb) = normalize(GlobalBarrier { sync: r.sync, access: r.access }, &mut stats) {
++                            out.push(gb);
++                        }
++                    }
++                }
++                _ => {
++                    stats.fallback_full += 1;
++                    out.push(FULL);
++                }
++            }
++        }
++        dedup_globals(out);
++        stats
++    }
++
++    #[cfg(windows)]
++    static CALLS: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static BUF_ENTRIES: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static TEX_ENTRIES: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static EMITTED: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static DROPPED_NONE: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static EMPTY_CALLS: AtomicU64 = AtomicU64::new(0);
++    #[cfg(windows)]
++    static FALLBACK_FULL: AtomicU64 = AtomicU64::new(0);
++
++    /// Parses `(count, groups)` on the title's recording thread while `groups`
++    /// is live, updates telemetry, and passes the compact deduplicated slice to
++    /// `f` (used by `list/thin.rs` to serialize scoped barriers without losing
++    /// the title's `groups` pointer).
++    #[cfg(windows)]
++    pub(crate) unsafe fn parse_for_thin(count: u32, groups: *const u8, f: impl FnOnce(&[GlobalBarrier])) {
++        thread_local! {
++            static THIN_GLOBALS: std::cell::RefCell<Vec<GlobalBarrier>> = const { std::cell::RefCell::new(Vec::new()) };
++        }
++        THIN_GLOBALS.with_borrow_mut(|globals| {
++            // SAFETY: title passes `count` barrier groups at `groups`.
++            let stats = unsafe { parse_groups(count, groups, globals) };
++            let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
++            BUF_ENTRIES.fetch_add(stats.buf_entries, Ordering::Relaxed);
++            TEX_ENTRIES.fetch_add(stats.tex_entries, Ordering::Relaxed);
++            DROPPED_NONE.fetch_add(stats.dropped_none, Ordering::Relaxed);
++            FALLBACK_FULL.fetch_add(stats.fallback_full, Ordering::Relaxed);
++            if globals.is_empty() {
++                EMPTY_CALLS.fetch_add(1, Ordering::Relaxed);
++            } else {
++                EMITTED.fetch_add(globals.len() as u64, Ordering::Relaxed);
++            }
++            if calls == 1 || calls % 20_000 == 0 {
++                tracing::info!(
++                    calls,
++                    buf_entries = BUF_ENTRIES.load(Ordering::Relaxed),
++                    tex_entries = TEX_ENTRIES.load(Ordering::Relaxed),
++                    emitted = EMITTED.load(Ordering::Relaxed),
++                    dropped_none = DROPPED_NONE.load(Ordering::Relaxed),
++                    empty_calls = EMPTY_CALLS.load(Ordering::Relaxed),
++                    fallback_full = FALLBACK_FULL.load(Ordering::Relaxed),
++                    "barrier_groups: scoped global barriers telemetry (PLUTO_BARRIER_GROUPS_SCOPED=1)"
++                );
++            }
++            f(globals);
++        });
++    }
++
++    #[cfg(windows)]
++    pub(crate) fn emit_parsed(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, globals: &[GlobalBarrier]) -> bool {
++        use windows::Win32::Graphics::Direct3D12::{
++            D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
++            ID3D12GraphicsCommandList7,
++        };
++        use windows::core::Interface;
++
++        const _: () = assert!(size_of::<GlobalBarrier>() == size_of::<D3D12_GLOBAL_BARRIER>());
++
++        if globals.is_empty() {
++            return true;
++        }
++        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
++            static NO7: std::sync::Once = std::sync::Once::new();
++            NO7.call_once(|| tracing::warn!("barrier_groups: host list has no ID3D12GraphicsCommandList7; falling back to full UAV barrier"));
++            return false;
++        };
++        let group = D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_GLOBAL,
++            NumBarriers: globals.len() as u32,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pGlobalBarriers: globals.as_ptr().cast::<D3D12_GLOBAL_BARRIER>(),
++            },
++        };
++        // SAFETY: `globals` stays alive for the `Barrier` call; `GlobalBarrier` is layout-identical to `D3D12_GLOBAL_BARRIER`.
++        unsafe { list7.Barrier(&[group]) };
++        true
++    }
++
++    #[cfg(windows)]
++    pub(crate) fn emit(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, count: u32, groups: *const u8) -> bool {
++        let mut ok = false;
++        // SAFETY: title passes `count` barrier groups at `groups`.
++        unsafe {
++            parse_for_thin(count, groups, |globals| {
++                ok = emit_parsed(list, globals);
++            });
++        }
++        ok
++    }
++}
++
++#[cfg(windows)]
++pub(super) fn barrier_groups_parsed(this: This, globals: &[scoped_groups::GlobalBarrier]) {
++    if let Some(list) = host_list(this) {
++        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
++        with_state(this, |_, state| state.synced());
++        if scoped_groups::emit_parsed(&list.list, globals) {
++            return;
++        }
++        // SAFETY: fallback to full UAV barrier if list7 is unavailable.
++        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
++        unsafe { list.list.ResourceBarrier(&[barrier]) };
++    }
++}
++
+ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+     // Diagnostics: counted, and left out under `PLUTO_BARRIER_TEST=groups`.
+     #[cfg(all(windows, feature = "diagnostics"))]
+@@ -2563,6 +2939,9 @@
+     {
+         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+         with_state(this, |_, state| state.synced());
++        if scoped_groups::enabled() && scoped_groups::emit(&list.list, count, groups) {
++            return;
++        }
+         // SAFETY: the same layout; no resource named.
+         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+         // SAFETY: an open list.
+@@ -2729,8 +3108,9 @@
+     (78, dispatch_x as *const ()),             // 0x270
+     (98, state::dispatch_mesh_x as *const ()), // 0x310
+     (99, driver_hint as *const ()),            // 0x318
+-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
+-    (129, sync as *const ()),
++    // Pipeline syncs: 0x408/0x418 cache write-back/invalidate (`sync_cache`),
++    // 0x410/0x420 wait for earlier work (`sync`).
++    (129, sync_cache as *const ()),
+     (130, sync as *const ()),
+     (137, reset_x as *const ()), // 0x448
+ ];
+@@ -2885,3 +3265,96 @@
+         assert!(parse(" ; ; ").is_empty());
+     }
+ }
++
++#[cfg(test)]
++mod scoped_groups_tests {
++    use super::scoped_groups::*;
++    use super::{list_table, sync, sync_cache};
++
++    #[test]
++    fn drops_sync_none_and_dedups_scoped_buffer_barriers() {
++        let recs = [
++            // Narrow compute UAV->SRV barrier, duplicated twice.
++            BufferRecord { sync: [0x80, 0x80], access: [0x10, 0x80], resource: 1, offset: 0, size: 64 },
++            BufferRecord { sync: [0x80, 0x80], access: [0x10, 0x80], resource: 2, offset: 0, size: 64 },
++            // SyncBefore == NONE orders nothing on host -> dropped.
++            BufferRecord { sync: [SYNC_NONE, 0x80], access: [ACCESS_NO_ACCESS, 0x80], resource: 3, offset: 0, size: 64 },
++            // SyncAfter == NONE orders nothing on host -> dropped.
++            BufferRecord { sync: [0x80, SYNC_NONE], access: [0x10, ACCESS_NO_ACCESS], resource: 4, offset: 0, size: 64 },
++        ];
++        let g = Group { kind: GROUP_BUFFER, count: recs.len() as u32, records: recs.as_ptr().cast() };
++        let mut out = Vec::new();
++        let stats = unsafe { parse_groups(1, std::ptr::from_ref(&g).cast(), &mut out) };
++        assert_eq!(stats.buf_entries, 4);
++        assert_eq!(stats.dropped_none, 2);
++        assert_eq!(stats.fallback_full, 0);
++        assert_eq!(out, vec![GlobalBarrier { sync: [0x80, 0x80], access: [0x10, 0x80] }]);
++    }
++
++    #[test]
++    fn widens_indirect_and_incompatible_texture_accesses() {
++        let buf = [BufferRecord {
++            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
++            access: [0x10, ACCESS_INDIRECT_ARGUMENT],
++            resource: 1,
++            offset: 0,
++            size: 16,
++        }];
++        let tex = [TextureRecord {
++            sync: [0x20, 0x10],     // DEPTH_STENCIL -> PIXEL_SHADING
++            access: [0x20, 0x80],   // DEPTH_STENCIL_WRITE -> SHADER_RESOURCE (invalid in global barrier)
++            layout: [4, 6],
++            resource: 2,
++            sub: [u32::MAX, 0, 0, 0, 0, 0],
++            flags: 0,
++            _pad: 0,
++        }];
++        let gs = [
++            Group { kind: GROUP_BUFFER, count: 1, records: buf.as_ptr().cast() },
++            Group { kind: GROUP_TEXTURE, count: 1, records: tex.as_ptr().cast() },
++        ];
++        let mut out = Vec::new();
++        let stats = unsafe { parse_groups(2, gs.as_ptr().cast(), &mut out) };
++        assert_eq!(stats.buf_entries, 1);
++        assert_eq!(stats.tex_entries, 1);
++        assert_eq!(stats.widened_access, 1);
++        assert_eq!(
++            out,
++            vec![
++                GlobalBarrier {
++                    sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
++                    access: [0x10, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
++                },
++                GlobalBarrier { sync: [0x20, 0x10], access: [ACCESS_COMMON, ACCESS_COMMON] },
++            ]
++        );
++    }
++
++    #[test]
++    fn full_subsumes_narrow_and_unknown_falls_back_to_full() {
++        let recs = [
++            BufferRecord { sync: [0x80, 0x80], access: [0x10, 0x80], resource: 1, offset: 0, size: 64 },
++            BufferRecord { sync: [SYNC_SPLIT, 0x80], access: [ACCESS_NO_ACCESS, 0x80], resource: 2, offset: 0, size: 64 },
++        ];
++        let g = Group { kind: GROUP_BUFFER, count: 2, records: recs.as_ptr().cast() };
++        let mut out = Vec::new();
++        let stats = unsafe { parse_groups(1, std::ptr::from_ref(&g).cast(), &mut out) };
++        assert_eq!(stats.fallback_full, 1);
++        assert_eq!(out, vec![FULL]);
++
++        let mut null_out = Vec::new();
++        let null_stats = unsafe { parse_groups(1, std::ptr::null(), &mut null_out) };
++        assert_eq!(null_stats.fallback_full, 1);
++        assert_eq!(null_out, vec![FULL]);
++    }
++
++    #[test]
++    fn vtable_splits_sync_cache_from_sync_wait() {
++        let base = list_table(false);
++        assert_eq!(base[129], sync_cache as *const ());
++        assert_eq!(base[130], sync as *const ());
++        let newer = list_table(true);
++        assert_eq!(newer[131], sync_cache as *const ());
++        assert_eq!(newer[132], sync as *const ());
++    }
++}
+--- a/crates/pluto-gpu/src/list/thin.rs
++++ b/crates/pluto-gpu/src/list/thin.rs
+@@ -631,6 +631,8 @@
+ const COPY_TEXTURE: u64 = after(16);
+ /// Work of ours (`super::external`), boxed.
+ const EXTERNAL: u64 = after(17);
++/// Pre-parsed scoped `GlobalBarrier` slice from `barrier_groups` (`PLUTO_BARRIER_GROUPS_SCOPED=1`).
++const BARRIER_GROUPS_SCOPED: u64 = after(18);
+ 
+ /// Writes down work of ours at this place of a title list's stream
+ /// ([`super::external`]); gives it back if the list is not written down.
+@@ -729,7 +731,29 @@
+     }
+     0
+ }
+-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
++extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
++    if super::sync_cache_skip() {
++        super::note_sync_cache_skipped(flags, control);
++        let _ = (this, address, size);
++        return;
++    }
++    sync(this, flags, control, address, size);
++}
++extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
++    if count > 0 && super::scoped_groups::enabled() {
++        // Parse on the title's recording thread while `groups` is still live.
++        // SAFETY: title passes `count` barrier groups at `groups`.
++        unsafe {
++            super::scoped_groups::parse_for_thin(count, groups, |globals| {
++                front(this).put_with(
++                    BARRIER_GROUPS_SCOPED,
++                    &[globals.len() as u64],
++                    &[bytes_of(globals.as_ptr(), globals.len())],
++                );
++            });
++        }
++        return;
++    }
+     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+ }
+ extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+@@ -912,6 +936,15 @@
+                 super::barrier(list, n as u32, at_or(w, 1));
+             }
+             BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
++            BARRIER_GROUPS_SCOPED => {
++                let slice = if n == 0 {
++                    &[]
++                } else {
++                    // SAFETY: `n` `GlobalBarrier` records serialized by `barrier_groups`.
++                    unsafe { std::slice::from_raw_parts(at_or::<super::scoped_groups::GlobalBarrier>(w, 1), n) }
++                };
++                super::barrier_groups_parsed(list, slice);
++            }
+             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+@@ -1042,7 +1075,7 @@
+     (84, copy_resource_x as *const ()),
+     (98, dispatch_mesh_x as *const ()),
+     (127, dispatch_mesh as *const ()),
+-    (129, sync as *const ()),
++    (129, sync_cache as *const ()),
+     (130, sync as *const ()),
+     (137, list_reset_x as *const ()),
+ ];

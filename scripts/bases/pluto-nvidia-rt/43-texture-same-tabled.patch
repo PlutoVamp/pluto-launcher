@@ -1,0 +1,39 @@
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -924,6 +924,19 @@
+ /// asks this: a small bucket with a large count every five seconds is a
+ /// texture crossing the bus every frame.
+ pub(crate) static HEAP_TEXTURES_BY_SIZE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// `PLUTO_TEXTURE_SAME_TABLED=1` (default OFF until an arm): the
++/// "the host copy holds these bytes" check is asked of staged textures too.
++fn same_tabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("PLUTO_TEXTURE_SAME_TABLED").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("staged textures are skipped when their host copy already holds the bytes (PLUTO_TEXTURE_SAME_TABLED=1)");
++        }
++        on
++    })
++}
+ pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+ /// Passes that made no texture because the card had no room
+@@ -3826,7 +3839,15 @@
+                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+                 _ => 0,
+             };
+-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
++            // A staged texture is skipped too when the card's copy already
++            // holds the title's bytes (`PLUTO_TEXTURE_SAME_TABLED=1`). It used
++            // not to be asked, so every staged texture was detiled and copied
++            // again whether or not its content had changed -- the steady state
++            // of a streaming map. The digest it needs is kept by the staging
++            // path itself (`Texture::holds`), and `unchanged` answers false
++            // whenever it cannot prove the bytes, so the fallback is the old
++            // behaviour rather than a risk.
++            let same = (!tabled || same_tabled()) && timed(2, || crate::texture::unchanged(resource, first));
+             if same {
+                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                 outcome(slot_outcome::SAME);

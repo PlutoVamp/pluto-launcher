@@ -1,0 +1,875 @@
+diff --git a/crates/pluto-gpu/src/host.rs b/crates/pluto-gpu/src/host.rs
+index 2dba201..06b9842 100644
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -1548,6 +1548,15 @@ static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+ 
+ impl Drop for HostList {
+     fn drop(&mut self) {
++        let deferred = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
++        let written = std::mem::take(&mut deferred.as_written);
++        if !written.is_empty() {
++            crate::host_as::cancel_written(&written);
++        }
++        let scratch = std::mem::take(&mut deferred.as_scratch);
++        if !scratch.is_empty() {
++            crate::host_as::return_scratch(scratch);
++        }
+         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+         }
+@@ -2890,6 +2899,13 @@ struct Deferred {
+     /// indirect arguments; 0 if none. It stays readable until the next
+     /// clamp into it ([`HostList::indirect_state`]).
+     indirect_readable: usize,
++    /// Host acceleration-structure GPU VAs written or retired on this list
++    /// (`crate::host_as`); stamped with the submission fence on submit, or
++    /// cancelled if the list is reset/dropped without submitting.
++    as_written: Vec<u64>,
++    /// Host acceleration-structure build scratch buffers owned by this list
++    /// during its flight; returned to `crate::host_as` when the flight lands.
++    as_scratch: Vec<crate::host_as::AsScratch>,
+ }
+ 
+ impl Deferred {
+@@ -6818,6 +6834,10 @@ impl Host {
+         }
+         #[cfg(feature = "diagnostics")]
+         let sending = crate::timeline::ticks();
++        let mut as_written: Vec<u64> = Vec::new();
++        for list in runs {
++            as_written.extend(list.take_as_written());
++        }
+         if late {
+             *submitted += 1;
+             #[cfg(feature = "diagnostics")]
+@@ -6860,6 +6880,9 @@ impl Host {
+                 }
+                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+             }
++            if !as_written.is_empty() {
++                crate::host_as::stamp(&as_written, *submitted);
++            }
+             split.part(5);
+             let back = crate::picked::with(declared, &picked.written);
+             let mut texture_back_ranges = Vec::new();
+@@ -6966,6 +6989,9 @@ impl Host {
+             }
+             let _ = (i, started);
+         }
++        if !as_written.is_empty() {
++            crate::host_as::stamp(&as_written, *submitted);
++        }
+         let _ = &firsts;
+         FINISHED.store(this_submission, Ordering::Release);
+         bury(this_submission);
+@@ -7528,11 +7554,49 @@ impl HostList {
+         false
+     }
+ 
++    /// Records that this list wrote or retired a host acceleration structure at `gpu`.
++    pub(crate) fn note_as_write(&self, gpu: u64) {
++        self.deferred().as_written.push(gpu);
++    }
++
++    /// Drains the host acceleration-structure GPU VAs recorded on this list.
++    pub(crate) fn take_as_written(&self) -> Vec<u64> {
++        std::mem::take(&mut self.deferred().as_written)
++    }
++
++    /// Returns the GPU address of an AS scratch buffer already held by this list
++    /// of at least `size` bytes, if any.
++    pub(crate) fn find_as_scratch(&self, size: u64) -> Option<u64> {
++        self.deferred().as_scratch.iter().find(|s| s.len() >= size).map(|s| s.gpu())
++    }
++
++    /// Attaches a newly acquired AS scratch buffer to this list for its flight.
++    pub(crate) fn hold_as_scratch(&self, scratch: crate::host_as::AsScratch) {
++        self.deferred().as_scratch.push(scratch);
++    }
++
++    /// Returns any AS scratch buffers held by this list to the bounded free pool.
++    fn release_as_scratch(&self) {
++        let taken = std::mem::take(&mut self.deferred().as_scratch);
++        if !taken.is_empty() {
++            crate::host_as::return_scratch(taken);
++        }
++    }
++
++    /// Cancels any unstamped AS writes/retirements on this list (reset/drop without submit).
++    fn cancel_as_written(&self) {
++        let taken = std::mem::take(&mut self.deferred().as_written);
++        if !taken.is_empty() {
++            crate::host_as::cancel_written(&taken);
++        }
++    }
++
+     /// Its submission has landed: the card read its scratch chunks for the last time, so
+     /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset,
+     /// after the bury lag. Only with shared chunks ([`scratch_pool`]);
+     /// `PLUTO_SCRATCH_AT_LANDING=0`: at the reset, as before.
+     pub(crate) fn release_scratch(&self) {
++        self.release_as_scratch();
+         if !scratch_pool() || !scratch_at_landing() {
+             return;
+         }
+@@ -7595,6 +7659,8 @@ impl HostList {
+         self.upscale.store(0, Ordering::Relaxed);
+         self.hudless.store(0, Ordering::Relaxed);
+         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        self.cancel_as_written();
++        self.release_as_scratch();
+         *self.deferred() = Deferred::default();
+         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+@@ -11992,6 +12058,12 @@ impl Host {
+         }
+     }
+ 
++    /// The highest submission fence value the GPU has finished executing.
++    pub(crate) fn fence_completed(&self) -> u64 {
++        // SAFETY: a live fence; GetCompletedValue is thread-safe.
++        unsafe { self.fence.GetCompletedValue() }
++    }
++
+     /// A device-local buffer shaders may write (unordered access) and indirect
+     /// execution may read, starting in the common state.
+     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+diff --git a/crates/pluto-gpu/src/host_as.rs b/crates/pluto-gpu/src/host_as.rs
+index 552a4bc..82a4b61 100644
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -36,7 +36,7 @@
+ //! translation) is rewritten from the GPL-3 sibling fork's `rt.rs`, credited in
+ //! `CREDITS.md`; no code, name or constant of theirs is carried over.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashSet};
+ use std::sync::Mutex;
+ use std::sync::OnceLock;
+ use std::time::Instant;
+@@ -49,8 +49,14 @@ use crate::host::{Host, HostList, host};
+ 
+ /// The live host-structure pool the S1b gate holds at or under 512 MB.
+ pub const POOL_CAP: u64 = 512 << 20;
++/// Maximum bytes of completed idle AS buffers cached per-destination inside [`POOL_CAP`].
++const IDLE_AS_CAP: u64 = 128 << 20;
+ /// The scratch one call may ask for (beyond the structures, not part of the pool).
+ const SCRATCH_CAP: u64 = 256 << 20;
++/// Maximum bytes of idle AS scratch buffers kept ready in [`SCRATCH_FREE`].
++const SCRATCH_POOL_CAP: u64 = 256 << 20;
++/// Hard cap on total live + idle AS scratch bytes across all lists.
++const SCRATCH_TOTAL_CAP: u64 = 512 << 20;
+ /// The longest single input range read from title memory (a wild count is not walked).
+ const MAX_INPUT: u64 = 256 << 20;
+ /// The most geometries or instances one build decodes (the same cap the hook uses).
+@@ -323,48 +329,150 @@ pub fn pool_bytes() -> u64 {
+     pool().lock().unwrap_or_else(|e| e.into_inner()).bytes
+ }
+ 
+-/// The replaced structures held for the process's life.
++/// The replaced structures waiting for their GPU fence to land before reuse/free.
+ fn retired_bytes() -> u64 {
+     pool().lock().unwrap_or_else(|e| e.into_inner()).retired_bytes
+ }
+ 
++/// Completed AS buffers kept idle per destination for zero-alloc ring reuse.
++fn idle_bytes() -> u64 {
++    pool().lock().unwrap_or_else(|e| e.into_inner()).idle_bytes
++}
++
+ /// How many structures a later build replaced, since the start.
+ fn replacements() -> u64 {
+     pool().lock().unwrap_or_else(|e| e.into_inner()).replacements
+ }
+ 
+-/// The scratch buffers kept, one per host list, for the gate's line.
++/// Total bytes of AS build scratch currently alive (held by lists or idle in [`SCRATCH_FREE`]).
++static SCRATCH_ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// The scratch buffers alive across in-flight lists and the bounded free pool.
+ pub fn scratch_bytes() -> u64 {
+-    KEPT.lock().unwrap_or_else(|e| e.into_inner()).values().map(|k| k.len).sum()
++    SCRATCH_ALIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+-/// A scratch buffer kept for one host list. A list's calls reuse it across frames: a
+-/// buffer per call filled the card during a load burst (161 calls in one list, and the
+-/// build scratch of each), and a build must not share scratch with another list's.
+-struct Kept {
+-    resource: ID3D12Resource,
++/// One device-local UAV scratch buffer for host AS builds, owned by a `HostList`
++/// during its flight and returned to [`SCRATCH_FREE`] on landing, reset, or drop.
++pub(crate) struct AsScratch {
++    _resource: ID3D12Resource,
+     gpu: u64,
+     len: u64,
+ }
+ 
+-static KEPT: Mutex<BTreeMap<usize, Kept>> = Mutex::new(BTreeMap::new());
++// SAFETY: D3D12 resources are free-threaded; ownership transfers cleanly across threads.
++unsafe impl Send for AsScratch {}
++
++impl AsScratch {
++    pub(crate) fn gpu(&self) -> u64 {
++        self.gpu
++    }
++
++    pub(crate) fn len(&self) -> u64 {
++        self.len
++    }
++}
+ 
+-/// `size` bytes of scratch for `list`, from the buffer kept for it (grown when the
+-/// call needs more).
+-fn list_scratch(host: &Host, list: &HostList, size: u64) -> Option<(u64, ID3D12Resource)> {
++impl Drop for AsScratch {
++    fn drop(&mut self) {
++        SCRATCH_ALIVE_BYTES.fetch_sub(self.len, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++struct ScratchPool {
++    free: Vec<AsScratch>,
++    free_bytes: u64,
++}
++
++static SCRATCH_FREE: Mutex<ScratchPool> = Mutex::new(ScratchPool { free: Vec::new(), free_bytes: 0 });
++
++/// Returns landed or cancelled AS scratch buffers from a `HostList` to the bounded free pool.
++pub(crate) fn return_scratch(buffers: Vec<AsScratch>) {
++    let mut pool = SCRATCH_FREE.lock().unwrap_or_else(|e| e.into_inner());
++    for buf in buffers {
++        if pool.free_bytes + buf.len <= SCRATCH_POOL_CAP {
++            pool.free_bytes += buf.len;
++            pool.free.push(buf);
++        }
++    }
++}
++
++/// Acquires at least `size` bytes of AS scratch for `list`: reuses a buffer already
++/// held by `list` (calls within one list are ordered by our UAV barriers), else pops a
++/// best-fit idle buffer from [`SCRATCH_FREE`], else allocates up to [`SCRATCH_TOTAL_CAP`].
++fn list_scratch(host: &Host, list: &HostList, size: u64) -> Option<u64> {
+     let size = size.max(256).next_multiple_of(256);
+-    let key = list as *const HostList as usize;
+-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(k) = kept.get(&key)
+-        && k.len >= size
++    if let Some(gpu) = list.find_as_scratch(size) {
++        return Some(gpu);
++    }
+     {
+-        return Some((k.gpu, k.resource.clone()));
++        let mut pool = SCRATCH_FREE.lock().unwrap_or_else(|e| e.into_inner());
++        let max_fit = size.saturating_mul(4).max(1 << 20);
++        if let Some((idx, _)) = pool
++            .free
++            .iter()
++            .enumerate()
++            .filter(|(_, b)| b.len >= size && b.len <= max_fit)
++            .min_by_key(|(_, b)| b.len)
++        {
++            let buf = pool.free.swap_remove(idx);
++            pool.free_bytes = pool.free_bytes.saturating_sub(buf.len);
++            let gpu = buf.gpu;
++            list.hold_as_scratch(buf);
++            return Some(gpu);
++        }
++        let mut alive = SCRATCH_ALIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
++        while alive + size > SCRATCH_TOTAL_CAP && !pool.free.is_empty() {
++            let drop_idx = pool
++                .free
++                .iter()
++                .enumerate()
++                .max_by_key(|(_, b)| b.len)
++                .map(|(i, _)| i)
++                .unwrap();
++            let dropped = pool.free.swap_remove(drop_idx);
++            pool.free_bytes = pool.free_bytes.saturating_sub(dropped.len);
++            drop(dropped);
++            alive = SCRATCH_ALIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
++        }
++        if alive + size > SCRATCH_TOTAL_CAP {
++            return None;
++        }
+     }
+     let resource = host.uav_buffer(size)?;
+     // SAFETY: a live buffer.
+     let gpu = unsafe { resource.GetGPUVirtualAddress() };
+-    kept.insert(key, Kept { resource: resource.clone(), gpu, len: size });
+-    Some((gpu, resource))
++    SCRATCH_ALIVE_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
++    list.hold_as_scratch(AsScratch { _resource: resource, gpu, len: size });
++    Some(gpu)
++}
++
++/// Fence tracking for a host AS buffer: idle iff no unsubmitted list holds a pending
++/// write or retirement on it (`pending == 0`) AND its highest submitted fence has
++/// completed on the GPU (`fence <= completed`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct FlightFence {
++    pending: u32,
++    fence: u64,
++}
++
++impl FlightFence {
++    fn is_idle(self, completed: u64) -> bool {
++        self.pending == 0 && self.fence <= completed
++    }
++
++    fn reserve(&mut self) {
++        self.pending = self.pending.saturating_add(1);
++    }
++
++    fn stamp(&mut self, value: u64) {
++        self.fence = self.fence.max(value);
++        self.pending = self.pending.saturating_sub(1);
++    }
++
++    fn cancel(&mut self) {
++        self.pending = self.pending.saturating_sub(1);
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -375,32 +483,181 @@ struct Built {
+     top: bool,
+     /// Whether this entry put its bytes in the pool (a copy's alias does not).
+     own: bool,
++    flight: FlightFence,
++}
++
++struct Retired {
++    resource: ID3D12Resource,
++    dest: u64,
++    gpu: u64,
++    size: u64,
++    top: bool,
++    flight: FlightFence,
++}
++
++struct IdleBuf {
++    resource: ID3D12Resource,
++    gpu: u64,
++    size: u64,
+ }
+ 
+ struct Pool {
+     map: BTreeMap<u64, Built>,
+     bytes: u64,
+-    /// Structures a later build replaced (a structure that grew): held for the
+-    /// process's life, because a list submitted before the replacement may still be
+-    /// in flight against them and nothing here knows when it lands.
+-    retired: Vec<ID3D12Resource>,
++    /// Replaced structures waiting for their in-flight GPU submissions to land.
++    retiring: Vec<Retired>,
+     retired_bytes: u64,
++    /// Completed structures cached per `(dest, top)` for zero-alloc ring reuse
++    /// when `pool.map[dest]` is still in flight.
++    idle: BTreeMap<(u64, bool), Vec<IdleBuf>>,
++    idle_bytes: u64,
+     replacements: u64,
+ }
+ 
++impl Pool {
++    /// Moves completed retired buffers into the bounded per-destination idle ring
++    /// (or drops them once `IDLE_AS_CAP` is reached).
++    fn sweep_retired(&mut self, completed: u64) {
++        let mut i = 0;
++        while i < self.retiring.len() {
++            if self.retiring[i].flight.is_idle(completed) {
++                let done = self.retiring.swap_remove(i);
++                self.retired_bytes = self.retired_bytes.saturating_sub(done.size);
++                if !no_reuse() && self.idle_bytes + done.size <= IDLE_AS_CAP {
++                    let slot = self.idle.entry((done.dest, done.top)).or_default();
++                    if slot.len() < 3 {
++                        self.idle_bytes += done.size;
++                        slot.push(IdleBuf {
++                            resource: done.resource,
++                            gpu: done.gpu,
++                            size: done.size,
++                        });
++                    }
++                }
++            } else {
++                i += 1;
++            }
++        }
++    }
++
++    /// Evicts cached idle buffers until `bytes + retired_bytes + idle_bytes + need <= POOL_CAP`
++    /// (or no idle buffers remain), so idle cache never causes a spurious `PoolFull`.
++    fn evict_idle_for(&mut self, need: u64) {
++        while self.bytes + self.retired_bytes + self.idle_bytes + need > POOL_CAP && self.idle_bytes > 0 {
++            let Some(key) = self
++                .idle
++                .iter()
++                .filter(|(_, v)| !v.is_empty())
++                .max_by_key(|(_, v)| v.last().map_or(0, |b| b.size))
++                .map(|(&k, _)| k)
++            else {
++                break;
++            };
++            if let Some(v) = self.idle.get_mut(&key) {
++                if let Some(dropped) = v.pop() {
++                    self.idle_bytes = self.idle_bytes.saturating_sub(dropped.size);
++                }
++                if v.is_empty() {
++                    self.idle.remove(&key);
++                }
++            }
++        }
++    }
++}
++
+ fn pool() -> &'static Mutex<Pool> {
+     static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+     POOL.get_or_init(|| {
+         Mutex::new(Pool {
+             map: BTreeMap::new(),
+             bytes: 0,
+-            retired: Vec::new(),
++            retiring: Vec::new(),
+             retired_bytes: 0,
++            idle: BTreeMap::new(),
++            idle_bytes: 0,
+             replacements: 0,
+         })
+     })
+ }
+ 
++/// Stamps every live or retiring host AS buffer whose build or retirement was recorded
++/// on a list just submitted at fence `value`.
++pub(crate) fn stamp(gpus: &[u64], value: u64) {
++    if gpus.is_empty() {
++        return;
++    }
++    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++    for &gpu in gpus {
++        let mut found = false;
++        for b in pool.map.values_mut() {
++            if b.own && b.gpu == gpu {
++                b.flight.stamp(value);
++                found = true;
++                break;
++            }
++        }
++        if !found {
++            for r in &mut pool.retiring {
++                if r.gpu == gpu {
++                    r.flight.stamp(value);
++                    break;
++                }
++            }
++        }
++    }
++}
++
++/// Cancels pending reservations for a list that was reset or dropped without submitting
++/// (or for a Phase-2 reuse reservation whose build was aborted before Phase 5).
++pub(crate) fn cancel_written(gpus: &[u64]) {
++    if gpus.is_empty() {
++        return;
++    }
++    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++    for &gpu in gpus {
++        let mut found = false;
++        for b in pool.map.values_mut() {
++            if b.own && b.gpu == gpu {
++                b.flight.cancel();
++                found = true;
++                break;
++            }
++        }
++        if !found {
++            for r in &mut pool.retiring {
++                if r.gpu == gpu {
++                    r.flight.cancel();
++                    break;
++                }
++            }
++        }
++    }
++}
++
++/// Rolls back any Phase-2 reuse reservations that are not committed in Phase 5.
++#[derive(Default)]
++struct ReuseGuard(Vec<u64>);
++
++impl ReuseGuard {
++    fn push(&mut self, gpu: u64) {
++        self.0.push(gpu);
++    }
++
++    fn commit(&mut self, gpu: u64) {
++        if let Some(pos) = self.0.iter().position(|&g| g == gpu) {
++            self.0.swap_remove(pos);
++        }
++    }
++}
++
++impl Drop for ReuseGuard {
++    fn drop(&mut self) {
++        if !self.0.is_empty() {
++            cancel_written(&self.0);
++        }
++    }
++}
++
+ struct Ready {
+     device: ID3D12Device5,
+ }
+@@ -531,7 +788,7 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+         resource: Option<ID3D12Resource>,
+         gpu: u64,
+         size: u64,
+-        own: bool,
++        reused: bool,
+         scratch_at: u64,
+     }
+ 
+@@ -557,7 +814,7 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+                         resource: None,
+                         gpu: 0,
+                         size: 0,
+-                        own: true,
++                        reused: false,
+                         scratch_at: 0,
+                     }),
+                     Err(r) => out.refuse(r),
+@@ -592,7 +849,7 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+                     resource: None,
+                     gpu: 0,
+                     size: 0,
+-                    own: true,
++                    reused: false,
+                     scratch_at: 0,
+                 });
+             }
+@@ -632,6 +889,13 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+         }
+     }
+     // Phase 2: the host's sizes, and the structure each build goes into.
++    // Reuse an existing destination buffer ONLY when its last submission fence has
++    // completed on the GPU and no unsubmitted list holds a write/retire on it;
++    // otherwise take a completed buffer from this destination's idle ring or allocate
++    // a fresh buffer so no in-flight destination VA is ever overwritten (Xid 13/109).
++    let completed = host.fence_completed();
++    let mut seen_dests: HashSet<u64> = HashSet::new();
++    let mut reuse_guard = ReuseGuard::default();
+     let mut scratch_total = 0u64;
+     for plan in &mut plans {
+         // Sized as a full build: D3D12's prebuild of an update names no result
+@@ -662,45 +926,84 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+         plan.flags &= !0x20;
+         plan.updating = false;
+         plan.asked_update = asked_update;
+-        let existing = {
+-            let pool = pool().lock().unwrap_or_else(|e| e.into_inner());
+-            pool.map.get(&plan.dest).map(|b| (b.resource.clone(), b.gpu, b.size, b.top))
+-        };
+         let need = info.ScratchDataSizeInBytes * room();
+-        // The resource: an update's, the one already at the address when it is large
+-        // enough, else a new one — and the pool's cap decides. With
+-        // PLUTO_RT_HOST_AS_NO_REUSE=1 the existing structure is never reused, so
+-        // every build writes a fresh buffer and no destination is rebuilt across
+-        // submissions into the same VA.
+-        if !no_reuse()
+-            && let Some((resource, gpu, size, _)) =
+-                existing.filter(|(_, _, size, top)| *top == plan.top && *size >= full)
+-        {
+-            plan.resource = Some(resource);
+-            plan.gpu = gpu;
+-            plan.size = size;
+-            plan.own = false;
+-        } else {
+-            let size = (full * room()).max(256).next_multiple_of(256);
+-            let bytes = pool().lock().unwrap_or_else(|e| e.into_inner()).bytes;
+-            if bytes + size > POOL_CAP {
++        let dup_in_call = !seen_dests.insert(plan.dest);
++        enum Pick {
++            Reuse(ID3D12Resource, u64, u64),
++            Idle(ID3D12Resource, u64, u64),
++            Allocate(u64),
++            Full,
++        }
++        let pick = {
++            let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++            pool.sweep_retired(completed);
++            if !no_reuse()
++                && !dup_in_call
++                && let Some(b) = pool.map.get_mut(&plan.dest)
++                && b.own
++                && b.top == plan.top
++                && b.size >= full
++                && b.flight.is_idle(completed)
++            {
++                b.flight.reserve();
++                Pick::Reuse(b.resource.clone(), b.gpu, b.size)
++            } else if !no_reuse()
++                && let Some(slot) = pool.idle.get_mut(&(plan.dest, plan.top))
++                && let Some((idx, _)) = slot
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, b)| b.size >= full)
++                    .min_by_key(|(_, b)| b.size)
++            {
++                let buf = slot.swap_remove(idx);
++                let empty = slot.is_empty();
++                pool.idle_bytes = pool.idle_bytes.saturating_sub(buf.size);
++                if empty {
++                    pool.idle.remove(&(plan.dest, plan.top));
++                }
++                Pick::Idle(buf.resource, buf.gpu, buf.size)
++            } else {
++                let size = (full * room()).max(256).next_multiple_of(256);
++                pool.evict_idle_for(size);
++                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > POOL_CAP {
++                    Pick::Full
++                } else {
++                    Pick::Allocate(size)
++                }
++            }
++        };
++        match pick {
++            Pick::Reuse(resource, gpu, size) => {
++                reuse_guard.push(gpu);
++                plan.resource = Some(resource);
++                plan.gpu = gpu;
++                plan.size = size;
++                plan.reused = true;
++            }
++            Pick::Idle(resource, gpu, size) => {
++                plan.resource = Some(resource);
++                plan.gpu = gpu;
++                plan.size = size;
++                plan.reused = false;
++            }
++            Pick::Full => {
+                 out.refuse(Refusal::PoolFull);
+                 plan.prepared = Prepared::Empty;
+                 continue;
+             }
+-            match structure(host, size) {
++            Pick::Allocate(size) => match structure(host, size) {
+                 Some((resource, gpu)) => {
+                     plan.resource = Some(resource);
+                     plan.gpu = gpu;
+                     plan.size = size;
+-                    plan.own = true;
++                    plan.reused = false;
+                 }
+                 None => {
+                     out.refuse(Refusal::NoMemory);
+                     plan.prepared = Prepared::Empty;
+                     continue;
+                 }
+-            }
++            },
+         }
+         plan.scratch_at = scratch_total;
+         scratch_total += need.max(1).next_multiple_of(256);
+@@ -718,19 +1021,17 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+         }
+         return out;
+     }
+-    // The scratch kept for this list, reused across its calls and frames (grown when
+-    // a call needs more). Nothing here waits: the buffer is only rewritten by builds
+-    // the same list records, in order.
+-    let (scratch_gpu, scratch) = match list_scratch(host, hl, scratch_total) {
+-        Some(scratch) => scratch,
++    // Bounded AS scratch attached to `hl` for this flight and returned to
++    // `SCRATCH_FREE` when the flight lands (or on reset/drop).
++    let scratch_gpu = match list_scratch(host, hl, scratch_total) {
++        Some(gpu) => gpu,
+         None => {
+             for _ in &plans {
+-                out.refuse(Refusal::NoMemory);
++                out.refuse(Refusal::ScratchFull);
+             }
+             return out;
+         }
+     };
+-    hl.keep(&scratch);
+ 
+     // Phase 3: top levels' instances with our bottom levels' addresses, and their
+     // buffers. (The bottom levels' inputs are in the list's upload memory already.)
+@@ -825,30 +1126,48 @@ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
+             if plan.asked_update {
+                 out.updates += 1;
+             }
+-            let old = pool.map.get(&plan.dest).map(|b| (b.gpu, b.size, b.own));
+-            if plan.own && !old.is_some_and(|(gpu, _, _)| gpu == plan.gpu) {
+-                pool.bytes += plan.size;
+-            }
+-            if !plan.updating
+-                && let Some((gpu, size, own)) = old
+-                && own
+-                && gpu != plan.gpu
+-            {
+-                pool.bytes = pool.bytes.saturating_sub(size);
+-            }
+             if let Some(resource) = &plan.resource {
+-                if !plan.updating {
+-                    let replaced = pool.map.get(&plan.dest).filter(|old| old.gpu != plan.gpu).map(|old| (old.size, old.resource.clone()));
+-                    if let Some((size, resource)) = replaced {
++                if plan.reused {
++                    // Phase 2 already reserved `pending += 1`; transfer ownership to `hl`.
++                    reuse_guard.commit(plan.gpu);
++                    hl.note_as_write(plan.gpu);
++                } else {
++                    if let Some(old) = pool.map.remove(&plan.dest)
++                        && old.own
++                        && old.gpu != plan.gpu
++                    {
++                        pool.bytes = pool.bytes.saturating_sub(old.size);
+                         pool.replacements += 1;
+-                        pool.retired_bytes += size;
+-                        pool.retired.push(resource);
++                        pool.retired_bytes += old.size;
++                        let mut flight = old.flight;
++                        flight.reserve();
++                        hl.keep(&old.resource);
++                        hl.note_as_write(old.gpu);
++                        pool.retiring.push(Retired {
++                            resource: old.resource,
++                            dest: plan.dest,
++                            gpu: old.gpu,
++                            size: old.size,
++                            top: old.top,
++                            flight,
++                        });
+                     }
++                    pool.bytes += plan.size;
++                    let mut flight = FlightFence::default();
++                    flight.reserve();
++                    hl.note_as_write(plan.gpu);
++                    pool.map.insert(
++                        plan.dest,
++                        Built {
++                            resource: resource.clone(),
++                            gpu: plan.gpu,
++                            size: plan.size,
++                            top: plan.top,
++                            own: true,
++                            flight,
++                        },
++                    );
+                 }
+-                pool.map.insert(
+-                    plan.dest,
+-                    Built { resource: resource.clone(), gpu: plan.gpu, size: plan.size, top: plan.top, own: plan.own },
+-                );
+             }
+         }
+     }
+@@ -935,11 +1254,14 @@ fn window(out: Outcome) {
+         .join(", ");
+     static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let total = TOTAL.fetch_add(logged.bottom + logged.top, std::sync::atomic::Ordering::Relaxed);
++    if let Some(h) = host() {
++        pool().lock().unwrap_or_else(|e| e.into_inner()).sweep_retired(h.fence_completed());
++    }
+     let replacements = replacements();
+     tracing::info!(
+         "host structures built: per second {:.1} bottom-level, {:.1} top-level ({:.1} updates, \
+          {:.1} copies), {} built in all ({} replaced); {} refused ({}); live pool {} MB \
+-         ({} MB retired), scratch {} MB; \
++         ({} MB retired, {} MB idle), scratch {} MB; \
+          build time {:.1} ms/s ({:.2} ms a call)",
+         per(logged.bottom),
+         per(logged.top),
+@@ -951,6 +1273,7 @@ fn window(out: Outcome) {
+         if named.is_empty() { "none".to_owned() } else { named },
+         pool_bytes() >> 20,
+         retired_bytes() >> 20,
++        idle_bytes() >> 20,
+         scratch_bytes() >> 20,
+         logged.micros as f64 / 1000.0 / secs,
+         logged.micros as f64 / 1000.0 / (logged.bottom + logged.top + logged.copies + refused).max(1) as f64,
+@@ -969,9 +1292,31 @@ fn commit_copies(copies: &mut Vec<(u64, u64)>, out: &mut Outcome) {
+             out.refuse(Refusal::NoStructure);
+             continue;
+         };
++        if let Some(old) = pool.map.remove(&dest)
++            && old.own
++        {
++            pool.bytes = pool.bytes.saturating_sub(old.size);
++            pool.replacements += 1;
++            pool.retired_bytes += old.size;
++            pool.retiring.push(Retired {
++                resource: old.resource,
++                dest,
++                gpu: old.gpu,
++                size: old.size,
++                top: old.top,
++                flight: old.flight,
++            });
++        }
+         pool.map.insert(
+             dest,
+-            Built { resource: found.resource, gpu: found.gpu, size: found.size, top: found.top, own: false },
++            Built {
++                resource: found.resource,
++                gpu: found.gpu,
++                size: found.size,
++                top: found.top,
++                own: false,
++                flight: FlightFence::default(),
++            },
+         );
+         out.copies += 1;
+     }
+@@ -1468,4 +1813,51 @@ mod tests {
+         assert_eq!(out.refused_total(), 2);
+         assert_eq!(out.refused_named(), vec![("pool full", 1), ("unreadable", 1)]);
+     }
++
++    #[test]
++    fn flight_fence_blocks_reuse_until_stamped_and_completed() {
++        let mut f = FlightFence::default();
++        assert!(f.is_idle(0), "default fence is idle");
++        // Recorded on an unsubmitted list: never reusable even if GPU completed is high.
++        f.reserve();
++        assert!(!f.is_idle(0));
++        assert!(!f.is_idle(u64::MAX));
++        // Submitted at fence 42: still in flight while completed < 42.
++        f.stamp(42);
++        assert!(!f.is_idle(41));
++        assert!(f.is_idle(42));
++        assert!(f.is_idle(100));
++    }
++
++    #[test]
++    fn flight_fence_cancellation_unblocks_unsubmitted_buffer() {
++        let mut f = FlightFence::default();
++        f.reserve();
++        assert!(!f.is_idle(10));
++        f.cancel();
++        assert!(f.is_idle(0), "cancelled unsubmitted write returns to idle");
++        // Re-reserving a previously stamped buffer and cancelling preserves its fence.
++        f.reserve();
++        f.stamp(50);
++        f.reserve();
++        assert!(!f.is_idle(50));
++        f.cancel();
++        assert!(!f.is_idle(49));
++        assert!(f.is_idle(50));
++    }
++
++    #[test]
++    fn flight_fence_retirement_waits_for_both_writer_and_replacer_in_either_order() {
++        // Writer list recorded first (pending=1), then replacer retires it (pending=2).
++        let mut f = FlightFence::default();
++        f.reserve();
++        f.reserve();
++        // Replacer submits first at fence 10, writer submits later at fence 25.
++        f.stamp(10);
++        assert!(!f.is_idle(10), "writer still pending");
++        assert!(!f.is_idle(100), "writer still pending");
++        f.stamp(25);
++        assert!(!f.is_idle(24), "must wait for max fence (25)");
++        assert!(f.is_idle(25));
++    }
+ }

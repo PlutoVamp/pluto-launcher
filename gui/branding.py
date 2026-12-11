@@ -9,8 +9,8 @@ project banner ``github-banner.jpg``:
   * Orbital violet ``#7C4DFF``; sunset orange ``#FFB05C`` (the backdrop sun only)
   * Signal red ``#FF3B6B`` (blocked / error)
 
-Everything here is display-only: it reads ``pluto-launcher.png`` and
-``github-banner.jpg`` and nothing else, and it never launches, builds, or
+Everything here is display-only: it reads the launcher art, the Series S art
+and ``github-banner.jpg``, and nothing else, and it never launches, builds, or
 measures anything.
 """
 from __future__ import annotations
@@ -30,6 +30,8 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gtk, Pango  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DESIGN = REPO_ROOT / "pluto-launcher.png"
+# The Series S profile has its own art; Series X keeps the launcher's.
+SERIES_S_ART = REPO_ROOT / "pluto-series-s.png"
 BANNER = REPO_ROOT / "github-banner.jpg"
 MARK_NAME = "pluto-launcher"
 
@@ -334,8 +336,9 @@ button.pluto-tile {{
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
 }}
 button.pluto-tile:hover {{
-    background-color: rgba(26, 15, 50, 0.92);
-    border-color: rgba(255, 63, 191, 0.65);
+    background-color: rgba(26, 15, 50, 0.90);
+    border-color: rgba(255, 63, 191, 0.42);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
 }}
 .pluto-tile-kicker {{
     font-size: 10px;
@@ -449,6 +452,55 @@ progressbar.pluto-progress progress {{
     color: {CHROME};
 }}
 .pluto-exit-title.is-error {{ color: {RED}; }}
+popover.pluto-menu > contents {{
+    background-color: rgba(15, 10, 30, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 10px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.50);
+}}
+popover.pluto-menu > arrow {{
+    background-color: rgba(15, 10, 30, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: none;
+}}
+.pluto-menu-title {{
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
+    color: rgba(233, 228, 255, 0.50);
+    margin: 4px 10px 6px 10px;
+}}
+button.pluto-menu-item {{
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 10px 12px;
+    min-height: 0;
+    transition: background-color 120ms ease;
+}}
+button.pluto-menu-item:hover {{
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: {HAIRLINE_STRONG};
+}}
+button.pluto-menu-item:active {{
+    background-color: rgba(255, 255, 255, 0.13);
+}}
+button.pluto-menu-item.pluto-menu-current {{
+    background-color: rgba(255, 63, 191, 0.09);
+    border-color: rgba(255, 63, 191, 0.30);
+}}
+button.pluto-menu-item.pluto-menu-current .pluto-menu-label {{ color: {PINK}; }}
+.pluto-menu-label {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {CHROME};
+}}
+.pluto-menu-sub {{
+    font-size: 11px;
+    color: rgba(233, 228, 255, 0.48);
+}}
 button.pluto-btn-quiet {{
     background-image: none;
     background-color: rgba(255, 255, 255, 0.05);
@@ -582,6 +634,86 @@ def custom_backdrop_path(env: dict[str, str] | None = None) -> Path | None:
     return None
 
 
+# Which console's art is drawn, and the areas that draw it (so switching
+# console can repaint them without rebuilding the window). The stamp is the
+# resolved file's path, mtime and size: it lets refresh() notice a player
+# backdrop that appeared, changed or vanished while the window was open.
+_ART: dict[str, object] = {
+    "console": "series-x", "pixbuf": None, "custom": False,
+    "src": None, "stamp": None,
+}
+# Strong references on purpose: a PyGObject wrapper is not kept alive by the C
+# widget, so a WeakSet empties itself and set_console_art() then queues no
+# repaint (the picture only changed when the window was resized). Dead wrappers
+# are pruned when the stage is rebuilt.
+_AREAS: list[Gtk.DrawingArea] = []
+
+
+def art_for_console(console: str) -> Path | None:
+    """The hero art of a console profile.
+
+    Series S has its own picture. Every other console keeps the player's own
+    backdrop (launcher-backdrop.png) and only falls back to the launcher art.
+    """
+    if console == "series-s" and SERIES_S_ART.is_file():
+        return SERIES_S_ART
+    custom = custom_backdrop_path()
+    if custom is not None:
+        return custom
+    return DESIGN if DESIGN.is_file() else None
+
+
+def _art_stamp(src) -> tuple[str, int, int] | None:
+    """The identity of a picture file, or None when it cannot be read."""
+    if src is None:
+        return None
+    try:
+        st = Path(src).stat()
+    except OSError:
+        return None
+    return (str(src), st.st_mtime_ns, st.st_size)
+
+
+def _load_console_art(console: str) -> bool:
+    """Resolve and load the art for `console`; True when the picture changed.
+
+    A picture that cannot be read is never allowed to blank the stage: the
+    current pixbuf is kept. The custom flag is updated with the pixbuf, so the
+    player's own backdrop keeps its larger geometry and glow after a switch.
+    """
+    src = art_for_console(console) or (BANNER if BANNER.is_file() else None)
+    stamp = _art_stamp(src)
+    if (_ART["console"] == console and _ART["src"] == (str(src) if src else None)
+            and _ART["stamp"] == stamp and _ART["pixbuf"] is not None):
+        return False
+    _ART["console"] = console
+    _ART["src"] = str(src) if src else None
+    _ART["stamp"] = stamp
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(src)) if src is not None else None
+    except Exception:
+        return False  # keep the picture already on screen
+    _ART["pixbuf"] = pixbuf
+    _ART["custom"] = src is not None and src == custom_backdrop_path()
+    return True
+
+
+def set_console_art(console: str) -> None:
+    """Switch the backdrop to the art of `console` (Series S or Series X).
+
+    Cheap when the picture is already right (same file, same mtime); a changed
+    or removed player backdrop is picked up on the next refresh.
+    """
+    if not _load_console_art(console):
+        return
+    _AREAS[:] = [area for area in _AREAS if area.get_root() is not None]
+    for area in _AREAS:
+        try:
+            area.queue_draw()
+        except Exception:
+            pass
+
+
 def orbital_backdrop() -> Gtk.DrawingArea:
     """Atmospheric full-bleed backdrop: neon violet-plum gradient + right-side hero art."""
     area = Gtk.DrawingArea()
@@ -589,18 +721,13 @@ def orbital_backdrop() -> Gtk.DrawingArea:
     area.set_hexpand(True)
     area.set_vexpand(True)
 
-    art_pixbuf = None
-    is_custom = False
-    try:
-        custom = custom_backdrop_path()
-        src = custom if custom is not None else (DESIGN if DESIGN.is_file() else (BANNER if BANNER.is_file() else None))
-        if src is not None:
-            art_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(src))
-            is_custom = custom is not None
-    except Exception:
-        art_pixbuf = None
+    _load_console_art(str(_ART["console"]))
+    _AREAS[:] = [other for other in _AREAS if other.get_root() is not None]
+    _AREAS.append(area)
 
     def _draw(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
+        art_pixbuf = _ART["pixbuf"]
+        is_custom = _ART["custom"]
         if width <= 0 or height <= 0:
             return
         try:
@@ -751,20 +878,10 @@ class Sidebar:
         tools_hdr.add_css_class("pluto-side-heading")
         self.widget.append(tools_hdr)
 
-        self._settings_btn, _ = self._make_item(
-            "⚙", "Graphics & Sync", "Upscaling, DXR, HDR & VRR",
-            lambda _b: self._select_tool("settings"),
-        )
-        self._backup_btn, _ = self._make_item(
-            "⛨", "Backup Saves", "Snapshot live save folder",
-            lambda _b: self._select_tool("backup"),
-        )
         self._logs_btn, _ = self._make_item(
             "≡", "Logs & Info", "Inspect session logs",
             lambda _b: self._select_tool("logs"),
         )
-        self.widget.append(self._settings_btn)
-        self.widget.append(self._backup_btn)
         self.widget.append(self._logs_btn)
 
         # Spacer
@@ -843,7 +960,6 @@ class Sidebar:
     def set_busy(self, busy: bool) -> None:
         self._s_btn.set_sensitive(not busy)
         self._x_btn.set_sensitive(not busy)
-        self._backup_btn.set_sensitive(not busy)
 
     def set_hardware(self, gpu: str, display: str) -> None:
         self._hw_gpu.set_label(gpu or "Graphics adapter")

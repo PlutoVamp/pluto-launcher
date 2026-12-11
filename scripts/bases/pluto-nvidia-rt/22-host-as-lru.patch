@@ -1,0 +1,286 @@
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -176,6 +176,19 @@
+     *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS").is_some_and(|v| v == "3"))
+ }
+ 
++/// `PLUTO_RT_HOST_AS_LRU=1`: default-OFF LRU eviction for stale bottom-level AS entries
++/// when the 512 MB host AS pool fills during long city exploration (prevents `pool full`
++/// refusals while never evicting any BLAS referenced in the last [`LRU_TLAS_GRACE`] TLAS
++/// builds or still in flight on the GPU).
++fn lru_evict() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("PLUTO_RT_HOST_AS_LRU").is_some_and(|v| v == "1"))
++}
++
++/// Minimum number of newer TLAS builds that must have elapsed since a BLAS was last
++/// referenced before LRU eviction may reclaim it (~0.5–1.5 s of frames).
++const LRU_TLAS_GRACE: u64 = 64;
++
+ /// One triangle geometry, as the title's 56-byte description decoded it (the hook in
+ /// `pluto_hle::modules::host_as`). Addresses are title addresses; the bytes there are
+ /// read here.
+@@ -474,6 +487,11 @@
+     pool().lock().unwrap_or_else(|e| e.into_inner()).replacements
+ }
+ 
++/// How many stale bottom-level structures LRU eviction reclaimed, since the start.
++fn evicted_count() -> u64 {
++    pool().lock().unwrap_or_else(|e| e.into_inner()).evicted
++}
++
+ /// Total bytes of AS build scratch currently alive (held by lists or idle in [`SCRATCH_FREE`]).
+ static SCRATCH_ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+@@ -614,6 +632,10 @@
+     /// Whether this entry put its bytes in the pool (a copy's alias does not).
+     own: bool,
+     flight: FlightFence,
++    /// Monotonic pool access sequence (bumped on build, reuse, copy, or TLAS lookup).
++    last_used: u64,
++    /// `Pool::tlas_seq` when this BLAS was last referenced by a TLAS build (0 if never).
++    last_tlas_seq: u64,
+ }
+ 
+ struct Retired {
+@@ -642,9 +664,71 @@
+     idle: BTreeMap<(u64, bool), Vec<IdleBuf>>,
+     idle_bytes: u64,
+     replacements: u64,
++    use_seq: u64,
++    tlas_seq: u64,
++    evicted: u64,
++}
++
++/// Pure eligibility predicate for LRU eviction of a live bottom-level AS entry.
++fn lru_eligible(
++    own: bool,
++    top: bool,
++    flight: FlightFence,
++    completed: u64,
++    last_tlas_seq: u64,
++    cur_tlas_seq: u64,
++    protected: bool,
++) -> bool {
++    own
++        && !top
++        && !protected
++        && flight.is_idle(completed)
++        && last_tlas_seq.saturating_add(LRU_TLAS_GRACE) < cur_tlas_seq
+ }
+ 
+ impl Pool {
++    fn next_seq(&mut self) -> u64 {
++        self.use_seq = self.use_seq.saturating_add(1);
++        self.use_seq
++    }
++
++    /// Evicts oldest unused, GPU-idle bottom-level structures until `need` fits under
++    /// `POOL_CAP` (gated by `PLUTO_RT_HOST_AS_LRU=1`). Also removes any copy-alias entries
++    /// pointing to an evicted buffer's GPU VA.
++    fn evict_live_lru_for(&mut self, need: u64, completed: u64, protected: &HashSet<u64>) {
++        if !lru_evict() {
++            return;
++        }
++        let cur_tlas = self.tlas_seq;
++        while self.bytes + self.retired_bytes + self.idle_bytes + need > POOL_CAP {
++            let Some(victim_dest) = self
++                .map
++                .iter()
++                .filter(|(dest, b)| {
++                    lru_eligible(
++                        b.own,
++                        b.top,
++                        b.flight,
++                        completed,
++                        b.last_tlas_seq,
++                        cur_tlas,
++                        protected.contains(dest),
++                    )
++                })
++                .min_by_key(|(_, b)| (b.last_tlas_seq, b.last_used))
++                .map(|(dest, _)| *dest)
++            else {
++                break;
++            };
++            if let Some(victim) = self.map.remove(&victim_dest) {
++                self.bytes = self.bytes.saturating_sub(victim.size);
++                self.evicted = self.evicted.saturating_add(1);
++                let victim_gpu = victim.gpu;
++                // Drop any copy-alias entries that pointed at the evicted resource.
++                self.map.retain(|_, b| b.own || b.gpu != victim_gpu);
++            }
++        }
++    }
+     /// Moves completed retired buffers into the bounded per-destination idle ring
+     /// (or drops them once `IDLE_AS_CAP` is reached).
+     fn sweep_retired(&mut self, completed: u64) {
+@@ -706,6 +790,9 @@
+             idle: BTreeMap::new(),
+             idle_bytes: 0,
+             replacements: 0,
++            use_seq: 0,
++            tlas_seq: 0,
++            evicted: 0,
+         })
+     })
+ }
+@@ -1096,6 +1183,9 @@
+                 let size = (full * room()).max(256).next_multiple_of(256);
+                 pool.evict_idle_for(size);
+                 if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > POOL_CAP {
++                    pool.evict_live_lru_for(size, completed, &seen_dests);
++                }
++                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > POOL_CAP {
+                     Pick::Full
+                 } else {
+                     Pick::Allocate(size)
+@@ -1172,7 +1262,7 @@
+             instance_gpu.push(0u64);
+             continue;
+         };
+-        rewrite_instances(instances, &local);
++        rewrite_instances_on(Some(hl), instances, &local);
+         let len = instances.len() as u64;
+         let Some((gpu, data)) = hl.scratch(len) else {
+             out.refuse(Refusal::NoRoom);
+@@ -1257,10 +1347,14 @@
+                 out.updates += 1;
+             }
+             if let Some(resource) = &plan.resource {
++                let seq = pool.next_seq();
+                 if plan.reused {
+                     // Phase 2 already reserved `pending += 1`; transfer ownership to `hl`.
+                     reuse_guard.commit(plan.gpu);
+                     hl.note_as_write(plan.gpu);
++                    if let Some(b) = pool.map.get_mut(&plan.dest) {
++                        b.last_used = seq;
++                    }
+                 } else {
+                     if let Some(old) = pool.map.remove(&plan.dest)
+                         && old.own
+@@ -1286,6 +1380,7 @@
+                     let mut flight = FlightFence::default();
+                     flight.reserve();
+                     hl.note_as_write(plan.gpu);
++                    let cur_tlas = pool.tlas_seq;
+                     pool.map.insert(
+                         plan.dest,
+                         Built {
+@@ -1295,6 +1390,8 @@
+                             top: plan.top,
+                             own: true,
+                             flight,
++                            last_used: seq,
++                            last_tlas_seq: cur_tlas,
+                         },
+                     );
+                 }
+@@ -1388,11 +1485,12 @@
+         pool().lock().unwrap_or_else(|e| e.into_inner()).sweep_retired(h.fence_completed());
+     }
+     let replacements = replacements();
++    let evicted = evicted_count();
+     let rtas_live = RTAS_BINDS[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+     let rtas_empty = RTAS_BINDS[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+     tracing::info!(
+         "host structures built: per second {:.1} bottom-level, {:.1} top-level ({:.1} updates, \
+-         {:.1} copies), {} built in all ({} replaced); {} refused ({}); live pool {} MB \
++         {:.1} copies), {} built in all ({} replaced, {} evicted); {} refused ({}); live pool {} MB \
+          ({} MB retired, {} MB idle), scratch {} MB; rtas binds {} live ({} empty); \
+          build time {:.1} ms/s ({:.2} ms a call)",
+         per(logged.bottom),
+@@ -1401,6 +1499,7 @@
+         per(logged.copies),
+         total + logged.bottom + logged.top,
+         replacements,
++        evicted,
+         refused,
+         if named.is_empty() { "none".to_owned() } else { named },
+         pool_bytes() >> 20,
+@@ -1441,6 +1540,8 @@
+                 flight: old.flight,
+             });
+         }
++        let seq = pool.next_seq();
++        let cur_tlas = pool.tlas_seq;
+         pool.map.insert(
+             dest,
+             Built {
+@@ -1450,6 +1551,8 @@
+                 top: found.top,
+                 own: false,
+                 flight: FlightFence::default(),
++                last_used: seq,
++                last_tlas_seq: cur_tlas,
+             },
+         );
+         out.copies += 1;
+@@ -1832,18 +1935,34 @@
+ /// The 64-byte instance descriptions with each bottom level's title address replaced by
+ /// ours; an instance whose structure we have not built is a null instance (mask 0, no
+ /// structure), as D3D12 takes an absent one.
++#[cfg(test)]
+ fn rewrite_instances(instances: &mut [u8], local: &BTreeMap<u64, u64>) {
+-    let beyond: BTreeMap<u64, u64> = {
+-        let pool = pool().lock().unwrap_or_else(|e| e.into_inner());
+-        pool.map.iter().filter(|(_, b)| !b.top).map(|(&at, b)| (at, b.gpu)).collect()
+-    };
++    rewrite_instances_on(None, instances, local);
++}
++
++fn rewrite_instances_on(hl: Option<&HostList>, instances: &mut [u8], local: &BTreeMap<u64, u64>) {
++    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
++    pool.tlas_seq = pool.tlas_seq.saturating_add(1);
++    let cur_tlas = pool.tlas_seq;
++    let seq = pool.next_seq();
+     for desc in instances.chunks_exact_mut(64) {
+         // The flags byte (the high byte of the word at 52) holds the title's own
+         // 0xC0 bits beside D3D12's four; Vulkan defines four, so the rest goes.
+         let flags = u32::from_le_bytes(desc[52..56].try_into().unwrap_or([0; 4]));
+         desc[52..56].copy_from_slice(&(flags & 0x0FFF_FFFF).to_le_bytes());
+         let title = u64::from_le_bytes(desc[56..64].try_into().unwrap_or([0; 8]));
+-        let found = local.get(&title).copied().or_else(|| beyond.get(&title).copied());
++        let found = if let Some(&gpu) = local.get(&title) {
++            Some(gpu)
++        } else if let Some(b) = pool.map.get_mut(&title).filter(|b| !b.top) {
++            b.last_used = seq;
++            b.last_tlas_seq = cur_tlas;
++            if let Some(list) = hl {
++                list.keep(&b.resource);
++            }
++            Some(b.gpu)
++        } else {
++            None
++        };
+         match found {
+             Some(gpu) => desc[56..64].copy_from_slice(&gpu.to_le_bytes()),
+             None => {
+@@ -2010,4 +2129,27 @@
+         // Empty row 2 stays zeroed (valid == 0).
+         assert_eq!(&table[32..48], &[0u8; 16]);
+     }
++
++    #[test]
++    fn lru_eviction_guards_active_tlas_and_in_flight_buffers() {
++        let mut idle = FlightFence::default();
++        idle.reserve();
++        idle.stamp(10);
++        let mut busy = FlightFence::default();
++        busy.reserve();
++        busy.stamp(50);
++
++        // Stale BLAS (last referenced 100 TLAS builds ago, idle fence) -> eligible.
++        assert!(lru_eligible(true, false, idle, 20, 10, 110, false));
++        // Recently referenced BLAS (within LRU_TLAS_GRACE) -> protected.
++        assert!(!lru_eligible(true, false, idle, 20, 100, 110, false));
++        // Still in flight on GPU -> protected.
++        assert!(!lru_eligible(true, false, busy, 20, 10, 110, false));
++        // Top-level AS -> never evicted by BLAS LRU.
++        assert!(!lru_eligible(true, true, idle, 20, 10, 110, false));
++        // Copy alias (own == false) -> removed alongside its owner, not directly.
++        assert!(!lru_eligible(false, false, idle, 20, 10, 110, false));
++        // Protected in current call -> never evicted.
++        assert!(!lru_eligible(true, false, idle, 20, 10, 110, true));
++    }
+ }

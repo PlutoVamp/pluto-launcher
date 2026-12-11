@@ -1,0 +1,392 @@
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -2618,6 +2618,7 @@
+         }
+     }
+     back_to_card(&all, memory);
++    evict_idle_targets(&all, memory);
+     SWEPT_US[0].fetch_add(1, Relaxed);
+     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+@@ -2637,6 +2638,192 @@
+     }
+ }
+ 
++/// `PLUTO_TARGET_EVICT=1` (default OFF): reclaims dead-weight render targets
++/// and depth twins (`!fills(&r.desc)`) that [`let_go_idle`] otherwise never
++/// frees, preventing monotonic VRAM growth across roaming and character
++/// switches.
++#[cfg(windows)]
++fn target_evict_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_TARGET_EVICT").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!(
++                idle_ms = target_evict_ms(),
++                "render target and depth twin eviction enabled (PLUTO_TARGET_EVICT=1)"
++            );
++        }
++        on
++    })
++}
++
++/// `PLUTO_TARGET_EVICT_MS=<ms>` (default 30_000, clamped `5_000..=300_000`).
++#[cfg(any(windows, test))]
++fn parse_target_evict_ms(raw: Option<&str>) -> u64 {
++    raw.and_then(|v| v.trim().parse::<u64>().ok())
++        .filter(|&ms| ms > 0)
++        .map_or(30_000, |ms| ms.clamp(5_000, 300_000))
++}
++
++#[cfg(windows)]
++fn target_evict_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| parse_target_evict_ms(std::env::var("PLUTO_TARGET_EVICT_MS").ok().as_deref()))
++}
++
++#[cfg(any(windows, test))]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum TargetEvictWhy {
++    Unmapped,
++    IdleUnderPressure,
++}
++
++/// Pure eligibility predicate for render-target / depth-twin eviction.
++#[cfg(any(windows, test))]
++fn target_evict_reason(
++    filled: bool,
++    used_nonzero: bool,
++    placed_unmapped: bool,
++    idle_short: bool,
++    idle_long: bool,
++    under_pressure: bool,
++) -> Option<TargetEvictWhy> {
++    if filled || !used_nonzero {
++        return None;
++    }
++    if placed_unmapped && idle_short {
++        return Some(TargetEvictWhy::Unmapped);
++    }
++    if under_pressure && idle_long {
++        return Some(TargetEvictWhy::IdleUnderPressure);
++    }
++    None
++}
++
++/// True iff no list, descriptor slot, or flight holds a reference to `twin`.
++#[cfg(windows)]
++fn twin_unreferenced(twin: &Option<std::sync::Arc<Twin>>) -> bool {
++    match twin {
++        None => true,
++        Some(t) => {
++            std::sync::Arc::strong_count(t) == 1
++                && std::sync::Arc::strong_count(&t.colour) == 1
++                && crate::host::references(&t.colour.texture) == 1
++                && t.through.as_ref().is_none_or(|b| crate::host::references(b) == 1)
++                && t.plane.as_ref().is_none_or(|p| {
++                    std::sync::Arc::strong_count(p) == 1 && crate::host::references(&p.texture) == 1
++                })
++        }
++    }
++}
++
++/// Evicts unmapped placed render targets/depth twins (always) and long-idle
++/// unreferenced render targets/depth twins (when VRAM is at or above the room
++/// line). Called by [`let_go_idle`] while holding the textures table lock.
++#[cfg(windows)]
++fn evict_idle_targets(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    if !target_evict_on() {
++        return;
++    }
++    const UNMAPPED_MS: u64 = 1_000;
++    const UNMAPPED_FRAMES: u64 = 4;
++    const IDLE_FRAMES: u64 = 60;
++    let idle_ms = target_evict_ms();
++    let under_pressure = memory.is_some_and(|[budget, used, ..]| {
++        budget > 0 && {
++            let eff = used.saturating_sub(crate::pool::texture_room())
++                + crate::shadow::card_room_kept()
++                + targets_room_kept();
++            eff >= room_line(budget)
++        }
++    });
++    static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [count, bytes, unmapped, idle]
++    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
++    let mut swept_count = 0u64;
++    let mut swept_bytes = 0u64;
++    for &at in all.iter() {
++        // SAFETY: `all` is the locked `TEXTURES` table; resources unregister
++        // before Drop.
++        let r = unsafe { &*(at as *const Resource) };
++        if fills(&r.desc) {
++            continue;
++        }
++        let used = r.host.used.load(Relaxed);
++        if used == 0 {
++            continue;
++        }
++        let placed = r.host.placed.load(Relaxed);
++        let idle_short = crate::host::long_ago(used, UNMAPPED_MS, UNMAPPED_FRAMES);
++        let idle_long = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
++        // Fast skip without touching VirtualQuery or the resource lock.
++        if !idle_short || (!placed && !(under_pressure && idle_long)) {
++            continue;
++        }
++        let placed_unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
++        let Some(why) = target_evict_reason(false, true, placed_unmapped, idle_short, idle_long, under_pressure) else {
++            continue;
++        };
++        let gone = {
++            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++            let still_safe = made.as_ref().is_some_and(|(host, twin)| {
++                let u = r.host.used.load(Relaxed);
++                let ok_time = match why {
++                    TargetEvictWhy::Unmapped => crate::host::long_ago(u, UNMAPPED_MS, UNMAPPED_FRAMES),
++                    TargetEvictWhy::IdleUnderPressure => crate::host::long_ago(u, idle_ms, IDLE_FRAMES),
++                };
++                !host.filled
++                    && u != 0
++                    && ok_time
++                    && std::sync::Arc::strong_count(host) == 1
++                    && crate::host::references(&host.texture) == 1
++                    && twin_unreferenced(twin)
++            });
++            if still_safe {
++                r.host.used.store(0, Relaxed);
++                made.take()
++            } else {
++                None
++            }
++        };
++        if let Some((host, twin)) = gone {
++            let twin_bytes = twin.as_ref().map_or(0, |t| {
++                t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)
++            });
++            let total = host.bytes + twin_bytes;
++            swept_count += 1;
++            swept_bytes += total;
++            STATS[0].fetch_add(1, Relaxed);
++            STATS[1].fetch_add(total, Relaxed);
++            STATS[match why {
++                TargetEvictWhy::Unmapped => 2,
++                TargetEvictWhy::IdleUnderPressure => 3,
++            }]
++            .fetch_add(1, Relaxed);
++            crate::host::retire(host);
++            if let Some(twin) = twin {
++                crate::host::retire(twin);
++            }
++        }
++    }
++    if swept_count > 0 {
++        let now = crate::host::now_ms();
++        let prev = LAST_LOG.load(Relaxed);
++        if prev == 0 || now >= prev + 10_000 {
++            LAST_LOG.store(now, Relaxed);
++            tracing::info!(
++                swept_count,
++                swept_mb = swept_bytes >> 20,
++                total_count = STATS[0].load(Relaxed),
++                total_mb = STATS[1].load(Relaxed) >> 20,
++                unmapped = STATS[2].load(Relaxed),
++                idle = STATS[3].load(Relaxed),
++                "render targets and depth twins evicted (PLUTO_TARGET_EVICT=1)"
++            );
++        }
++    }
++}
++
+ /// Host copies made in the PC's memory while the card had no room
+ /// ([`textures_in_pc`]) stayed there for good: sampled over the bus for the
+ /// rest of the session (open item of v0.2.0-pre.5). Here, once the card is
+@@ -5620,4 +5807,31 @@
+         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
+         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+     }
++
++    #[test]
++    fn target_eviction_policy_guards_live_and_reclaims_unmapped_or_idle() {
++        assert_eq!(parse_target_evict_ms(None), 30_000);
++        assert_eq!(parse_target_evict_ms(Some("0")), 30_000);
++        assert_eq!(parse_target_evict_ms(Some("1000")), 5_000);
++        assert_eq!(parse_target_evict_ms(Some("20000")), 20_000);
++        assert_eq!(parse_target_evict_ms(Some("999999")), 300_000);
++
++        // Filled textures and never-used entries are skipped by target eviction.
++        assert_eq!(target_evict_reason(true, true, true, true, true, true), None);
++        assert_eq!(target_evict_reason(false, false, true, true, true, true), None);
++        // Unmapped placed render target is always reclaimed once short-idle,
++        // even without VRAM pressure.
++        assert_eq!(
++            target_evict_reason(false, true, true, true, false, false),
++            Some(TargetEvictWhy::Unmapped)
++        );
++        // Unmapped but just used (< 1 s / 4 frames): protected.
++        assert_eq!(target_evict_reason(false, true, true, false, false, true), None);
++        // Mapped long-idle render target: kept when under budget, evicted under pressure.
++        assert_eq!(target_evict_reason(false, true, false, true, true, false), None);
++        assert_eq!(
++            target_evict_reason(false, true, false, true, true, true),
++            Some(TargetEvictWhy::IdleUnderPressure)
++        );
++    }
+ }
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -47,16 +47,60 @@
+ 
+ use crate::host::{Host, HostList, host};
+ 
+-/// The live host-structure pool the S1b gate holds at or under 512 MB.
++/// The default live host-structure pool cap (512 MB).
+ pub const POOL_CAP: u64 = 512 << 20;
+-/// Maximum bytes of completed idle AS buffers cached per-destination inside [`POOL_CAP`].
++/// Maximum bytes of completed idle AS buffers cached per-destination inside [`pool_cap`].
+ const IDLE_AS_CAP: u64 = 128 << 20;
+ /// The scratch one call may ask for (beyond the structures, not part of the pool).
+ const SCRATCH_CAP: u64 = 256 << 20;
+-/// Maximum bytes of idle AS scratch buffers kept ready in [`SCRATCH_FREE`].
++/// Default maximum bytes of idle AS scratch buffers kept ready in [`SCRATCH_FREE`].
+ const SCRATCH_POOL_CAP: u64 = 256 << 20;
+-/// Hard cap on total live + idle AS scratch bytes across all lists.
++/// Default hard cap on total live + idle AS scratch bytes across all lists.
+ const SCRATCH_TOTAL_CAP: u64 = 512 << 20;
++
++fn parse_cap_mb(raw: Option<&str>, default_mb: u64, min_mb: u64, max_mb: u64) -> u64 {
++    let mb = raw
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .filter(|&mb| mb > 0)
++        .map_or(default_mb, |mb| mb.clamp(min_mb, max_mb));
++    mb << 20
++}
++
++/// Effective live RTAS pool cap (`PLUTO_RT_HOST_AS_POOL_MB`, default 512, clamped 64..=1024).
++fn pool_cap() -> u64 {
++    static CAP: OnceLock<u64> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let raw = std::env::var("PLUTO_RT_HOST_AS_POOL_MB").ok();
++        let cap = parse_cap_mb(raw.as_deref(), POOL_CAP >> 20, 64, 1024);
++        if raw.is_some() {
++            tracing::info!(mb = cap >> 20, "host RTAS pool cap overridden (PLUTO_RT_HOST_AS_POOL_MB)");
++        }
++        cap
++    })
++}
++
++/// Effective idle RTAS buffer ring cap (bounded to at most a quarter of `pool_cap`).
++fn idle_as_cap() -> u64 {
++    IDLE_AS_CAP.min(pool_cap() / 4)
++}
++
++/// Effective RTAS scratch free-pool cap (`PLUTO_RT_HOST_AS_SCRATCH_MB`, default 256, clamped 32..=512).
++fn scratch_pool_cap() -> u64 {
++    static CAP: OnceLock<u64> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let raw = std::env::var("PLUTO_RT_HOST_AS_SCRATCH_MB").ok();
++        let cap = parse_cap_mb(raw.as_deref(), SCRATCH_POOL_CAP >> 20, 32, 512);
++        if raw.is_some() {
++            tracing::info!(mb = cap >> 20, "host RTAS scratch pool cap overridden (PLUTO_RT_HOST_AS_SCRATCH_MB)");
++        }
++        cap
++    })
++}
++
++/// Effective hard cap on live + idle RTAS scratch (2x scratch pool cap, up to `SCRATCH_TOTAL_CAP`).
++fn scratch_total_cap() -> u64 {
++    scratch_pool_cap().saturating_mul(2).clamp(128 << 20, SCRATCH_TOTAL_CAP)
++}
+ /// The longest single input range read from title memory (a wild count is not walked).
+ const MAX_INPUT: u64 = 256 << 20;
+ /// The most geometries or instances one build decodes (the same cap the hook uses).
+@@ -537,8 +581,9 @@
+ /// Returns landed or cancelled AS scratch buffers from a `HostList` to the bounded free pool.
+ pub(crate) fn return_scratch(buffers: Vec<AsScratch>) {
+     let mut pool = SCRATCH_FREE.lock().unwrap_or_else(|e| e.into_inner());
++    let scratch_cap = scratch_pool_cap();
+     for buf in buffers {
+-        if pool.free_bytes + buf.len <= SCRATCH_POOL_CAP {
++        if pool.free_bytes + buf.len <= scratch_cap {
+             pool.free_bytes += buf.len;
+             pool.free.push(buf);
+         }
+@@ -569,8 +614,9 @@
+             list.hold_as_scratch(buf);
+             return Some(gpu);
+         }
++        let total_cap = scratch_total_cap();
+         let mut alive = SCRATCH_ALIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+-        while alive + size > SCRATCH_TOTAL_CAP && !pool.free.is_empty() {
++        while alive + size > total_cap && !pool.free.is_empty() {
+             let drop_idx = pool
+                 .free
+                 .iter()
+@@ -583,7 +629,7 @@
+             drop(dropped);
+             alive = SCRATCH_ALIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+         }
+-        if alive + size > SCRATCH_TOTAL_CAP {
++        if alive + size > total_cap {
+             return None;
+         }
+     }
+@@ -700,7 +746,8 @@
+             return;
+         }
+         let cur_tlas = self.tlas_seq;
+-        while self.bytes + self.retired_bytes + self.idle_bytes + need > POOL_CAP {
++        let cap = pool_cap();
++        while self.bytes + self.retired_bytes + self.idle_bytes + need > cap {
+             let Some(victim_dest) = self
+                 .map
+                 .iter()
+@@ -737,7 +784,7 @@
+             if self.retiring[i].flight.is_idle(completed) {
+                 let done = self.retiring.swap_remove(i);
+                 self.retired_bytes = self.retired_bytes.saturating_sub(done.size);
+-                if !no_reuse() && self.idle_bytes + done.size <= IDLE_AS_CAP {
++                if !no_reuse() && self.idle_bytes + done.size <= idle_as_cap() {
+                     let slot = self.idle.entry((done.dest, done.top)).or_default();
+                     if slot.len() < 3 {
+                         self.idle_bytes += done.size;
+@@ -757,7 +804,8 @@
+     /// Evicts cached idle buffers until `bytes + retired_bytes + idle_bytes + need <= POOL_CAP`
+     /// (or no idle buffers remain), so idle cache never causes a spurious `PoolFull`.
+     fn evict_idle_for(&mut self, need: u64) {
+-        while self.bytes + self.retired_bytes + self.idle_bytes + need > POOL_CAP && self.idle_bytes > 0 {
++        let cap = pool_cap();
++        while self.bytes + self.retired_bytes + self.idle_bytes + need > cap && self.idle_bytes > 0 {
+             let Some(key) = self
+                 .idle
+                 .iter()
+@@ -1181,11 +1229,12 @@
+                 Pick::Idle(buf.resource, buf.gpu, buf.size)
+             } else {
+                 let size = (full * room()).max(256).next_multiple_of(256);
++                let cap = pool_cap();
+                 pool.evict_idle_for(size);
+-                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > POOL_CAP {
++                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > cap {
+                     pool.evict_live_lru_for(size, completed, &seen_dests);
+                 }
+-                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > POOL_CAP {
++                if pool.bytes + pool.retired_bytes + pool.idle_bytes + size > cap {
+                     Pick::Full
+                 } else {
+                     Pick::Allocate(size)
+@@ -2152,4 +2201,14 @@
+         // Protected in current call -> never evicted.
+         assert!(!lru_eligible(true, false, idle, 20, 10, 110, true));
+     }
++
++    #[test]
++    fn configurable_rtas_pool_and_scratch_caps_parse_and_clamp() {
++        assert_eq!(parse_cap_mb(None, 512, 64, 1024), 512 << 20);
++        assert_eq!(parse_cap_mb(Some("0"), 512, 64, 1024), 512 << 20);
++        assert_eq!(parse_cap_mb(Some("32"), 512, 64, 1024), 64 << 20);
++        assert_eq!(parse_cap_mb(Some("320"), 512, 64, 1024), 320 << 20);
++        assert_eq!(parse_cap_mb(Some("9999"), 512, 64, 1024), 1024 << 20);
++        assert_eq!(parse_cap_mb(Some("128"), 256, 32, 512), 128 << 20);
++    }
+ }

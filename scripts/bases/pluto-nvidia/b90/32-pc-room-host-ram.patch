@@ -1,0 +1,18 @@
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -3061,7 +3061,14 @@
+ /// `memory` as [`crate::host::Host::video_memory`] gives it.
+ #[cfg(windows)]
+ pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+-    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
++    // The card's room is not the only limit. These copies live in the PC's
++    // memory, which this process shares with the title: with the host under
++    // pressure they take memory the title needs, the box swaps to make room
++    // and the kernel may kill us for it. `residency::pressured` is the
++    // sweep's own signal, refreshed once a second.
++    textures_in_pc()
++        && !crate::residency::pressured()
++        && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+ }
+ 
+ #[cfg(windows)]

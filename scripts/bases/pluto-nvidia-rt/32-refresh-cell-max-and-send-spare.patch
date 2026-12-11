@@ -1,0 +1,253 @@
+diff --git a/crates/pluto-gpu/src/watch.rs b/crates/pluto-gpu/src/watch.rs
+--- a/crates/pluto-gpu/src/watch.rs
++++ b/crates/pluto-gpu/src/watch.rs
+@@ -60,6 +60,11 @@
+     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+         let before = self.written.insert(page, now).unwrap_or(0);
+         self.written_fast.insert(page, now);
++        let cell = page >> CELL_1M_SHIFT;
++        let max_at = self.cell_1m.entry(cell).or_insert(0);
++        if now > *max_at {
++            *max_at = now;
++        }
+         if parts == WHOLE || !parts_on() {
+             self.parts.remove(&page);
+             return before;
+@@ -131,11 +136,31 @@
+     })
+ }
+ 
++/// Pages per 1 MiB cell in [`Journal::cell_1m`] (`16 * 64 KiB = 1 MiB`).
++const CELL_1M_SHIFT: usize = 4;
++
++/// `PLUTO_REFRESH_CELL_MAX=1` (default OFF): accelerates `nothing_new_in` with
++/// an O(1) 1 MiB cell maximum write-epoch index and lock-free `full_ranged`
++/// fast path on [`crate::shadow::Shadow`], avoiding per-span `BTreeMap::range`
++/// walks and mutex contention on unchanged refresh spans.
++pub(crate) fn cell_max_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("PLUTO_REFRESH_CELL_MAX").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("O(1) 1 MiB cell-max refresh fast path enabled (PLUTO_REFRESH_CELL_MAX=1)");
++        }
++        on
++    })
++}
++
+ struct Journal {
+     /// Page number → the asking that last found it written.
+     written: BTreeMap<usize, u64>,
+     /// O(1) lookup mirror of `written` for narrow page spans.
+     written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
++    /// Conservative upper bound of the latest write asking per 1 MiB cell (`page >> 4`).
++    cell_1m: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
+     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
+     /// the parts are known ([`parts_on`]); a page that is not here was
+     /// written whole, as far as anyone knows.
+@@ -157,6 +182,21 @@
+         pos > 0 && self.ahead[pos - 1].1 >= last
+     }
+ 
++    /// True if every 1 MiB cell intersecting `[first, last)` has had no write
++    /// strictly newer than `since`. Conservative: returns `false` on huge spans
++    /// or any cell touched after `since`, so callers fall back to exact checks.
++    fn cells_clean_since(&self, first: usize, last: usize, since: u64) -> bool {
++        if first >= last {
++            return true;
++        }
++        let c0 = first >> CELL_1M_SHIFT;
++        let c1 = (last - 1) >> CELL_1M_SHIFT;
++        if c1 - c0 >= 64 {
++            return false;
++        }
++        (c0..=c1).all(|c| self.cell_1m.get(&c).copied().unwrap_or(0) <= since)
++    }
++
+     fn written_in(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+         let mut out = Vec::with_capacity(last.saturating_sub(first).min(16));
+         self.written_in_into(first, last, &mut out);
+@@ -204,6 +244,7 @@
+ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+     written: BTreeMap::new(),
+     written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++    cell_1m: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+     ahead: Vec::new(),
+     ahead_asked: 0,
+@@ -1027,6 +1068,28 @@
+     nothing_new_in(&read_journal(), start, end, base, copied, ranged)
+ }
+ 
++/// Lock-free fast path for [`nothing_new_in`] when the caller knows the entire
++/// range `[start, end)` was copied whole at asking `ranged > 0`.
++pub(crate) fn nothing_new_fast(j: &JournalRead, start: usize, end: usize, ranged: u64) -> bool {
++    if ranged == 0 {
++        return false;
++    }
++    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
++    let known = published(start, end);
++    let j = &*j.0;
++    if !known && !j.ahead_contains(first, last) {
++        return false;
++    }
++    if j.cells_clean_since(first, last, ranged) {
++        #[cfg(feature = "diagnostics")]
++        if known {
++            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
++        }
++        return true;
++    }
++    false
++}
++
+ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     // The bits first, then the journal, as in `writes`.
+@@ -1039,6 +1102,9 @@
+     if !known && !j.ahead_contains(first, last) {
+         return false;
+     }
++    if cell_max_on() && ranged != 0 && j.cells_clean_since(first, last, ranged) {
++        return true;
++    }
+     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+         return false;
+     };
+@@ -3855,6 +3921,7 @@
+         let mut j = Journal {
+             written: BTreeMap::new(),
+             written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++            cell_1m: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+             ahead: Vec::new(),
+             ahead_asked: 0,
+@@ -5954,4 +6021,32 @@
+             vec![(3 * PAGE, 5 * PAGE), (7 * PAGE, 9 * PAGE), (11 * PAGE, 12 * PAGE)]
+         );
+     }
++
++    #[test]
++    fn cell_1m_tracks_max_write_epoch_conservatively() {
++        let mut j = super::Journal {
++            written: std::collections::BTreeMap::new(),
++            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++            cell_1m: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++            ahead: Vec::new(),
++            ahead_asked: 0,
++            kept: false,
++        };
++        // Cell 0 covers pages 0..16, cell 1 covers 16..32, cell 2 covers 32..48.
++        j.note(5, super::WHOLE, 10);
++        j.note(35, super::WHOLE, 25);
++        // Cell 1 untouched -> clean for any epoch >= 1.
++        assert!(j.cells_clean_since(16, 32, 1));
++        // Cell 0 last written at 10 -> clean at >= 10, dirty at 9.
++        assert!(j.cells_clean_since(0, 16, 10));
++        assert!(!j.cells_clean_since(0, 16, 9));
++        // Multi-cell span [0, 48) has max 25 -> dirty at 20, clean at 25.
++        assert!(!j.cells_clean_since(0, 48, 20));
++        assert!(j.cells_clean_since(0, 48, 25));
++        // Monotonicity: an older note never lowers cell max.
++        j.note(36, super::WHOLE, 12);
++        assert!(!j.cells_clean_since(32, 48, 20));
++        assert!(j.cells_clean_since(32, 48, 25));
++    }
+ }
+diff --git a/crates/pluto-gpu/src/shadow.rs b/crates/pluto-gpu/src/shadow.rs
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -51,6 +51,10 @@
+     /// Per page of title memory from `start`'s on: the write-watch asking
+     /// after which it was last copied (0: never), plus two ranges taken whole.
+     copied: Mutex<Copied>,
++    /// Lock-free mirror of the latest asking at which the entire `[start, start+len)`
++    /// buffer was copied whole (0: not yet copied whole). Enables lock-free
++    /// `nothing_new_in` under `PLUTO_REFRESH_CELL_MAX=1`.
++    full_ranged: AtomicU64,
+     /// Whether the memory is write-watched: unknown, yes, no.
+     watched: AtomicU8,
+     /// Ranges shaders of a submission not yet copied back may be writing:
+@@ -4301,6 +4305,7 @@
+             start,
+             len,
+             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2] }),
++            full_ranged: AtomicU64::new(0),
+             watched: AtomicU8::new(0),
+             pending: Mutex::default(),
+             has_pending: std::sync::atomic::AtomicBool::new(false),
+@@ -5239,6 +5244,18 @@
+         {
+             return false;
+         }
++        if crate::watch::cell_max_on() {
++            let fr = self.full_ranged.load(Ordering::Acquire);
++            if fr != 0 && crate::watch::nothing_new_fast(j, from, to, fr) {
++                #[cfg(feature = "diagnostics")]
++                {
++                    use crate::copystat::{C, add};
++                    add(C::Checked, (to - from) as u64);
++                    add(C::Unchanged, (to - from) as u64);
++                }
++                return true;
++            }
++        }
+         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+         let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+         #[cfg(feature = "diagnostics")]
+@@ -5414,6 +5431,9 @@
+             if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
+                 copied.ranged[1] = (from, to, now);
+             }
++            if from == self.start as usize && to == (self.start + self.len) as usize {
++                self.full_ranged.fetch_max(now, Ordering::Release);
++            }
+         }
+         drop(copied);
+         if again_at.is_empty() {
+diff --git a/crates/pluto-gpu/src/host/send.rs b/crates/pluto-gpu/src/host/send.rs
+--- a/crates/pluto-gpu/src/host/send.rs
++++ b/crates/pluto-gpu/src/host/send.rs
+@@ -119,9 +119,26 @@
+ /// What submissions that have run gave back.
+ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+ 
++/// Parses `PLUTO_SEND_SPARE_MB` (clamped `32..=1024` MiB; unset -> default).
++fn parse_send_spare_bytes(raw: Option<&str>, default_bytes: u64) -> u64 {
++    raw.and_then(|v| v.trim().parse::<u64>().ok())
++        .filter(|&mb| mb > 0)
++        .map_or(default_bytes, |mb| mb.clamp(32, 1024) << 20)
++}
++
+ /// At most this much is kept (of the card's memory, with [`on_card`]).
++/// `PLUTO_SEND_SPARE_MB=<mb>` (default OFF: 768 MiB PC / 256 MiB BAR) lets
++/// tight-RAM profiles trim idle pinned upload buffers.
+ fn kept() -> u64 {
+-    if on_card() { 256 << 20 } else { 768 << 20 }
++    static CAP: OnceLock<u64> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let default = if on_card() { 256 << 20 } else { 768 << 20 };
++        let cap = parse_send_spare_bytes(std::env::var("PLUTO_SEND_SPARE_MB").ok().as_deref(), default);
++        if cap != default {
++            tracing::info!(cap_mb = cap >> 20, "submission send spare cap overridden (PLUTO_SEND_SPARE_MB)");
++        }
++        cap
++    })
+ }
+ 
+ /// Whether the memory lies in the card's memory, written by the CPU through
+@@ -586,4 +603,13 @@
+         assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
+         assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
+     }
++
++    #[test]
++    fn send_spare_cap_parses_and_clamps() {
++        assert_eq!(super::parse_send_spare_bytes(None, 768 << 20), 768 << 20);
++        assert_eq!(super::parse_send_spare_bytes(Some("0"), 768 << 20), 768 << 20);
++        assert_eq!(super::parse_send_spare_bytes(Some("8"), 768 << 20), 32 << 20);
++        assert_eq!(super::parse_send_spare_bytes(Some("128"), 768 << 20), 128 << 20);
++        assert_eq!(super::parse_send_spare_bytes(Some("4096"), 768 << 20), 1024 << 20);
++    }
+ }

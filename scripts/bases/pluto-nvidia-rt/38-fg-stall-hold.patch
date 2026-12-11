@@ -1,0 +1,161 @@
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -308,6 +308,27 @@
+ /// when `PLUTO_FRAMEGEN_STALL_RESET_MS` is enabled.
+ const SUSTAINED_OFF_PRESENTS: u32 = 3;
+ 
++/// `PLUTO_FRAMEGEN_STALL_HOLD=1` (default OFF, patch 38): a stall switches
++/// frame generation off but keeps its resources
++/// (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`), and the first fresh frame after an off
++/// asks Streamline for its options again even though the state only goes from
++/// off to on. The default releases instead (`flags = 0`, matching `resizing()`),
++/// which is what the run of 2026-12-10 did before it faulted: off at frame
++/// 1174, released at 1177, on at 1243, then Streamline's own 500 ms GPU fence
++/// timeout, a skipped frame, a null read in `nvngx_dlssg` and Xid 13
++/// (a recorded run caught the fault). Off by default because releasing is the documented
++/// remedy for a pacer that times out across a save switch.
++fn stall_hold() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("PLUTO_FRAMEGEN_STALL_HOLD").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("DLSS Frame Generation: a stall keeps Streamline's resources (PLUTO_FRAMEGEN_STALL_HOLD=1)");
++        }
++        on
++    })
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct FgTransition {
+     on: bool,
+@@ -325,6 +346,7 @@
+     stall_ms: Option<u64>,
+     off_streak: u32,
+     retained_while_off: bool,
++    hold: bool,
+ ) -> FgTransition {
+     let Some(limit) = stall_ms else {
+         return FgTransition { on: has_fresh, force_set: false, retain: true, reason: None };
+@@ -334,7 +356,9 @@
+         return FgTransition {
+             on: false,
+             force_set: true,
+-            retain: false,
++            // `hold`: keep what Streamline needs, so the switch back on cannot
++            // read what a release took away.
++            retain: hold,
+             reason: Some(if has_fresh { "present stall" } else { "off after stall" }),
+         };
+     }
+@@ -344,7 +368,9 @@
+         }
+         return FgTransition { on: false, force_set: false, retain: true, reason: None };
+     }
+-    FgTransition { on: true, force_set: false, retain: true, reason: None }
++    // The first fresh frame after an off: with `hold`, ask for the options
++    // again even though this only turns frame generation back on.
++    FgTransition { on: true, force_set: hold && !framegen_on, retain: true, reason: None }
+ }
+ 
+ fn calls() -> std::sync::MutexGuard<'static, Calls> {
+@@ -1625,6 +1651,7 @@
+         stall_reset_ms(),
+         calls.off_streak,
+         calls.retained_while_off,
++        stall_hold(),
+     );
+     let on = if transition.on
+         && let Some((id, depth, motion, camera)) = fresh
+@@ -2250,11 +2277,11 @@
+     #[test]
+     fn disabled_switch_preserves_stock_transitions() {
+         assert_eq!(
+-            decide_fg_transition(true, true, Some(5000), None, 0, false),
++            decide_fg_transition(true, true, Some(5000), None, 0, false, false),
+             FgTransition { on: true, force_set: false, retain: true, reason: None }
+         );
+         assert_eq!(
+-            decide_fg_transition(false, false, Some(5000), None, 10, true),
++            decide_fg_transition(false, false, Some(5000), None, 10, true, false),
+             FgTransition { on: false, force_set: false, retain: true, reason: None }
+         );
+     }
+@@ -2263,41 +2290,71 @@
+     fn stall_while_active_forces_clean_teardown_then_resumes() {
+         // Normal frame cadence stays ON.
+         assert_eq!(
+-            decide_fg_transition(true, true, Some(33), Some(1000), 0, false),
++            decide_fg_transition(true, true, Some(33), Some(1000), 0, false, false),
+             FgTransition { on: true, force_set: false, retain: true, reason: None }
+         );
+         // Save-switch / heavy load stall >= 1000 ms forces DLSSG_OFF with flags=0.
+         assert_eq!(
+-            decide_fg_transition(true, true, Some(1800), Some(1000), 0, false),
++            decide_fg_transition(true, true, Some(1800), Some(1000), 0, false, false),
+             FgTransition { on: false, force_set: true, retain: false, reason: Some("present stall") }
+         );
+         // Next fresh frame after recovery re-enables cleanly.
+         assert_eq!(
+-            decide_fg_transition(false, true, Some(33), Some(1000), 1, false),
++            decide_fg_transition(false, true, Some(33), Some(1000), 1, false, false),
+             FgTransition { on: true, force_set: false, retain: true, reason: None }
+         );
+     }
+ 
+     #[test]
++    fn stall_hold_keeps_resources_and_forces_the_resume() {
++        // Off by default: the same stall releases, exactly as before.
++        assert_eq!(
++            decide_fg_transition(true, true, Some(1800), Some(1000), 0, false, false),
++            FgTransition { on: false, force_set: true, retain: false, reason: Some("present stall") }
++        );
++        // Held: the stall switches off but keeps the resources.
++        assert_eq!(
++            decide_fg_transition(true, true, Some(1800), Some(1000), 0, false, true),
++            FgTransition { on: false, force_set: true, retain: true, reason: Some("present stall") }
++        );
++        // Held, first fresh frame after the off: the options are asked for again.
++        assert_eq!(
++            decide_fg_transition(false, true, Some(33), Some(1000), 1, true, true),
++            FgTransition { on: true, force_set: true, retain: true, reason: None }
++        );
++        // Held, a steady cadence after that: no extra set_options per frame.
++        assert_eq!(
++            decide_fg_transition(true, true, Some(33), Some(1000), 0, false, true),
++            FgTransition { on: true, force_set: false, retain: true, reason: None }
++        );
++        // Held still releases once the title has presented without frames three
++        // times: a menu must not pin the card's memory for ever.
++        assert_eq!(
++            decide_fg_transition(false, false, Some(33), Some(1000), 3, true, true),
++            FgTransition { on: false, force_set: true, retain: false, reason: Some("sustained off") }
++        );
++    }
++
++    #[test]
+     fn sustained_menu_or_load_releases_retained_resources_once() {
+         // First non-upscaled frame keeps retain=true for fast resume on brief dips.
+         assert_eq!(
+-            decide_fg_transition(true, false, Some(33), Some(1000), 0, false),
++            decide_fg_transition(true, false, Some(33), Some(1000), 0, false, false),
+             FgTransition { on: false, force_set: false, retain: true, reason: None }
+         );
+         // Still below threshold (off_streak=2): no extra set_options call.
+         assert_eq!(
+-            decide_fg_transition(false, false, Some(33), Some(1000), 2, true),
++            decide_fg_transition(false, false, Some(33), Some(1000), 2, true, false),
+             FgTransition { on: false, force_set: false, retain: true, reason: None }
+         );
+         // At threshold (off_streak=3): one-shot teardown with retain=false.
+         assert_eq!(
+-            decide_fg_transition(false, false, Some(33), Some(1000), 3, true),
++            decide_fg_transition(false, false, Some(33), Some(1000), 3, true, false),
+             FgTransition { on: false, force_set: true, retain: false, reason: Some("sustained off") }
+         );
+         // Already released (retained_while_off=false): does not repeat teardown.
+         assert_eq!(
+-            decide_fg_transition(false, false, Some(33), Some(1000), 4, false),
++            decide_fg_transition(false, false, Some(33), Some(1000), 4, false, false),
+             FgTransition { on: false, force_set: false, retain: true, reason: None }
+         );
+     }

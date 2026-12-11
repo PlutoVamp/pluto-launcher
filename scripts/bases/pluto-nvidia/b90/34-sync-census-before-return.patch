@@ -1,0 +1,25 @@
+--- a/crates/pluto-gpu/src/list.rs
++++ b/crates/pluto-gpu/src/list.rs
+@@ -1871,6 +1871,12 @@
+     #[cfg(windows)]
+     {
+         with_state(this, |_, state| state.synced());
++        // PLUTO_BARRIER_SCOPES (the sync-scope census): the sync scopes the title names
++        // here, where each one becomes a full UAV barrier. Counted before the
++        // scoped-barrier return below, which used to skip exactly the calls
++        // under investigation.
++        #[cfg(feature = "diagnostics")]
++        sync_scopes::count(flags);
+         // PLUTO_BARRIER_SCOPED=1: a global enhanced barrier carrying the scope
+         // the table gives these flags, instead of the full UAV barrier below.
+         // Flags with no table entry keep the full wait.
+@@ -1912,9 +1918,6 @@
+                     );
+                 }
+                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+-                // PLUTO_BARRIER_SCOPES (the sync-scope census): the sync scopes the
+-                // title names here, where each one becomes a full UAV barrier.
+-                sync_scopes::count(flags);
+             }
+             // SAFETY: the same layout; no resource named.
+             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

@@ -17,6 +17,7 @@ from .pages.play import PlayPage  # noqa: E402
 from .pages.welcome import WelcomePage  # noqa: E402
 from .play_state import (  # noqa: E402
     ShaderLoadStatus,
+    active_console,
     detect_hardware_summary,
     read_game_selection,
     release_version_label,
@@ -176,18 +177,15 @@ class PlutoApp(Adw.Application):
                 self.play.refresh()
 
         def _on_console_selected(console: str) -> None:
+            # The backdrop is the console's own art.
+            branding.set_console_art(console)
             if self.play is not None:
                 self.play.set_console_profile(console)
             if not self._first_run:
                 _navigate("Play")
 
         def _on_tool_selected(tool: str) -> None:
-            if tool == "settings":
-                _navigate("Settings")
-            elif tool == "backup" and self.play is not None:
-                _navigate("Settings")
-                self.play.backup_saves()
-            elif tool == "logs":
+            if tool == "logs":
                 _navigate("Logs")
 
         self.sidebar = branding.Sidebar(
@@ -225,6 +223,11 @@ class PlutoApp(Adw.Application):
         stage = Gtk.Overlay()
         stage.set_hexpand(True)
         stage.set_vexpand(True)
+        # The profile the window opens on decides which art the backdrop draws.
+        try:
+            branding.set_console_art(active_console())
+        except Exception:
+            pass
         stage.set_child(branding.orbital_backdrop())
         stage.add_overlay(right_col)
 

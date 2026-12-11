@@ -37,12 +37,18 @@ from ..play_state import (
     display_env,
     gui_log_path,
     last_launcher_message,
-    load_gui_prefs,
+    active_console,
+    load_profile,
     log_size,
     preset_console,
     preset_measured_label,
+    high_textures_warning,
+    notice_fault,
     read_game_selection,
     read_log_since,
+    read_monitors,
+    read_ram_mb,
+    recommended_profile,
     read_play_alert,
     read_preset_results,
     game_presented,
@@ -50,7 +56,7 @@ from ..play_state import (
     read_shader_load_status,
     state_dir,
     release_version_label,
-    save_gui_prefs,
+    save_profile,
     saved_profile_note,
     upscaler_choices,
 )
@@ -120,12 +126,19 @@ class PlayPage(Gtk.Box):
         self._gpu_vendor = detect_gpu_vendor()
         self._upscalers = upscaler_choices(self._gpu_vendor)
         self._card_mb: int | None = None
+        self._ram_mb: int | None = None
         self._auto_tier: str | None = None
         self._tiers: dict[str, q.TierValues] = {}
         self._needs: dict[str, int] = {}
         self._syncing = False
         self._choice_error = ""
         self._restored_quality = "auto"
+        # Which console profile is on screen. An intentional switch moves it,
+        # and every save is filed under it -- never under the resolution
+        # widget, which used to make a Series S page write into series-x the
+        # moment its resolution crossed consoles.
+        self._profile_console = active_console()
+        self._monitor_missing = ""
 
         # Build the settings view first so all controls exist before hero wiring.
         self.settings_view = self._build_settings()
@@ -133,7 +146,7 @@ class PlayPage(Gtk.Box):
 
         self._install_keyboard_shortcuts()
         self._restore_choices()
-        self._restore_gui_prefs()
+        self._restore_gui_prefs(console=self._profile_console)
         threading.Thread(target=self._quality_worker, daemon=True).start()
         self.refresh()
 
@@ -154,14 +167,11 @@ class PlayPage(Gtk.Box):
         pill_row.append(self._hero_game_chip)
         top.append(pill_row)
 
-        hero_title = _label("PLUTO", "pluto-hero-title")
-        top.append(hero_title)
-
         self._hero_sub = _label("", "pluto-hero-sub", wrap=True)
         self._hero_sub.set_max_width_chars(62)
         top.append(self._hero_sub)
 
-        # Primary action row: luminous chrome PLAY (or STOP) + Settings outline
+        # Primary action row: luminous chrome PLAY, or STOP while it runs.
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         actions.set_margin_top(16)
         actions.set_halign(Gtk.Align.START)
@@ -175,14 +185,10 @@ class PlayPage(Gtk.Box):
         self.stop.connect("clicked", self._on_stop)
         self.stop.set_visible(False)
 
-        self.settings_hero_btn = Gtk.Button(label="Settings")
-        self.settings_hero_btn.add_css_class("pluto-btn-outline")
-        self.settings_hero_btn.set_tooltip_text("Configure graphics, ray tracing, HDR10, and display sync")
-        self.settings_hero_btn.connect("clicked", lambda _b: self._go_tab("Settings"))
-
+        # Settings is the header tab (and the tiles are the per-thing
+        # settings); a third door beside PLAY only duplicated it.
         actions.append(self.play)
         actions.append(self.stop)
-        actions.append(self.settings_hero_btn)
         top.append(actions)
 
         # Active profile one-line link -> jumps to Settings tab
@@ -191,8 +197,14 @@ class PlayPage(Gtk.Box):
         self._hero_summary_btn.set_halign(Gtk.Align.START)
         self._hero_summary_btn.connect("clicked", lambda _b: self._go_tab("Settings"))
         self._hero_summary_lbl = _label("", "pluto-meta")
+        # Two lines, wrapped, never clipped by the window edge: the summary
+        # carries the console, upscaler, frame generation and sync in one
+        # sentence, which used to run off the right side of the stage.
+        self._hero_summary_lbl.set_wrap(True)
+        self._hero_summary_lbl.set_wrap_mode(Pango.WrapMode.WORD)
+        self._hero_summary_lbl.set_lines(2)
         self._hero_summary_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._hero_summary_lbl.set_max_width_chars(78)
+        self._hero_summary_lbl.set_max_width_chars(58)
         self._hero_summary_btn.set_child(self._hero_summary_lbl)
         top.append(self._hero_summary_btn)
 
@@ -287,20 +299,21 @@ class PlayPage(Gtk.Box):
         tiles = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         tiles.set_homogeneous(True)
         tiles.set_margin_top(20)
-        self._tile_console = self._make_tile("CONSOLE", "Series S", "720→1080p")
-        self._tile_upscale = self._make_tile("UPSCALING", "DLSS Quality", "Frame Gen Off")
-        self._tile_rt = self._make_tile("RAY TRACING", "RT Off", "Standard Barriers")
-        self._tile_display = self._make_tile("DISPLAY", "Windowed", "SDR · Standard")
+        self._tile_console = self._make_tile("CONSOLE", "Series S", "720→1080p", self._menu_console)
+        self._tile_upscale = self._make_tile("UPSCALING", "DLSS Quality", "Frame Gen Off", self._menu_upscaling)
+        self._tile_rt = self._make_tile("RAY TRACING", "RT Off", "Standard Barriers", self._menu_ray_tracing)
+        self._tile_display = self._make_tile("DISPLAY", "Windowed", "SDR · Standard", self._menu_display)
         for btn, _val, _det in (
             self._tile_console, self._tile_upscale, self._tile_rt, self._tile_display,
         ):
             tiles.append(btn)
         self.append(tiles)
 
-    def _make_tile(self, kicker: str, value: str, detail: str) -> tuple[Gtk.Button, Gtk.Label, Gtk.Label]:
+    def _make_tile(self, kicker: str, value: str, detail: str,
+                   menu=None) -> tuple[Gtk.Button, Gtk.Label, Gtk.Label]:
         btn = Gtk.Button()
         btn.add_css_class("pluto-tile")
-        btn.connect("clicked", lambda _b: self._go_tab("Settings"))
+        btn.connect("clicked", lambda _b: menu(btn) if menu else self._go_tab("Settings"))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_halign(Gtk.Align.FILL)
         k = _label(kicker, "pluto-tile-kicker")
@@ -340,11 +353,7 @@ class PlayPage(Gtk.Box):
         self.choose = Gtk.Button.new_with_mnemonic("_Change…")
         self.choose.add_css_class("pluto-btn-quiet")
         self.choose.connect("clicked", self._on_choose_game)
-        self.backup_btn = Gtk.Button(label="Backup saves")
-        self.backup_btn.add_css_class("pluto-btn-quiet")
-        self.backup_btn.connect("clicked", lambda _b: self.backup_saves())
         btns.append(self.choose)
-        btns.append(self.backup_btn)
         row.append(btns)
         game_body.append(row)
 
@@ -393,8 +402,8 @@ class PlayPage(Gtk.Box):
         gfx_body.append(self.saved_note)
         root.append(gfx_card)
 
-        # 3. RAY TRACING & GPU PIPELINE card
-        rt_card, rt_body = _card("RAY TRACING & GPU PIPELINE")
+        # 3. RAY TRACING card
+        rt_card, rt_body = _card("RAY TRACING")
 
         # The switches below are independent and two pull against each other
         # (Headroom keeps VRAM down, High Textures uses more), so a new user
@@ -403,7 +412,7 @@ class PlayPage(Gtk.Box):
         self.recommend_button = Gtk.Button(label="Recommended for this GPU")
         self.recommend_button.set_halign(Gtk.Align.START)
         self.recommend_button.set_tooltip_text(
-            "DXR off, Scoped Barriers on, 12 GB VRAM Headroom Mode on and High Textures on: the profile measured on a 12 GB NVIDIA card (about 20 fps base, about 40 shown with 2x frame generation). Every switch stays editable."
+            "DXR off, Scoped Barriers on, memory headroom on and High Textures on: the profile measured on a 12 GB NVIDIA card (about 20 fps base, about 40 shown with 2x frame generation). The memory numbers follow the card in the machine; every switch stays editable."
         )
         self.recommend_button.connect("clicked", self._on_recommend_clicked)
         rt_body.append(self.recommend_button)
@@ -426,33 +435,77 @@ class PlayPage(Gtk.Box):
             self.barriers_toggle,
         ))
 
+        monitors = read_monitors()
+        self.monitor_names = ["Primary display"] + monitors
+        self.monitor_dropdown = Gtk.DropDown.new_from_strings(self.monitor_names)
+        self.monitor_dropdown.set_tooltip_text(
+            "Which screen the game opens on. KDE's priority-1 output is the default; pick another "
+            "here when more than one is connected.")
+        self.monitor_dropdown.set_valign(Gtk.Align.CENTER)
+        self.monitor_dropdown.connect("notify::selected", lambda *_: self._on_pref_changed())
+        self.row_monitor = self._setting_row(
+            "Display",
+            "The monitor the game window opens on. Also what HDR is measured against when it is on.",
+            self.monitor_dropdown,
+        )
+
+        self.sharpness_dropdown = Gtk.DropDown.new_from_strings(
+            ["Sharpness 0.0", "Sharpness 0.2", "Sharpness 0.4", "Sharpness 0.6", "Sharpness 0.8", "Sharpness 1.0"])
+        self.sharpness_dropdown.set_tooltip_text(
+            "DLSS's own sharpening. 0.4 is the mild default; raise it if the picture reads soft, "
+            "lower it if edges sparkle. Only used when DLSS is on.")
+        self.sharpness_dropdown.set_valign(Gtk.Align.CENTER)
+        self.sharpness_dropdown.connect("notify::selected", lambda *_: self._on_pref_changed())
+        self.row_sharpness = self._setting_row(
+            "DLSS sharpness",
+            "The shader-level sharpening DLSS applies after upscaling. It is the one picture control that costs no frame time.",
+            self.sharpness_dropdown,
+        )
+
         self.vram_saver_toggle = Gtk.Switch()
         self.vram_saver_toggle.set_valign(Gtk.Align.CENTER)
         self.vram_saver_toggle.connect("notify::active", self._on_pref_changed)
-        rt_body.append(self._setting_row(
-            "12 GB VRAM Headroom Mode",
-            "Keeps 12 GB cards comfortably below the VRAM wall: shared shader tables, active texture-budget recycling, lazy depth twins, wider descriptor pool, and smooth Frame Gen resets.",
+        self.row_memory = self._setting_row(
+            "Memory headroom (sized to your card)",
+            "Sizes the memory switches to the card in front of you: a 12 GB card gets the measured profile (3,200 MB texture ceiling at 1440p), a 10 GB card 2,400, an 8 GB card 1,900 — with the target reserve and window bar scaled to match. The engine side (shared shader tables, one staging pool, lazy depth twins, memory in place) is the same on every card.",
             self.vram_saver_toggle,
-        ))
+        )
+
+        self.panel_toggle = Gtk.Switch()
+        self.panel_toggle.set_valign(Gtk.Align.CENTER)
+        self.panel_toggle.connect("notify::active", self._on_pref_changed)
+        self.row_panel = self._setting_row(
+            "In-game settings panel (F10)",
+            "Press F10 in the game for a menu the runtime draws itself: frame-rate line, Frame Gen 2x/3x/4x, DLSS sharpness, texture ceiling, stream budget and textures in PC memory. Every one takes effect at once, no restart.",
+            self.panel_toggle,
+        )
+
+        # Shown under the High Textures row when the switch is on for a PC that
+        # cannot hold the working set: the warning belongs at the switch, not
+        # in a log after the run has swapped and died.
+        self.high_textures_note = _label("", "pluto-meta", wrap=True)
+        self.high_textures_note.set_visible(False)
 
         self.high_textures_toggle = Gtk.Switch()
         self.high_textures_toggle.set_valign(Gtk.Align.CENTER)
         self.high_textures_toggle.connect("notify::active", self._on_pref_changed)
-        rt_body.append(self._setting_row(
-            "High Textures",
-            "2K streamed textures instead of the 1024 px cap (sharper cloth), textures spill to memory instead of waiting (less pop-in), and no filled reflections. Uses more VRAM and RAM.",
-            self.high_textures_toggle,
-        ))
+        high_textures_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        high_textures_text.append(_label(
+            "2K streamed textures instead of the 1024 px cap (sharper cloth), textures spill to memory "
+            "instead of waiting (less pop-in), and no filled reflections. Uses more VRAM and RAM.",
+            "pluto-meta", wrap=True))
+        high_textures_text.append(self.high_textures_note)
+        self.row_high = self._setting_row("High Textures", high_textures_text, self.high_textures_toggle)
 
-        self.rt_check = Gtk.CheckButton(label="Legacy software ray tracing (experimental)")
-        self.rt_check.set_tooltip_text(
-            "The title's own software-walked ray tracing. Slower and less complete than Hardware Ray Tracing (DXR)."
-        )
-        self.rt_check.add_css_class("pluto-meta")
-        self.rt_check.set_margin_top(8)
-        self.rt_check.connect("toggled", self._on_legacy_rt_toggled)
-        rt_body.append(self.rt_check)
         root.append(rt_card)
+
+        # 3b. MEMORY & TEXTURES: the two switches that trade memory for picture
+        mem_card, mem_body = _card("MEMORY & TEXTURES")
+        mem_body.append(self.row_memory)
+        mem_body.append(self.row_high)
+        root.append(mem_card)
+        # (made in the ray-tracing section above, shown with the upscaler)
+        gfx_body.append(self.row_sharpness)
 
         # 4. DISPLAY & SYNC card
         disp_card, disp_body = _card("DISPLAY & SYNC")
@@ -461,6 +514,7 @@ class PlayPage(Gtk.Box):
             [d[1] for d in DISPLAY_CHOICES],
             "Windowed, borderless (preserves aspect), or fullscreen",
         )
+        disp_body.append(self.row_monitor)
         disp_body.append(self._setting_row(
             "Window mode",
             "Fullscreen allows direct-scanout VRR on Wayland compositors.",
@@ -495,6 +549,7 @@ class PlayPage(Gtk.Box):
             self.gsync_toggle,
         ))
 
+        disp_body.append(self.row_panel)
         root.append(disp_card)
 
         # 5. TOOLS & UPDATES card
@@ -537,6 +592,118 @@ class PlayPage(Gtk.Box):
         self.fg_dropdown.connect("notify::selected", self._on_pref_changed)
         self.display_dropdown.connect("notify::selected", self._on_pref_changed)
         return root
+
+    def _tile_menu(self, parent: Gtk.Widget, title: str,
+                   rows: list[tuple[str, str, bool, object]]) -> None:
+        """The menu of a tile: one row per choice, the current one marked.
+
+        Rows are (label, subtitle, is the current choice, action). The tile is
+        the settings surface a player wants; the Settings tab keeps the long
+        tail (texture caps, budgets, monitor, sharpness, barriers).
+        """
+        pop = Gtk.Popover()
+        pop.set_parent(parent)
+        # The tiles sit at the bottom of the window, so the menu opens upwards:
+        # downwards it was cut off by the window edge.
+        pop.set_position(Gtk.PositionType.TOP)
+        pop.add_css_class("pluto-menu")
+        pop.set_autohide(True)
+        # set_parent takes ownership; without unparenting, every click leaves
+        # another popover and its rows parked on the tile for the session.
+        pop.connect("closed", lambda p: p.unparent())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_size_request(320, -1)
+        box.append(_label(title, "pluto-menu-title"))
+        for label, sub, current, action in rows:
+            button = Gtk.Button()
+            button.add_css_class("pluto-menu-item")
+            if current:
+                button.add_css_class("pluto-menu-current")
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            tick = _label("✓" if current else "", "pluto-menu-label")
+            tick.set_size_request(14, -1)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            text.append(_label(label, "pluto-menu-label"))
+            if sub:
+                text.append(_label(sub, "pluto-menu-sub"))
+            inner.append(tick)
+            inner.append(text)
+            button.set_child(inner)
+
+            def activate(_button, a=action) -> None:
+                try:
+                    a()
+                finally:
+                    pop.popdown()
+
+            button.connect("clicked", activate)
+            box.append(button)
+        pop.set_child(box)
+        pop.popup()
+
+    def _set_resolution(self, res: str) -> None:
+        ids = [r[0] for r in RES_PRESETS]
+        if res in ids:
+            self.res_dropdown.set_selected(ids.index(res))
+
+    def _set_upscaler(self, upscaler: str) -> None:
+        ids = [u[0] for u in self._upscalers]
+        if upscaler in ids:
+            self.upscaler_dropdown.set_selected(ids.index(upscaler))
+
+    def _set_framegen(self, mode: str) -> None:
+        ids = [f[0] for f in FRAMEGEN_CHOICES]
+        if mode in ids:
+            self.fg_dropdown.set_selected(ids.index(mode))
+
+    def _set_display(self, mode: str) -> None:
+        ids = [d[0] for d in DISPLAY_CHOICES]
+        if mode in ids:
+            self.display_dropdown.set_selected(ids.index(mode))
+
+    def _menu_console(self, parent: Gtk.Widget) -> None:
+        x = self.series_x()
+        self._tile_menu(parent, "CONSOLE PROFILE", [
+            ("Series S", "720p render, 1080p output — the safe profile", not x,
+             lambda: self.set_console_profile("series-s")),
+            ("Series X", "1440p output — the sharp profile", x,
+             lambda: self.set_console_profile("series-x")),
+        ])
+
+    def _menu_upscaling(self, parent: Gtk.Widget) -> None:
+        up = self.selected_upscaler()
+        fg = self.fg_dropdown.get_selected()
+        rows = [
+            ("DLSS Quality", "sharpest DLSS, drawn at 67 %", up == "dlss-quality",
+             lambda: self._set_upscaler("dlss-quality")),
+            ("DLSS Balanced", "a little softer, a little faster", up == "dlss-balanced",
+             lambda: self._set_upscaler("dlss-balanced")),
+            ("DLSS Performance", "fastest, softest — drawn at 50 %", up == "dlss-performance",
+             lambda: self._set_upscaler("dlss-performance")),
+            ("The title's own scaler", "no DLSS: the full picture, no sharpening", up == "title",
+             lambda: self._set_upscaler("title")),
+        ]
+        self._tile_menu(parent, "UPSCALING · this console only", rows)
+
+    def _menu_ray_tracing(self, parent: Gtk.Widget) -> None:
+        on = self.dxr_toggle.get_active()
+        self._tile_menu(parent, "RAY TRACING", [
+            ("On", "hardware DXR: real reflections, about 1.5 GB of the card", on,
+             lambda: self.dxr_toggle.set_active(True)),
+            ("Off", "every byte of the card goes to textures", not on,
+             lambda: self.dxr_toggle.set_active(False)),
+        ])
+
+    def _menu_display(self, parent: Gtk.Widget) -> None:
+        mode = self.selected_display()
+        self._tile_menu(parent, "DISPLAY", [
+            ("Fullscreen", "the whole screen", mode == "fullscreen",
+             lambda: self._set_display("fullscreen")),
+            ("Borderless", "keeps the picture's aspect", mode == "borderless",
+             lambda: self._set_display("borderless")),
+            ("A window", "for testing", mode == "window",
+             lambda: self._set_display("window")),
+        ])
 
     def _setting_row(self, title: str, sub: str | Gtk.Widget, control: Gtk.Widget) -> Gtk.Box:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
@@ -619,47 +786,41 @@ class PlayPage(Gtk.Box):
     # ------------------------------------------------------------------
     # Sidebar & external actions
     # ------------------------------------------------------------------
-    def set_console_profile(self, console: str) -> None:
-        """Switch between Xbox Series S (1080p) and Xbox Series X (1440p) from the sidebar."""
-        target_res = "1080-1440" if console == "series-x" else DEFAULT_RES
+    def set_console_profile(self, console: str, res: str | None = None) -> None:
+        """Switch between Xbox Series S (1080p) and Xbox Series X (1440p).
+
+        A switch saves the leaving profile under its own key, loads the target
+        (whose own saved resolution wins over the console default), applies an
+        explicitly picked resolution last, and files the result under the
+        target. The page and the store pointer are always moved together.
+        """
         res_ids = [r[0] for r in RES_PRESETS]
-        if target_res not in res_ids:
-            return
-        idx = res_ids.index(target_res)
-        if self.res_dropdown.get_selected() == idx:
+        if res is not None and res not in res_ids:
+            res = None
+        target_res = res or ("1440" if console == "series-x" else DEFAULT_RES)
+        # Already on that console: a click is not a reason to reset the
+        # resolution the player picked inside it.
+        if res is None and preset_console(self.selected_res()) == console:
+            self._save_gui_prefs()
             self.refresh()
             return
-        self.res_dropdown.set_selected(idx)
-
-    def backup_saves(self) -> None:
-        """Run allowlisted save backup on a worker thread and show a brief notice."""
-        if self.runner.running_pid("play") is not None:
-            self._notice = "Stop the game before backing up saves."
-            self.refresh()
+        # Save what the console we are leaving had, under its own key. The
+        # resolution is still the leaving one here; callers that changed the
+        # dropdown first (the resolution picker) revert it before coming in.
+        self._save_gui_prefs()
+        self._profile_console = console
+        # Move to the target with saves silenced: the restore applies the
+        # target's own keys, and the trailing save files them under it.
+        self._with_sync(lambda: self.res_dropdown.set_selected(res_ids.index(target_res)))
+        restored = self._restore_gui_prefs(console=console, fallback_res=target_res)
+        if not restored:
+            self._profile_console = preset_console(self.selected_res())
             return
-        self.backup_btn.set_sensitive(False)
-        self._notice = "Backing up live save folder…"
+        if res is not None:
+            # The pick that triggered the switch, not whatever the profile had.
+            self._with_sync(lambda: self.res_dropdown.set_selected(res_ids.index(res)))
+        self._save_gui_prefs()
         self.refresh()
-
-        def _worker() -> None:
-            try:
-                proc = self.runner.run("saves-backup", capture=True, timeout=60)
-                if proc.returncode == 0:
-                    line = (proc.stdout or "").strip().splitlines()
-                    msg = line[-1] if line else "Save backup created."
-                else:
-                    msg = (proc.stderr or proc.stdout or f"Backup failed (code {proc.returncode})").strip()
-            except (PermissionError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                msg = f"Save backup failed: {exc}"
-            GLib.idle_add(self._on_backup_done, msg)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_backup_done(self, message: str) -> bool:
-        self.backup_btn.set_sensitive(True)
-        self._notice = message
-        self.refresh()
-        return False
 
     # ------------------------------------------------------------------
     # Refresh & UI Synchronization
@@ -701,8 +862,12 @@ class PlayPage(Gtk.Box):
             self.quality_dropdown, self.res_dropdown, self.upscaler_dropdown,
             self.fg_dropdown, self.display_dropdown,
             self.dxr_toggle, self.barriers_toggle, self.vram_saver_toggle,
-            self.high_textures_toggle,
-            self.rt_check, self.hdr_toggle, self.gsync_toggle,
+            self.high_textures_toggle, self.panel_toggle,
+            self.hdr_toggle, self.gsync_toggle,
+            # These two stayed live while a launch ran: clicking them changed
+            # nothing but the saved preferences, which reads as a bug.
+            self.sharpness_dropdown, self.monitor_dropdown,
+            self.osd_switch, self.recommend_button,
         ):
             w.set_sensitive(enabled)
 
@@ -748,12 +913,7 @@ class PlayPage(Gtk.Box):
         else:
             fg_short = "Frame Gen Off"
 
-        if self.dxr_toggle.get_active():
-            rt_short = "Hardware DXR"
-        elif self.rt_check.get_active():
-            rt_short = "Software RT"
-        else:
-            rt_short = "RT Off"
+        rt_short = "Ray Traced" if self.dxr_toggle.get_active() else "RT Off"
 
         barrier_short = "Scoped Barriers On" if self.barriers_toggle.get_active() else "Standard Barriers"
 
@@ -825,9 +985,13 @@ class PlayPage(Gtk.Box):
             return
         self._watched_child = None
         message = last_launcher_message(read_log_since(gui_log_path(), self._log_offset))
+        # The run's own log names a GPU fault; the launcher's last message does
+        # not. Read both.
+        tail = read_log_since(state_dir() / "play.log", self._launch_log_offset)
         self._exit_report = describe_exit(
             child.returncode, self._user_stopped,
-            ran_seconds=time.time() - self._launch_ts, message=message)
+            ran_seconds=time.time() - self._launch_ts, message=message,
+            fault=notice_fault(tail))
 
     def _game_is_up(self) -> bool:
         """Whether the runtime has presented a frame since this launch."""
@@ -885,6 +1049,14 @@ class PlayPage(Gtk.Box):
         self._update_shader(self.shader_status)
         self._update_launch()
         self._update_exit()
+        self._update_high_textures_note()
+        # The backdrop follows the console the resolution is on, so the picture
+        # and the badge can never disagree.
+        try:
+            from .. import branding
+            branding.set_console_art(self._console_key())
+        except Exception:
+            pass
 
         for cls in _STATUS_CLASSES:
             self._status_box.remove_css_class(cls)
@@ -899,8 +1071,6 @@ class PlayPage(Gtk.Box):
         self.play.set_visible(not view.stop_enabled)
         self.play.set_sensitive(view.play_enabled)
         self.stop.set_label(view.stop_label.upper())
-        self.settings_hero_btn.set_visible(not view.stop_enabled)
-        self.backup_btn.set_sensitive(view.options_enabled)
         self.setup.set_sensitive(view.setup_enabled)
         self.choose.set_sensitive(view.choose_enabled)
 
@@ -923,34 +1093,36 @@ class PlayPage(Gtk.Box):
         if self._on_state_changed is not None:
             self._on_state_changed()
 
+    def _update_high_textures_note(self) -> None:
+        """Warn at the switch, not after the run has swapped and died."""
+        warning = None
+        if self.high_textures_toggle.get_active():
+            if self._ram_mb is None:
+                self._ram_mb = read_ram_mb()
+            warning = high_textures_warning(self._ram_mb)
+        self.high_textures_note.set_label(warning or "")
+        self.high_textures_note.set_visible(bool(warning))
+
     def _on_hw_rt_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         if self._syncing:
             return
-        if switch.get_active() and self.rt_check.get_active():
-            self._with_sync(lambda: self.rt_check.set_active(False))
         self._save_gui_prefs()
         self.refresh()
 
     def _on_recommend_clicked(self, _button: Gtk.Button) -> None:
-        # The tested 12 GB profile: DXR off, scoped barriers on, VRAM headroom
-        # on, 2K streamed textures on. Setting them together removes the
-        # "Headroom vs High Textures" contradiction for a new user; every
-        # switch stays editable afterwards.
+        # The tested 12 GB profile, sized to this PC: DXR off, scoped barriers
+        # on, VRAM headroom on, and the 2K streamed textures only where the RAM
+        # to hold them is there (a 16 GB machine swaps with them). Every switch
+        # stays editable afterwards.
+        profile = recommended_profile(self._card_mb, read_ram_mb())
+
         def apply() -> None:
-            self.dxr_toggle.set_active(False)
-            self.barriers_toggle.set_active(True)
-            self.vram_saver_toggle.set_active(True)
-            self.high_textures_toggle.set_active(True)
+            self.dxr_toggle.set_active(profile["hw_rt"])
+            self.barriers_toggle.set_active(profile["scoped_barriers"])
+            self.vram_saver_toggle.set_active(profile["vram_saver"])
+            self.high_textures_toggle.set_active(profile["high_textures"])
 
         self._with_sync(apply)
-        self._save_gui_prefs()
-        self.refresh()
-
-    def _on_legacy_rt_toggled(self, check: Gtk.CheckButton) -> None:
-        if self._syncing:
-            return
-        if check.get_active() and self.dxr_toggle.get_active():
-            self._with_sync(lambda: self.dxr_toggle.set_active(False))
         self._save_gui_prefs()
         self.refresh()
 
@@ -959,44 +1131,156 @@ class PlayPage(Gtk.Box):
             self._save_gui_prefs()
         self.refresh()
 
-    def _restore_gui_prefs(self) -> None:
-        prefs = load_gui_prefs()
+    def _console_key(self) -> str:
+        """Which profile the settings belong to.
+
+        An explicit key, not the resolution widget: a resolution in the other
+        console's range is a console switch, and only a switch moves this.
+        """
+        return self._profile_console
+
+    @staticmethod
+    def _default_res(console: str) -> str:
+        return "1440" if console == "series-x" else DEFAULT_RES
+
+    def _restore_gui_prefs(self, console: str | None = None,
+                           fallback_res: str | None = None) -> bool:
+        """Apply the saved profile for `console`.
+
+        Every value is validated before it reaches a widget, so a hand-edited,
+        null or half-written file cannot raise halfway through and leave a
+        mixture of two profiles on screen. Returns False when the store cannot
+        be read at all; the caller then must not save over it.
+        """
+        console = console or self._profile_console
+        try:
+            prefs = load_profile(console=console)
+        except Exception:
+            return False
+        if not isinstance(prefs, dict):
+            return False
         fg_ids = [f[0] for f in FRAMEGEN_CHOICES]
         disp_ids = [d[0] for d in DISPLAY_CHOICES]
+        up_ids = [u[0] for u in self._upscalers]
+        q_ids = [c for c, _ in q.QUALITY_CHOICES]
+        res_ids = [r[0] for r in RES_PRESETS]
+
+        def flag(key: str) -> bool:
+            value = prefs.get(key, False)
+            if isinstance(value, bool):
+                return value
+            return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+        def count(key: str, default: int, high: int) -> int:
+            try:
+                value = int(prefs.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            return value if 0 <= value <= high else default
+
+        def choice(key: str, allowed: list[str], default: str) -> str:
+            value = str(prefs.get(key, default))
+            return value if value in allowed else default
+
+        saved_res = str(prefs.get("res", ""))
+        fallback = fallback_res or self._default_res(console)
+        # A profile may only carry a resolution of its own console. A migrated
+        # file could hold the other one, which would silently turn this
+        # profile into the other console on the next save.
+        if saved_res not in res_ids or preset_console(saved_res) != console:
+            saved_res = (fallback if preset_console(fallback) == console
+                         else self._default_res(console))
+        saved_monitor = str(prefs.get("monitor", ""))
+        monitor_index = (self.monitor_names.index(saved_monitor)
+                         if saved_monitor in self.monitor_names else 0)
+        self._monitor_missing = saved_monitor if saved_monitor and monitor_index == 0 else ""
+        fg_mode = choice("framegen_mode", fg_ids, "off")
+        disp_mode = choice("display_mode", disp_ids, "window")
+        upscaler = choice("upscaler", up_ids, "")
+        quality = choice("quality", q_ids, "")
+        if not upscaler or not quality:
+            # A profile written before these keys moved into the store: seed
+            # it from the one global choice, so a console switch does not carry
+            # the other console's upscaler across.
+            try:
+                legacy = q.load_choices(q.choices_path())
+            except Exception:
+                legacy = {}
+            legacy_up = str(legacy.get("UPSCALER", ""))
+            legacy_quality = str(legacy.get("QUALITY", ""))
+            if not upscaler and legacy_up in up_ids:
+                upscaler = legacy_up
+            if not quality and legacy_quality in q_ids:
+                quality = legacy_quality
+        # A profile with neither a saved key nor a legacy one starts from the
+        # neutral defaults, never from whatever the other console left on
+        # screen.
+        if not upscaler:
+            upscaler = DEFAULT_UPSCALER if DEFAULT_UPSCALER in up_ids else ""
+        if not quality:
+            quality = "auto"
 
         def restore() -> None:
-            self.dxr_toggle.set_active(bool(prefs.get("hw_rt", False)))
-            self.barriers_toggle.set_active(bool(prefs.get("scoped_barriers", False)))
-            self.vram_saver_toggle.set_active(bool(prefs.get("vram_saver", False)))
-            self.high_textures_toggle.set_active(bool(prefs.get("high_textures", False)))
-            self.hdr_toggle.set_active(bool(prefs.get("hdr", False)))
-            self.gsync_toggle.set_active(bool(prefs.get("gsync", False)))
-            self.osd_switch.set_active(bool(prefs.get("osd", False)))
-            fg_mode = str(prefs.get("framegen_mode", "off"))
-            if fg_mode in fg_ids:
-                self.fg_dropdown.set_selected(fg_ids.index(fg_mode))
-            disp_mode = str(prefs.get("display_mode", "window"))
-            if disp_mode in disp_ids:
-                self.display_dropdown.set_selected(disp_ids.index(disp_mode))
+            self.dxr_toggle.set_active(flag("hw_rt"))
+            self.barriers_toggle.set_active(flag("scoped_barriers"))
+            self.vram_saver_toggle.set_active(flag("vram_saver"))
+            self.high_textures_toggle.set_active(flag("high_textures"))
+            self.panel_toggle.set_active(flag("settings_panel"))
+            self.sharpness_dropdown.set_selected(count("sharpness_step", 2, 5))
+            self.monitor_dropdown.set_selected(monitor_index)
+            self.hdr_toggle.set_active(flag("hdr"))
+            self.gsync_toggle.set_active(flag("gsync"))
+            self.osd_switch.set_active(flag("osd"))
+            self.fg_dropdown.set_selected(fg_ids.index(fg_mode))
+            self.display_dropdown.set_selected(disp_ids.index(disp_mode))
+            if upscaler:
+                self.upscaler_dropdown.set_selected(up_ids.index(upscaler))
+            if quality:
+                self._restored_quality = quality
+                self.quality_dropdown.set_selected(q_ids.index(quality))
+            self.res_dropdown.set_selected(res_ids.index(saved_res))
 
-        self._with_sync(restore)
+        try:
+            self._with_sync(restore)
+        except Exception:
+            return False
+        self._profile_console = console
+        return True
 
     def _save_gui_prefs(self) -> None:
         fg_idx = self.fg_dropdown.get_selected()
         fg_mode = FRAMEGEN_CHOICES[fg_idx][0] if 0 <= fg_idx < len(FRAMEGEN_CHOICES) else "off"
+        monitor_idx = self.monitor_dropdown.get_selected()
+        if 0 < monitor_idx < len(self.monitor_names):
+            monitor = self.monitor_names[monitor_idx]
+        elif self._monitor_missing and self._monitor_missing not in self.monitor_names:
+            # A monitor saved on another desk: keep the name, so plugging it
+            # back in restores the choice instead of dropping it.
+            monitor = self._monitor_missing
+        else:
+            monitor = self.monitor_names[0] if self.monitor_names else ""
         prefs = {
             "hw_rt": self.dxr_toggle.get_active(),
             "scoped_barriers": self.barriers_toggle.get_active(),
             "vram_saver": self.vram_saver_toggle.get_active(),
             "high_textures": self.high_textures_toggle.get_active(),
+            "settings_panel": self.panel_toggle.get_active(),
+            "sharpness_step": self.sharpness_dropdown.get_selected(),
+            "monitor": monitor,
             "framegen_mode": fg_mode,
             "hdr": self.hdr_toggle.get_active(),
             "gsync": self.gsync_toggle.get_active(),
             "osd": self.osd_switch.get_active(),
             "display_mode": self.selected_display(),
+            # Picture and quality are part of the console profile too: they
+            # used to live in one global file, so Series S's upscaler was the
+            # upscaler on Series X.
+            "upscaler": self.selected_upscaler(),
+            "quality": self.selected_quality(),
         }
+        prefs["res"] = self.selected_res()
         try:
-            save_gui_prefs(prefs)
+            save_profile(prefs, self._console_key())
         except OSError:
             pass
 
@@ -1020,15 +1304,21 @@ class PlayPage(Gtk.Box):
                 self._quality_index(self._restored_quality)))
         if self.selected_quality() != "custom":
             self._apply_tier()
+        # The tier's upscaler (and a same-console resolution) belongs to this
+        # profile; write it now that the widgets are settled.
+        self._save_gui_prefs()
         self.refresh()
         return False
 
     def _with_sync(self, fn: Callable[[], object]) -> None:
+        # Reentrant: a nested restore must not re-enable saves while an outer
+        # restore is still applying widgets.
+        previous = self._syncing
         self._syncing = True
         try:
             fn()
         finally:
-            self._syncing = False
+            self._syncing = previous
 
     @staticmethod
     def _quality_index(choice: str) -> int:
@@ -1049,7 +1339,11 @@ class PlayPage(Gtk.Box):
         up_ids = [u[0] for u in self._upscalers]
 
         def fill() -> None:
-            if values.res in res_ids:
+            # The tier may suggest a resolution, but it must not move the page
+            # to the other console behind the player's back: Auto on a 12 GB
+            # card suggests 720p, Ultra suggests a Series X preset. The console
+            # belongs to the player; only a same-console resolution is applied.
+            if values.res in res_ids and preset_console(values.res) == self._profile_console:
                 self.res_dropdown.set_selected(res_ids.index(values.res))
             if values.upscaler in up_ids:
                 self.upscaler_dropdown.set_selected(up_ids.index(values.upscaler))
@@ -1061,21 +1355,50 @@ class PlayPage(Gtk.Box):
         if self.selected_quality() != "custom":
             self._apply_tier()
         self._save_choices()
+        self._save_gui_prefs()
         self.refresh()
 
     def _on_picture_changed(self, *_args) -> None:
-        if not self._syncing:
-            values = self._tiers.get(self._effective_tier() or "")
-            after = q.choice_after_change(self.selected_quality(), self.selected_res(),
-                                          self.selected_upscaler(), values)
-            if after != self.selected_quality():
-                self._with_sync(lambda: self.quality_dropdown.set_selected(
-                    self._quality_index(after)))
-            self._save_choices()
+        if self._syncing:
+            self.refresh()
+            return
+        picked = self.selected_res()
+        target = preset_console(picked)
+        if target != self._profile_console:
+            # A resolution from the other console's range is a console switch,
+            # not a setting inside this profile. Revert the widget first, so the
+            # leaving profile is saved with its own resolution, then switch.
+            try:
+                stored = str(load_profile(console=self._profile_console).get("res", ""))
+            except Exception:
+                stored = ""
+            res_ids = [r[0] for r in RES_PRESETS]
+            here = stored if stored in res_ids else self._default_res(self._profile_console)
+            self._with_sync(lambda: self.res_dropdown.set_selected(res_ids.index(here)))
+            self.set_console_profile(target, res=picked)
+            return
+        values = self._tiers.get(self._effective_tier() or "")
+        after = q.choice_after_change(self.selected_quality(), self.selected_res(),
+                                      self.selected_upscaler(), values)
+        if after != self.selected_quality():
+            self._with_sync(lambda: self.quality_dropdown.set_selected(
+                self._quality_index(after)))
+        self._save_choices()
+        self._save_gui_prefs()
         self.refresh()
 
     def _restore_choices(self) -> None:
         saved = q.load_choices(q.choices_path())
+        # An upgrade that has only the old global choices file: its resolution
+        # names the console the player was on. Without this an empty store says
+        # Series S, and a 1440p player opens at 720p.
+        try:
+            if not load_profile(console=self._profile_console):
+                legacy_res = str(saved.get("RES", ""))
+                if legacy_res in {r[0] for r in RES_PRESETS}:
+                    self._profile_console = preset_console(legacy_res)
+        except Exception:
+            pass
         self._restored_quality = saved.get("QUALITY", "auto")
         res_ids = [r[0] for r in RES_PRESETS]
         up_ids = [u[0] for u in self._upscalers]
@@ -1205,7 +1528,7 @@ class PlayPage(Gtk.Box):
             res=self.selected_res(),
             upscaler=self.selected_upscaler(),
             quality=self.selected_quality(),
-            rt=self.rt_check.get_active(),
+            rt=False,  # the legacy software ray tracer is gone from the window
             hw_rt=self.dxr_toggle.get_active(),
             framegen=fg_on,
             framegen_frames=fg_mult,
@@ -1213,6 +1536,11 @@ class PlayPage(Gtk.Box):
             gsync=self.gsync_toggle.get_active(),
             scoped_barriers=self.barriers_toggle.get_active(),
             vram_saver=self.vram_saver_toggle.get_active(),
+            overlay=self.panel_toggle.get_active(),
+            sharpness=self.sharpness_dropdown.get_selected() * 0.2,
+            card_mb=self._card_mb,
+            monitor=(self.monitor_names[self.monitor_dropdown.get_selected()]
+                     if self.monitor_dropdown.get_selected() else None),
             high_textures=self.high_textures_toggle.get_active(),
         )
         env.update(display_env(self.selected_display()))

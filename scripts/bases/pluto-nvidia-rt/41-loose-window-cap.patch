@@ -1,0 +1,139 @@
+--- a/crates/pluto-gpu/src/shadow.rs
++++ b/crates/pluto-gpu/src/shadow.rs
+@@ -4054,6 +4054,48 @@
+ /// bytes.
+ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++/// The sweeps that hit `PLUTO_LOOSE_MB`, and the bytes the ceiling took.
++static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// Which of the copies no list and no slot holds, oldest first, take the
++/// bytes alive down to `cap`, skipping the ones `skip` already names. Pure,
++/// so the sweep's arithmetic is tested without a card: every entry is one
++/// copy (an alias counted once), so subtracting its length is exact.
++fn trim_to_cap(free: &[(u64, (u64, u64), u64)], alive: u64, cap: u64, skip: &[(u64, u64)]) -> Vec<(u64, (u64, u64), u64)> {
++    if alive <= cap {
++        return Vec::new();
++    }
++    let mut order: Vec<&(u64, (u64, u64), u64)> = free.iter().collect();
++    order.sort_unstable_by_key(|entry| entry.0);
++    let mut left = alive;
++    let mut taken = Vec::new();
++    for entry in order {
++        if left <= cap {
++            break;
++        }
++        if skip.contains(&entry.1) {
++            continue;
++        }
++        left = left.saturating_sub(entry.2);
++        taken.push(*entry);
++    }
++    taken
++}
++
++/// `PLUTO_LOOSE_MB=<mb>`: a ceiling on the bytes of title memory kept as
++/// copies outside buffers (nothing when unset or 0). Off by default: the
++/// ceiling trades RAM for copies, so it is measured before it ships.
++fn loose_cap() -> Option<u64> {
++    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *CAP.get_or_init(|| {
++        let mb = std::env::var("PLUTO_LOOSE_MB").ok()?.trim().parse::<u64>().ok()?;
++        (mb > 0).then(|| {
++            tracing::info!(mb, "host copies of title memory outside buffers are capped (PLUTO_LOOSE_MB)");
++            mb << 20
++        })
++    })
++}
++
+ /// For the memory line: the windows let go since the start and their
+ /// bytes, and of the bytes of the windows alive, how many lie between the
+ /// lowest and the highest address ever asked for in each.
+@@ -4131,15 +4173,38 @@
+             return;
+         }
+         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+-        let idle: Vec<(u64, u64)> = map
++        let free = |s: &Arc<Shadow>| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
++        let mut idle: Vec<(u64, u64)> = map
+             .iter()
+-            .filter(|(_, s)| {
+-                Arc::strong_count(s) == 1
+-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+-                    && crate::host::references(&s.buffer) == 1
+-            })
++            .filter(|(_, s)| free(s) && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES))
+             .map(|(key, _)| *key)
+             .collect();
++        // `PLUTO_LOOSE_MB`: a ceiling on the bytes of title memory kept as
++        // copies outside buffers, whatever their age. The age sweep alone
++        // holds 10 s of a streaming title's working set -- measured at 4.7 to
++        // 7.8 GB here -- and on a 32 GB PC that is the difference
++        // between free memory and swap. The oldest go first, and only copies
++        // no list and no slot holds; the next read makes them again.
++        if let Some(cap) = loose_cap() {
++            let mut alive = 0u64;
++            let mut seen = std::collections::HashSet::new();
++            let mut oldest: Vec<(u64, (u64, u64), u64)> = Vec::with_capacity(map.len());
++            for (key, s) in map.iter() {
++                if !seen.insert(Arc::as_ptr(s) as usize) {
++                    continue;
++                }
++                alive += s.len;
++                if free(s) {
++                    oldest.push((s.used.load(Ordering::Relaxed), *key, s.len));
++                }
++            }
++            let taken = trim_to_cap(&oldest, alive, cap, &idle);
++            if !taken.is_empty() {
++                CAPPED[1].fetch_add(taken.iter().map(|entry| entry.2).sum::<u64>(), Ordering::Relaxed);
++                CAPPED[0].fetch_add(1, Ordering::Relaxed);
++                idle.extend(taken.into_iter().map(|(_, key, _)| key));
++            }
++        }
+         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+     };
+     if !gone.is_empty() {
+@@ -7780,6 +7845,42 @@
+     }
+ }
+ 
++#[cfg(test)]
++mod cap_tests {
++    use super::trim_to_cap;
++
++    #[test]
++    fn under_the_ceiling_nothing_goes() {
++        let free = [(1, (0, 100), 100)];
++        assert!(trim_to_cap(&free, 100, 200, &[]).is_empty());
++        assert!(trim_to_cap(&free, 200, 200, &[]).is_empty());
++    }
++
++    #[test]
++    fn the_oldest_go_first_and_only_until_it_fits() {
++        let free = [(30, (0, 100), 100), (10, (100, 100), 100), (20, (200, 100), 100)];
++        let taken = trim_to_cap(&free, 300, 150, &[]);
++        assert_eq!(taken.len(), 2, "two of the three take it to 100");
++        assert_eq!(taken[0].1, (100, 100), "the least recently used first");
++        assert_eq!(taken[1].1, (200, 100), "then the next oldest");
++    }
++
++    #[test]
++    fn a_held_copy_does_not_stop_the_sweep() {
++        let free = [(10, (0, 100), 100), (20, (100, 100), 100)];
++        let taken = trim_to_cap(&free, 200, 100, &[(0, 100)]);
++        assert_eq!(taken.len(), 1);
++        assert_eq!(taken[0].1, (100, 100));
++    }
++
++    #[test]
++    fn a_ceiling_below_one_copy_takes_what_it_can() {
++        let free = [(10, (0, 1000), 1000)];
++        assert_eq!(trim_to_cap(&free, 1000, 0, &[]).len(), 1);
++        assert!(trim_to_cap(&[], 1000, 0, &[]).is_empty());
++    }
++}
++
+ #[cfg(test)]
+ mod exact_tests {
+     use std::sync::Arc;

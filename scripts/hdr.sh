@@ -48,6 +48,10 @@ _hdr_find_proton() {
             echo "$vt"
             return 0
         fi
+        # Our build of GE lacks the viewtree wineserver patch for the version
+        # Steam now has: the stock build works, but asking the write watch
+        # costs 11.2 ms a frame against 3-5 ms on the patched one.
+        echo "hdr: proton-viewtree-ge is $mver but the installed GE-Proton is $sver; using stock, the write watch costs ~6-8 ms a frame more (rebuild: scripts/proton-viewtree.sh)" >&2
     fi
     if [[ -n "$stock" ]]; then
         echo "$stock"

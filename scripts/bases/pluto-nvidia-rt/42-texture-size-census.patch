@@ -1,0 +1,65 @@
+--- a/crates/pluto-gpu/src/draw.rs
++++ b/crates/pluto-gpu/src/draw.rs
+@@ -917,6 +917,13 @@
+ /// ([`State::heap_textures`]), the bytes of their memory, and the slots
+ /// still waiting.
+ pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
++
++/// [`HEAP_TEXTURES`] by upload size: up to 64 KiB (a 128x128 RGBA texture, the
++/// shape of a minimap or a fog-of-war tile), up to 1 MiB (256x256 up to
++/// 512x512), up to 4 MiB (1024x1024), and larger. A big map with interiors
++/// asks this: a small bucket with a large count every five seconds is a
++/// texture crossing the bus every frame.
++pub(crate) static HEAP_TEXTURES_BY_SIZE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+ /// Passes that made no texture because the card had no room
+@@ -3982,6 +3989,13 @@
+             }
+             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
++            HEAP_TEXTURES_BY_SIZE[match bytes {
++                0..=0x10000 => 0,          // <= 64 KiB
++                0x10001..=0x100000 => 1,   // <= 1 MiB
++                0x100001..=0x400000 => 2,  // <= 4 MiB
++                _ => 3,
++            }]
++            .fetch_add(1, Ordering::Relaxed);
+             tells.tell(index, write, match memory {
+                 // Whole and uploaded: looked at again (see above).
+                 Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+--- a/crates/pluto-gpu/src/host.rs
++++ b/crates/pluto-gpu/src/host.rs
+@@ -10362,11 +10362,10 @@
+         // a source page that is not there fails the copy.
+         return unsafe { crate::safecopy::copy(dst, src, len) };
+     }
+-    if crate::watch::read_guarded(src as usize, len) {
+-        // SAFETY: the range lies in blocks this process made read-only, so it
+-        // is committed and nothing writes it until `open` takes them out of
+-        // the set; the destination is mapped writable for `len` bytes.
+-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
++    // SAFETY: the destination is mapped writable for `len` bytes; the guard
++    // proves the source is committed and unwritable, and holds its lock while
++    // the copy runs so `open` cannot land between the check and the read.
++    if unsafe { crate::watch::copy_guarded(dst, src, len) } {
+         return true;
+     }
+     let mut done = 0;
+@@ -10981,10 +10980,14 @@
+                          again at slots uploaded whole, {mapped} ms asking what of a texture's memory is mapped, {same} ms asking \
+                          whether a host copy holds what memory holds, {made} ms making host copies (creation and residency), \
+                          {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; uploaded since the start: \
+-                         {} textures, {} MB",
++                         {} textures, {} MB, of them {} up to 64 KiB, {} up to 1 MiB, {} up to 4 MiB, {} larger",
+                         all.saturating_sub(looks + mapped + same + staged + made + views),
+                         crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+-                        crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
++                        crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
++                        crate::draw::HEAP_TEXTURES_BY_SIZE[0].load(Ordering::Relaxed),
++                        crate::draw::HEAP_TEXTURES_BY_SIZE[1].load(Ordering::Relaxed),
++                        crate::draw::HEAP_TEXTURES_BY_SIZE[2].load(Ordering::Relaxed),
++                        crate::draw::HEAP_TEXTURES_BY_SIZE[3].load(Ordering::Relaxed)
+                     );
+                 }
+                 let served = crate::descriptor::host::SERVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));

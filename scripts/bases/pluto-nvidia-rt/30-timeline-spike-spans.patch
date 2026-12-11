@@ -1,0 +1,102 @@
+diff --git a/crates/pluto-gpu/src/host_as.rs b/crates/pluto-gpu/src/host_as.rs
+--- a/crates/pluto-gpu/src/host_as.rs
++++ b/crates/pluto-gpu/src/host_as.rs
+@@ -1026,6 +1026,7 @@
+ 
+ /// The host builds of one call on `hl`, the list that records them.
+ fn build(hl: &HostList, jobs: Vec<Job>) -> Outcome {
++    let _span = crate::timeline::span("host structures built");
+     let started = Instant::now();
+     let mut out = Outcome::default();
+     let Some(ready) = ready() else {
+@@ -1718,6 +1719,7 @@
+ /// title memory into `DXGI_FORMAT_R32G32B32_FLOAT` (`stride = 12`) in the
+ /// list's upload scratch memory.
+ fn decode_quant24_vertices(list: &HostList, at: u64, count: u32, stride: u64) -> Result<u64, Refusal> {
++    let _span = crate::timeline::span("host structures: quantized vertices decoded");
+     if count == 0 {
+         return Ok(0);
+     }
+diff --git a/crates/pluto-gpu/src/list/thin.rs b/crates/pluto-gpu/src/list/thin.rs
+--- a/crates/pluto-gpu/src/list/thin.rs
++++ b/crates/pluto-gpu/src/list/thin.rs
+@@ -317,6 +317,7 @@
+ 
+     /// Waits until it is translated.
+     pub(crate) fn wait(&self) {
++        let _span = crate::timeline::span("waiting for a list's translation (thin)");
+         let mut inner = held(&self.inner);
+         while !self.done() {
+             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+@@ -349,6 +350,7 @@
+ 
+     /// Waits until all that was handed over of it by now is translated.
+     fn caught_up(&self) {
++        let _span = crate::timeline::span("waiting for handed calls' translation (thin)");
+         let mut inner = held(&self.inner);
+         let target = inner.handed;
+         inner.waiters += 1;
+@@ -374,6 +376,7 @@
+ 
+     /// [`translate`] of a stream, counted; whether it closed the list.
+     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
++        let _span = crate::timeline::span("a list's calls translated (thin)");
+         let began = std::time::Instant::now();
+         #[cfg(not(test))]
+         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+diff --git a/crates/pluto-gpu/src/pipeline/library.rs b/crates/pluto-gpu/src/pipeline/library.rs
+--- a/crates/pluto-gpu/src/pipeline/library.rs
++++ b/crates/pluto-gpu/src/pipeline/library.rs
+@@ -653,6 +653,7 @@
+     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+ ) -> windows::core::Result<ID3D12PipelineState> {
++    let _span = crate::timeline::span("a host pipeline made or loaded");
+     let wide = HSTRING::from(name);
+     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+         MADE.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/pluto-gpu/src/resource.rs b/crates/pluto-gpu/src/resource.rs
+--- a/crates/pluto-gpu/src/resource.rs
++++ b/crates/pluto-gpu/src/resource.rs
+@@ -2674,6 +2674,7 @@
+ /// `PLUTO_TEXTURE_SWEEP=0` lets nothing go.
+ #[cfg(windows)]
+ pub(crate) fn let_go_idle() {
++    let _span = crate::timeline::span("idle textures let go");
+     use std::sync::atomic::Ordering::Relaxed;
+     const IDLE_FRAMES: u64 = 4;
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -3047,6 +3048,7 @@
+ /// leaves it before it is freed).
+ #[cfg(windows)]
+ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
++    let _span = crate::timeline::span("textures brought back to the card");
+     use std::sync::atomic::Ordering::Relaxed;
+     const IDLE_MS: u64 = 2_000;
+     const IDLE_FRAMES: u64 = 4;
+diff --git a/crates/pluto-gpu/src/shader_cache.rs b/crates/pluto-gpu/src/shader_cache.rs
+--- a/crates/pluto-gpu/src/shader_cache.rs
++++ b/crates/pluto-gpu/src/shader_cache.rs
+@@ -152,7 +152,10 @@
+ /// The translation of a console shader container, from the cache when
+ /// there is one.
+ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+-    let translate = |c: &[u8]| pluto_shader::emit::translate(c).map_err(|e| e.to_string());
++    let translate = |c: &[u8]| {
++        let _span = crate::timeline::span("a shader translated");
++        pluto_shader::emit::translate(c).map_err(|e| e.to_string())
++    };
+     let mut key = build();
+     if pluto_shader::emit::ray_query_enabled()
+         && pluto_shader::emit::sites::listed_container(container)
+diff --git a/crates/pluto-gpu/src/streamline.rs b/crates/pluto-gpu/src/streamline.rs
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -1565,6 +1565,7 @@
+ /// frame generation runs on it (it does when an upscaling was submitted
+ /// since the last present).
+ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
++    let _span = crate::timeline::span("DLSS: present begins");
+     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+         return None;
+     }

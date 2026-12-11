@@ -1,0 +1,269 @@
+--- a/crates/pluto-gpu/src/streamline.rs
++++ b/crates/pluto-gpu/src/streamline.rs
+@@ -262,6 +262,12 @@
+     /// Frame generation: on, and the frame whose simulation began.
+     framegen_on: bool,
+     simulating: Option<u32>,
++    /// Stall-reset tracking (`PLUTO_FRAMEGEN_STALL_RESET_MS`, default OFF):
++    /// timestamp of the previous present, consecutive non-upscaled presents,
++    /// and whether DLSS-G is currently retaining resources while OFF.
++    last_present: Option<std::time::Instant>,
++    off_streak: u32,
++    retained_while_off: bool,
+ }
+ 
+ static CALLS: Mutex<Calls> = Mutex::new(Calls {
+@@ -269,8 +275,78 @@
+     last: None,
+     framegen_on: false,
+     simulating: None,
++    last_present: None,
++    off_streak: 0,
++    retained_while_off: false,
+ });
+ 
++/// `PLUTO_FRAMEGEN_STALL_RESET_MS=<ms>` (default OFF; `100..=30_000` when set):
++/// cleanly tears down and re-arms DLSS-G (`DLSSG_OFF` with `flags = 0`, matching
++/// `resizing()`) after a multi-second present stall or sustained menu/load screen
++/// so Streamline's pacer thread (`nv.sl.dlss_g.thread.pacer`) does not time out
++/// across save-file switches.
++fn parse_stall_reset_ms(raw: Option<&str>) -> Option<u64> {
++    let ms = raw?.trim().parse::<u64>().ok()?;
++    (ms > 0).then(|| ms.clamp(100, 30_000))
++}
++
++fn stall_reset_ms() -> Option<u64> {
++    static MS: OnceLock<Option<u64>> = OnceLock::new();
++    *MS.get_or_init(|| {
++        let ms = parse_stall_reset_ms(std::env::var("PLUTO_FRAMEGEN_STALL_RESET_MS").ok().as_deref());
++        if let Some(ms) = ms {
++            tracing::info!(
++                ms,
++                "DLSS Frame Generation: stall/load-screen pacer reset armed (PLUTO_FRAMEGEN_STALL_RESET_MS)"
++            );
++        }
++        ms
++    })
++}
++
++/// Consecutive non-upscaled presents before releasing retained DLSS-G resources
++/// when `PLUTO_FRAMEGEN_STALL_RESET_MS` is enabled.
++const SUSTAINED_OFF_PRESENTS: u32 = 3;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct FgTransition {
++    on: bool,
++    force_set: bool,
++    retain: bool,
++    reason: Option<&'static str>,
++}
++
++/// Pure transition policy for `present_begins`.
++/// When `stall_ms` is `None` (default OFF), behaviour is identical to stock.
++fn decide_fg_transition(
++    framegen_on: bool,
++    has_fresh: bool,
++    elapsed_ms: Option<u64>,
++    stall_ms: Option<u64>,
++    off_streak: u32,
++    retained_while_off: bool,
++) -> FgTransition {
++    let Some(limit) = stall_ms else {
++        return FgTransition { on: has_fresh, force_set: false, retain: true, reason: None };
++    };
++    let stalled = elapsed_ms.is_some_and(|e| e >= limit);
++    if framegen_on && stalled {
++        return FgTransition {
++            on: false,
++            force_set: true,
++            retain: false,
++            reason: Some(if has_fresh { "present stall" } else { "off after stall" }),
++        };
++    }
++    if !has_fresh {
++        if !framegen_on && retained_while_off && off_streak >= SUSTAINED_OFF_PRESENTS {
++            return FgTransition { on: false, force_set: true, retain: false, reason: Some("sustained off") };
++        }
++        return FgTransition { on: false, force_set: false, retain: true, reason: None };
++    }
++    FgTransition { on: true, force_set: false, retain: true, reason: None }
++}
++
+ fn calls() -> std::sync::MutexGuard<'static, Calls> {
+     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -1521,7 +1597,19 @@
+             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+     };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+-    let on = if let Some((id, depth, motion, camera)) = fresh {
++    let elapsed_ms = calls.last_present.map(|prev| began.saturating_duration_since(prev).as_millis() as u64);
++    calls.last_present = Some(began);
++    let transition = decide_fg_transition(
++        calls.framegen_on,
++        fresh.is_some(),
++        elapsed_ms,
++        stall_reset_ms(),
++        calls.off_streak,
++        calls.retained_while_off,
++    );
++    let on = if transition.on
++        && let Some((id, depth, motion, camera)) = fresh
++    {
+         PRESENTED_ID.store(id, Relaxed);
+         let plan = PLAN.get()?;
+         // (Frame generation reads the camera's planes and matrices: the
+@@ -1582,9 +1670,14 @@
+         );
+         code == 0
+     } else {
+-        if calls.framegen_on {
+-            // No upscaling this frame (a menu, a load): what was tagged may
+-            // no longer hold what it did.
++        if let Some((id, ..)) = fresh {
++            // Stall recovery skipped this frame's FG; mark it consumed so the
++            // next present waits for a fresh post-recovery frame.
++            PRESENTED_ID.store(id, Relaxed);
++        }
++        if calls.framegen_on || transition.force_set {
++            // No upscaling this frame (a menu, a load, or stall reset): what
++            // was tagged may no longer hold what it did.
+             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
+                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+             // SAFETY: null tags.
+@@ -1594,7 +1687,7 @@
+     };
+     // (Switched on again with more generated frames: [`FG_RAISE`].)
+     let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
+-    if on != calls.framegen_on || raise {
++    if on != calls.framegen_on || raise || transition.force_set {
+         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+         if on {
+             // How many it can make (1 without Multi Frame Generation).
+@@ -1615,19 +1708,39 @@
+                 );
+             }
+         }
+-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
++        options.flags = if transition.retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
+         options.num_back_buffers = 2;
+         options.color_width = planes.size[0];
+         options.color_height = planes.size[1];
+         options.on_error_callback = Some(present_error);
+         // SAFETY: filled options for viewport 0, on the presenting thread.
+         let code = unsafe { set_options(&viewport, &options) };
+-        tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
++        if let Some(reason) = transition.reason {
++            tracing::info!(
++                frame,
++                on,
++                retain = transition.retain,
++                elapsed_ms = elapsed_ms.unwrap_or(0),
++                reason,
++                code,
++                result = abi::result_name(code),
++                "DLSS Frame Generation reset (PLUTO_FRAMEGEN_STALL_RESET_MS)"
++            );
++        } else {
++            tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
++        }
+         if code == 0 {
+             calls.framegen_on = on;
++            calls.retained_while_off = !on && transition.retain;
+         }
+     }
+     if calls.framegen_on {
++        calls.off_streak = 0;
++        calls.retained_while_off = false;
++    } else {
++        calls.off_streak = calls.off_streak.saturating_add(1);
++    }
++    if calls.framegen_on {
+         FG_ON.fetch_add(1, Relaxed);
+         // What it takes of the card's memory: before its first present and
+         // some seconds of presents later.
+@@ -1754,6 +1867,9 @@
+         // SAFETY: filled options.
+         unsafe { set_options(&viewport, &options) };
+         calls.framegen_on = false;
++        calls.retained_while_off = false;
++        calls.off_streak = 0;
++        calls.last_present = None;
+     }
+ }
+ 
+@@ -2062,3 +2178,74 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod stall_reset_tests {
++    use super::*;
++
++    #[test]
++    fn stall_reset_env_parses_and_clamps() {
++        assert_eq!(parse_stall_reset_ms(None), None);
++        assert_eq!(parse_stall_reset_ms(Some("")), None);
++        assert_eq!(parse_stall_reset_ms(Some("0")), None);
++        assert_eq!(parse_stall_reset_ms(Some("off")), None);
++        assert_eq!(parse_stall_reset_ms(Some("50")), Some(100));
++        assert_eq!(parse_stall_reset_ms(Some(" 1000 ")), Some(1000));
++        assert_eq!(parse_stall_reset_ms(Some("999999")), Some(30_000));
++    }
++
++    #[test]
++    fn disabled_switch_preserves_stock_transitions() {
++        assert_eq!(
++            decide_fg_transition(true, true, Some(5000), None, 0, false),
++            FgTransition { on: true, force_set: false, retain: true, reason: None }
++        );
++        assert_eq!(
++            decide_fg_transition(false, false, Some(5000), None, 10, true),
++            FgTransition { on: false, force_set: false, retain: true, reason: None }
++        );
++    }
++
++    #[test]
++    fn stall_while_active_forces_clean_teardown_then_resumes() {
++        // Normal frame cadence stays ON.
++        assert_eq!(
++            decide_fg_transition(true, true, Some(33), Some(1000), 0, false),
++            FgTransition { on: true, force_set: false, retain: true, reason: None }
++        );
++        // Save-switch / heavy load stall >= 1000 ms forces DLSSG_OFF with flags=0.
++        assert_eq!(
++            decide_fg_transition(true, true, Some(1800), Some(1000), 0, false),
++            FgTransition { on: false, force_set: true, retain: false, reason: Some("present stall") }
++        );
++        // Next fresh frame after recovery re-enables cleanly.
++        assert_eq!(
++            decide_fg_transition(false, true, Some(33), Some(1000), 1, false),
++            FgTransition { on: true, force_set: false, retain: true, reason: None }
++        );
++    }
++
++    #[test]
++    fn sustained_menu_or_load_releases_retained_resources_once() {
++        // First non-upscaled frame keeps retain=true for fast resume on brief dips.
++        assert_eq!(
++            decide_fg_transition(true, false, Some(33), Some(1000), 0, false),
++            FgTransition { on: false, force_set: false, retain: true, reason: None }
++        );
++        // Still below threshold (off_streak=2): no extra set_options call.
++        assert_eq!(
++            decide_fg_transition(false, false, Some(33), Some(1000), 2, true),
++            FgTransition { on: false, force_set: false, retain: true, reason: None }
++        );
++        // At threshold (off_streak=3): one-shot teardown with retain=false.
++        assert_eq!(
++            decide_fg_transition(false, false, Some(33), Some(1000), 3, true),
++            FgTransition { on: false, force_set: true, retain: false, reason: Some("sustained off") }
++        );
++        // Already released (retained_while_off=false): does not repeat teardown.
++        assert_eq!(
++            decide_fg_transition(false, false, Some(33), Some(1000), 4, false),
++            FgTransition { on: false, force_set: false, retain: true, reason: None }
++        );
++    }
++}

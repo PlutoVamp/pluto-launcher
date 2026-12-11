@@ -19,7 +19,7 @@ profile. `--json` is for the GUI or a future controller.
 | < 8 GB | 720p | 512 | card − 1.5 GB | off / off | below the current profile floor; expect limits |
 | 8 GB | 720p | 1024 | 6,500 MB | off / off | keep sampler under ~7.5 GB |
 | 10 GB | 720p | 1024 | 7,500 MB | off / off | the target card; level-camera SSIM still required |
-| 12 GB | 720p | 1024 | 7,500 MB | off / off | current reference card; 1440p opt-in |
+| 12 GB | 720p | 1024 | 7,500 MB | off / off | current reference card; 1440p opt-in (launcher/presets: texture slab 2,800 MB, card windows 512 MB, stream budget 3,000 MB) |
 | 16 GB+ | 1440p | 2048 | 12,000 MB | experimental / off | 1440p with ray tracing is not promoted by default |
 
 The numbers are starting points. The only accepted bound is the measured
