@@ -41,7 +41,7 @@ if [[ -n "${PROTON_SOURCE:-}" ]]; then
 elif (( GE_MODE )); then
     STOCK=""
     compat="${PLUTO_STEAM_COMPAT_DIR:-$HOME/.local/share/Steam/compatibilitytools.d}"
-    for cand in "$compat"/GE-Proton11-14* "$compat"/GE-Proton* "$compat"/Proton-GE*; do
+    for cand in "$compat"/GE-Proton11-17* "$compat"/GE-Proton11-14* "$compat"/GE-Proton* "$compat"/Proton-GE*; do
         if [[ -f "$cand/files/lib/wine/x86_64-windows/winewayland.drv" && -f "$cand/version" ]]; then
             STOCK="$cand"
             break
@@ -120,7 +120,12 @@ pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")
 PY
         (cd "$ge_root" && bash "$ge_root/.prep-wine-only.sh") > "$ge_root/prep-wine.log" 2>&1 ||
             { echo "GE wine prep failed: $ge_root/prep-wine.log" >&2; exit 1; }
-        git -C "$src" apply "$ROOT/scripts/wineserver-view-tree.patch"
+        # GE-Proton11-17 already carries the same change (its hotfix 0078,
+        # "server: Store process views in an rb tree"); applying ours again
+        # would fail on an already-patched tree.
+        if ! grep -q views_tree "$src/server/process.h"; then
+            git -C "$src" apply "$ROOT/scripts/wineserver-view-tree.patch"
+        fi
         (cd "$src" && ./tools/make_requests && ./tools/make_specfiles) >/dev/null
         (cd "$src/dlls/winevulkan" && python3 make_vulkan -x vk.xml -X video.xml) >/dev/null
         (cd "$src" && autoreconf -fi) >/dev/null 2>&1
@@ -140,7 +145,12 @@ else
         git -C "$src" init -q
         git -C "$src" fetch -q --depth 1 https://github.com/ValveSoftware/wine "$commit"
         git -C "$src" checkout -q FETCH_HEAD
-        git -C "$src" apply "$ROOT/scripts/wineserver-view-tree.patch"
+        # GE-Proton11-17 already carries the same change (its hotfix 0078,
+        # "server: Store process views in an rb tree"); applying ours again
+        # would fail on an already-patched tree.
+        if ! grep -q views_tree "$src/server/process.h"; then
+            git -C "$src" apply "$ROOT/scripts/wineserver-view-tree.patch"
+        fi
         # Files Proton's build generates before configure: the server protocol
         # (Proton's ntdll speaks the regenerated one), the syscall tables and
         # winevulkan's headers, which the makefile generator reads.

@@ -34,7 +34,7 @@ _hdr_find_proton() {
     local data="${PLUTO_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/pluto}"
     local vt="$data/proton-viewtree-ge"
     local stock="" cand
-    for cand in "$base"/GE-Proton11-14* "$base"/GE-Proton* "$base"/Proton-GE*; do
+    for cand in "$base"/GE-Proton11-17* "$base"/GE-Proton11-14* "$base"/GE-Proton* "$base"/Proton-GE*; do
         if [[ -f "$cand/files/lib/wine/x86_64-windows/winewayland.drv" ]]; then
             stock="$cand"
             break

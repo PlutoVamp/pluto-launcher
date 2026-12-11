@@ -6,6 +6,33 @@ on our own reference machine — RTX 5070 12 GB, 32 GB RAM, CachyOS, driver
 the entry says otherwise. A dropped experiment stays in the list: knowing what
 did not help is part of the result.
 
+## 0.3.2-alpha — 2026-12-11
+
+- **The desktop keeps 768 MB.** The 12 GB budget is 7,200 MB (was 9,200):
+  12,227 − 1,380 desktop − 2,200 driver growth = 8,647; the worst floor the
+  card was seen at is 8,047; minus a 768 MB display reserve = 7,279. In 0.3.1
+  the card reached 0 MB free while the title ran, and the compositor's own
+  256 KiB buffer failed before the game did.
+- **DLSS-G survives a stall.** Frame generation switched off for the 2.5 s
+  stall reset and back on could leave Streamline reading a null
+  (`nvngx_dlssg`, access violation, exit code 9). The profile sends
+  `PLUTO_FRAMEGEN_STALL_HOLD=1`: the resources stay through the stall and the
+  options are asked again on the first fresh frame.
+- **GE-Proton11-17.** The HDR path moves three releases forward: the
+  Wine-Wayland swapchain-destroy-on-exit fix, vkd3d-proton v3.2, DXVK 3.2-24
+  and the Wayland fullscreen fixes. 11-17 also carries the rb-tree server view
+  store (its hotfix 0078), so the viewtree rebuild skips our patch when the
+  source already has it.
+- **The CLI gets the measured texture stage.** `TEXTURE_STAGE_MS` 16/12 -> 4/3
+  in `run.sh`: the 16/12 pair was the losing control of the arm the GUI sends
+  (11,714 MB, p10 7.1 fps, 43 frames over 100 ms against 10,065 MB, p10 21.2,
+  11).
+- **A known NVIDIA 620.x bug is named in the docs.** The intermap insert
+  failure path unlinks `DevMemoryTable` unconditionally, corrupting it and
+  hanging the desktop; NVIDIA PR #1542 fixes it and CachyOS package PR #2249
+  carries it. Until a driver with it ships, keeping the card under the wall is
+  the portable mitigation.
+
 ## 0.3.1-alpha — 2026-12-11
 
 Supersedes 0.3.0-alpha.
@@ -114,9 +141,13 @@ Supersedes 0.3.0-alpha.
 
 ### Dropped (measured, with numbers)
 - `PLUTO_TEXTURE_SAME_TABLED`, `PLUTO_INDIRECT_MERGE`, `PLUTO_READ_GUARDED`,
-  `PLUTO_RELAY_COPY`, `PLUTO_LAND_SKIP`, `PLUTO_CARD_STEPS_JOIN`,
-  `PLUTO_INDIRECT_BATCH=2`, scoped barriers: all flat within the machine's own
-  drift. None ships on.
+  `PLUTO_LAND_SKIP`, `PLUTO_CARD_STEPS_JOIN`: flat within the machine's own
+  drift; none ships on.
+- `PLUTO_INDIRECT_BATCH=2` and `PLUTO_RELAY_COPY=1` ship on but are **unproven,
+  not wins**: the batch round compared a configuration with itself (identical
+  manifests in all four arms) and the relay-copy line was written from an arm
+  that was never run. Scoped barriers stay on and do have arms behind them
+  (the frame-generation spike and the >50 ms frames both fall).
 - Window copies with no byte ceiling: a 3 GB ceiling is one switch away
   (`PLUTO_LOOSE_MB`) but unmeasured on a quiet enough machine yet.
 

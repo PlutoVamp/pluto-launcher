@@ -644,11 +644,12 @@ def read_panel_choices(path: Path | None = None) -> dict[str, str]:
 #   card buffers, window bar
 #   card_mb at least, budget, slab at 1440p, slab at 4K, target reserve,
 #   target reserve at 4K, card buffers, window bar
+# card, budget, slab, slab_4k, targets, targets_4k, buffers, bar, bar_4k
 MEMORY_PROFILES = (
-    (11264, 9200, 3200, 2200, 2048, 2560, 1024, 1024),
-    (9728, 7500, 2400, 1800, 1536, 1920, 768, 1024),
-    (7168, 6500, 1900, 1500, 1024, 1280, 512, 512),
-    (0, 5000, 1400, 1200, 768, 960, 384, 512),
+    (11264, 7200, 2200, 2200, 2048, 2560, 1024, 512, 1024),
+    (9728, 7500, 2400, 1800, 1536, 1920, 768, 1024, 1024),
+    (7168, 6500, 1900, 1500, 1024, 1280, 512, 512, 512),
+    (0, 5000, 1400, 1200, 768, 960, 384, 512, 512),
 )
 
 
@@ -666,18 +667,21 @@ def memory_profile(card_mb: int | None, res: str | None = None) -> dict[str, str
             if card_mb >= candidate[0]:
                 row = candidate
                 break
-    _, budget, slab, slab_4k, targets, targets_4k, buffers, bar = row
+    _, budget, slab, slab_4k, targets, targets_4k, buffers, bar, bar_4k = row
     if isinstance(card_mb, int) and card_mb > 0:
         # Never ask for more than the card has left after the desktop, the
-        # driver and footroom (~2.8 GB): the rows below 12 GB must not become
-        # a promise a 4-6 GB card cannot keep.
+        # driver and footroom: the rows below 12 GB must not become a promise
+        # a 4-6 GB card cannot keep. The 12 GB row's 7,200 is the measured
+        # floor arithmetic (12,227 - 1,380 desktop - 2,200 driver growth =
+        # 8,647; the worst observed floor was 8,047; minus 768 display
+        # reserve = 7,279).
         budget = max(3200, min(budget, card_mb - 2800))
     return {
         "PLUTO_VRAM_BUDGET_MB": str(budget),
         "PLUTO_TEXTURE_BUDGET_MB": str(slab_4k if res == "4k" else slab),
         "PLUTO_CARD_ROOM_FOR_TARGETS_MB": str(targets_4k if res == "4k" else targets),
         "PLUTO_CARD_BUFFERS_MB": str(buffers),
-        "PLUTO_WINDOWS_BAR_MB": str(bar),
+        "PLUTO_WINDOWS_BAR_MB": str(bar_4k if res == "4k" else bar),
     }
 
 
@@ -797,10 +801,13 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
             env["PLUTO_RT_HOST_AS_LRU"] = "1"
         if is_series_x:
             env["PLUTO_STREAM_BUDGET_MB"] = "4200"
-            # 3,200 at 1440p: a measured run had a 2,200 MB slab leaving
-            # 3.34 GB of the card unused while 2.1 GB of textures spilled into
-            # PC memory, and decided this bump. 4K keeps 2,200, the ceiling the
-            # cliff was measured with.
+            # 2,200 at 1440p is the arm that measured clean with 3.34 GB of
+            # the card still free (1080->1440, DLSS Performance, 3x frame
+            # generation, HDR, 0 faults). The later 3,200 bump spent that
+            # headroom on slab; at a character switch the card then had none,
+            # DLSS reported out of VRAM and textures churned. The free card is
+            # the burst buffer, not waste, so the measured 2,200 is back.
+            # 4K keeps 2,200, the ceiling the cliff was measured with.
             # (the slab comes from memory_profile above)
             env["PLUTO_TEXTURE_BUDGET_SWEEP"] = "1"
             env["PLUTO_TARGET_EVICT"] = "1"
@@ -814,6 +821,12 @@ def build_launch_env(series_x: bool, osd: bool = False, res: str | None = None,
             # (the target reserve comes from memory_profile, sized to the card)
         if framegen:
             env["PLUTO_FRAMEGEN_STALL_RESET_MS"] = "2500"
+            # The reset releases DLSS-G's resources; the next on can then take
+            # the null read that crashed the 2026-12-11 run (nvngx_dlssg read
+            # 0x78, 2 min after an off/on at 08:48:34). The hold keeps the
+            # resources through the stall and asks for the options again on the
+            # first fresh frame.
+            env["PLUTO_FRAMEGEN_STALL_HOLD"] = "1"
     if overlay:
         # The runtime's own in-game settings panel (F10): the frame-rate line,
         # the frame-generation multiplier, DLSS sharpness, the texture ceiling,

@@ -10,6 +10,17 @@ either way.
 
 Last updated 2026-12-08, against `v0.3.0-alpha`.
 
+## NVIDIA 620.x mapping bug (desktop hang)
+
+On the 620.x driver a failed GPU mapping insert (`intermapRegisterDmaMapping:
+Failed to insert new mapping node`, then `gpu_vaspace.c` asserts) leaves the
+driver's mapping table corrupted, and the desktop can hang or the card stop
+responding. It fires when the card is at its ceiling. NVIDIA PR #1542 fixes
+the corruption; CachyOS package PR #2249 carries it, and until a driver with
+the fix ships, keep the card under the wall (the launcher's 7,200 MB budget
+does) and reboot if the kernel log shows those lines. Windows users are
+unaffected; this is the Linux open kernel module.
+
 ## Limits of this build
 
 | | Status |
